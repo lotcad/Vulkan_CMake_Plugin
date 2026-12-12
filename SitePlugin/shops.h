@@ -36,6 +36,17 @@ struct Competition {
 Competition countCompetitors(const std::vector<ShopFile>& files, const std::vector<CompetitorClass>& classes,
                              double cx, double cy, double radius, std::size_t maxList, const std::atomic<bool>* cancel);
 
+// 주소로 가게 자리 찾기 — 건물통합정보에 없는 새 건물(준공 뒤 자료가 늦게 들어감)을 상가정보 좌표로 대신한다.
+// 지번주소가 names(동 이름 …)를 모두 담고 " [산]지번" 으로 끝나는 가게들을 주소마다 묶는다. 좌표 = 그 가게들 가운데(EPSG:5186)
+struct ShopPlace {
+    std::string address, building, month;   // 지번주소 · 건물명(가장 많이 적힌 것)
+    double x = 0, y = 0;
+    int shops = 0, maxFloor = 0;            // 가게 수 · 적힌 가장 높은 지상층
+    std::vector<std::string> samples;       // "핸드폰소매업 1층 상호" 몇 개
+};
+std::vector<ShopPlace> findShopPlaces(const std::vector<ShopFile>& files, const std::vector<std::string>& names, const std::string& jibun,
+                                      bool san, const std::atomic<bool>* cancel);
+
 // 경위도 → EPSG:5186 (GRS80, 원점 38°N 127°E, 가산 200,000 · 600,000 m)
 void lonLatTo5186(double lon, double lat, double& x, double& y);
 

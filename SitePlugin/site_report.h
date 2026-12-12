@@ -31,6 +31,10 @@ struct Settings {
     Audience audience;   // 고객 성별·연령대(기본 여성 25~49세) — 주민등록 인구가 있으면 표적 비율을 그 시·군·구 자료로
     double rateFor(const std::string& kind) const;
 };
+// 고객을 셈에 넣나 — 패널에서 체크를 끄면 그 고객에 "off": true(목록에는 남는다)
+bool customerOn(const mj::Value& cu);
+std::vector<mj::Value> activeCustomers(const mj::Value& cand);   // 셈에 넣는 고객만
+double peopleOf(const mj::Value& cand);                          // 그 고객들의 추정 인원 합
 // 후보지의 표적 비율 — 주민등록 인구로(그 시·군·구 20~64세 중 고른 성별·연령대 몫), 없으면 -1
 double audienceShareOf(const mj::Value& cand, const Settings& s, std::string* region = nullptr);
 // 후보지의 표적 = Σ 고객 추정 인원 × 표적 비율(인구 자료 몫, 없으면 구분별 가정값)

@@ -145,6 +145,54 @@ std::vector<CompetitorClass> competitorClasses(const InteriorProgram& prog) {
     return out;
 }
 
+std::vector<ShopPlace> findShopPlaces(const std::vector<ShopFile>& files, const std::vector<std::string>& names, const std::string& jibun,
+                                      bool san, const std::atomic<bool>* cancel) {
+    struct Acc { ShopPlace p; double sx = 0, sy = 0; std::map<std::string, int> names; };
+    std::map<std::string, Acc> by;
+    if (jibun.empty()) return {};
+    const std::string tail = std::string(" ") + (san ? "\xEC\x82\xB0" : "") + jibun;   // " 산12" · " 849"
+    std::string line, addr;
+    std::vector<std::string> f;
+    for (const auto& file : files) {
+        std::ifstream in(fs::u8path(file.path), std::ios::binary);
+        if (!in) continue;
+        std::getline(in, line);
+        long n = 0;
+        while (std::getline(in, line)) {
+            if ((++n & 0xFFFF) == 0 && cancel && cancel->load(std::memory_order_relaxed)) return {};
+            if (!fieldAt(line, 24, addr)) continue;
+            if (addr.size() < tail.size() || addr.compare(addr.size() - tail.size(), tail.size(), tail) != 0) continue;
+            bool all = true;
+            for (const auto& w : names) if (addr.find(w) == std::string::npos) { all = false; break; }
+            if (!all) continue;
+            splitCsv(line, f);
+            if (f.size() < 39) continue;
+            double x = 0, y = 0;
+            lonLatTo5186(std::atof(f[37].c_str()), std::atof(f[38].c_str()), x, y);
+            Acc& a = by[addr];
+            a.p.address = addr;
+            a.p.month = std::max(a.p.month, file.month);
+            a.sx += x;
+            a.sy += y;
+            ++a.p.shops;
+            if (!f[30].empty()) ++a.names[f[30]];
+            const int fl = std::atoi(f[35].c_str());   // "B1" → 0
+            a.p.maxFloor = std::max(a.p.maxFloor, fl);
+            if (a.p.samples.size() < 4) a.p.samples.push_back(f[8] + (f[35].empty() ? std::string() : " " + f[35] + (fl > 0 ? "\xEC\xB8\xB5" : "")) + " " + f[1]);
+        }
+    }
+    std::vector<ShopPlace> out;
+    for (auto& [k, a] : by) {
+        a.p.x = a.sx / a.p.shops;
+        a.p.y = a.sy / a.p.shops;
+        int best = 0;
+        for (const auto& [nm, c] : a.names) if (c > best) { best = c; a.p.building = nm; }
+        out.push_back(std::move(a.p));
+    }
+    std::sort(out.begin(), out.end(), [](const ShopPlace& a, const ShopPlace& b) { return a.shops > b.shops; });
+    return out;
+}
+
 void lonLatTo5186(double lon, double lat, double& x, double& y) {
     // 횡메르카토르(Snyder 8-9 ~ 8-10) — GRS80
     const double a = 6378137.0, f = 1.0 / 298.257222101, e2 = f * (2 - f), ep2 = e2 / (1 - e2);

@@ -135,6 +135,23 @@ double Settings::rateFor(const std::string& kind) const {
     return targetRate;
 }
 
+bool customerOn(const mj::Value& cu) {
+    const mj::Value* off = cu.get("off");
+    return !(off && off->kind == mj::Value::Bool && off->b);
+}
+
+std::vector<mj::Value> activeCustomers(const mj::Value& c) {
+    std::vector<mj::Value> out;
+    for (const auto& cu : c.arr("customers")) if (customerOn(cu)) out.push_back(cu);
+    return out;
+}
+
+double peopleOf(const mj::Value& c) {
+    double n = 0;
+    for (const auto& cu : c.arr("customers")) if (customerOn(cu)) n += cu.num("people");
+    return n;
+}
+
 double audienceShareOf(const mj::Value& c, const Settings& s, std::string* region) {
     return audienceShare(c.str("address"), s.audience, region);
 }
@@ -151,7 +168,7 @@ namespace {
 double targetOf(const mj::Value& c, const Settings& s) {
     const RateOf rate{audienceShareOf(c, s), s};
     double t = 0;
-    for (const auto& cu : c.arr("customers")) t += cu.num("people") * rate(cu);
+    for (const auto& cu : c.arr("customers")) if (customerOn(cu)) t += cu.num("people") * rate(cu);
     return t;
 }
 
@@ -202,6 +219,7 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
         const RateOf rate{audienceShareOf(c, st), st};
         double w = 0, wd = 0;
         for (const auto& cu : c.arr("customers")) {
+            if (!customerOn(cu)) continue;
             const double t = cu.num("people") * rate(cu);
             w += t;
             wd += t * cu.num("dist");
@@ -233,7 +251,7 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
     // 이유 — 강점(점수 높은 요인 둘, 55점 이상) · 약점(가장 낮은 요인, 45점 아래)
     for (auto& r : rs) {
         const auto& c = cands[r.index];
-        if (c.arr("customers").empty() || r.targetPeople <= 0) { r.reason = "고른 고객 사업장이 없습니다 — 반경을 넓히거나 고객을 고르세요."; continue; }
+        if (activeCustomers(c).empty() || r.targetPeople <= 0) { r.reason = "고른 고객 사업장이 없습니다 — 반경을 넓히거나 고객을 고르세요."; continue; }
         struct F { const char* key; double w, v; };
         std::vector<F> fs = {{"tgt", st.wTarget, r.target}, {"cmp", wComp, r.comp}, {"near", st.wNear, r.near}, {"cap", st.wScale, r.scale}};
         fs.erase(std::remove_if(fs.begin(), fs.end(), [](const F& f) { return f.w <= 0; }), fs.end());
@@ -242,7 +260,7 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
         // 표적 고객 이름 둘
         std::vector<std::pair<double, std::string>> top;
         const RateOf rate{audienceShareOf(c, st), st};
-        for (const auto& cu : c.arr("customers")) top.push_back({cu.num("people") * rate(cu), cu.str("name")});
+        for (const auto& cu : activeCustomers(c)) top.push_back({cu.num("people") * rate(cu), cu.str("name")});
         std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         std::string names;
         for (std::size_t k = 0; k < top.size() && k < 2; ++k) names += (k ? ", " : "") + top[k].second;
@@ -427,9 +445,9 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         w.need(18);
         w.y += 15;
         d.text(cols[0], w.y, 9.5, c.str("letter"), kInk);
-        const std::string vals[] = {withCommas(c.num("people")), withCommas(r.targetPeople),
+        const std::string vals[] = {withCommas(peopleOf(c)), withCommas(r.targetPeople),
                                     r.compCount < 0 ? "-" : withCommas(r.compCount),
-                                    c.arr("customers").empty() ? "-" : std::to_string(static_cast<int>(r.walk + 0.5)),
+                                    activeCustomers(c).empty() ? "-" : std::to_string(static_cast<int>(r.walk + 0.5)),
                                     ri.capacity ? withCommas(r.hall) : withCommas(r.density), withCommas(r.score)};
         for (int i = 0; i < 6; ++i) w.right(cols[i + 2] - 4, w.y, 9.5, vals[i], kInk);
     }
@@ -486,8 +504,8 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
             w.y += 2;
         }
         w.para("반경 " + withCommas(c.num("radius")) + " m · 건물 " + withCommas(c.num("buildings")) + "동 · 업무시설 연면적 " +
-                   withCommas(c.num("officeArea")) + " m² · 고객 " + std::to_string(c.arr("customers").size()) + "곳 · 추정 " +
-                   withCommas(c.num("people")) + "명 → 표적 " + withCommas(r.targetPeople) + "명 · 예상 회원 " +
+                   withCommas(c.num("officeArea")) + " m² · 고객 " + std::to_string(activeCustomers(c).size()) + "곳 · 추정 " +
+                   withCommas(peopleOf(c)) + "명 → 표적 " + withCommas(r.targetPeople) + "명 · 예상 회원 " +
                    withCommas(r.targetPeople * st.joinRate) + "명(가정)" +
                    (c.str("savedAt").empty() ? std::string() : " · " + c.str("savedAt")),
                9, kSub);
@@ -517,7 +535,7 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         }
 
         w.heading("고른 고객");
-        const auto& cs = c.arr("customers");
+        const auto cs = activeCustomers(c);
         if (cs.empty()) { w.y += 16; d.text(kL, w.y, 9, "고른 고객이 없습니다.", kSub); continue; }
         // 열: 번호 · 구분 · 이름(왼쪽 맞춤) | 연면적 · 층 · 거리 · 추정(오른쪽 끝 맞춤)
         const double xNo = kL, xKind = kL + 20, xName = kL + 80, nameEnd = kL + 275;   // 구분 칸은 "대형 사업장"까지

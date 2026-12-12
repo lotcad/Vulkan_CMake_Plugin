@@ -9,7 +9,10 @@
 //   around    고른 건물 둘레 반경(기본 500 m) 안 건물을 용도별로 세고, 이름 있는 업무시설(공공·기업)을 고객 후보로
 //             연면적 순 목록 → 번호로 고르면 후보지 A·B·C 딱지(type site)로 그 건물에 붙인다(.lot 에 남음).
 //             추정 인원 = 연면적 ÷ 15 m²(가정). 장면에 보이는 고객 건물은 강조(보기 상태 — 저장 안 됨).
-//   sites · siterm · sitereport  후보지 목록(모든 탭 공통 ~/.lotcad/site_candidates.json) · 빼기 · 비교 보고서 PDF
+//   sites · siterm · sitereport  후보지 목록(모든 탭 공통 ~/.lotcad/site_candidates.json) · 빼기 · 비교 보고서 PDF(만든 뒤 기본 앱으로 연다)
+//   sitego    후보지로 가기 — "A" = 그 건물로 가서 그 층 배치를 보이고 패널 ⑤ 에 자세히, "A 3" = 3층으로 바꿔 다시 배치·분석
+//             (패널 ⑤: 순위 줄을 누르면 같은 일 + 보고서 한 장처럼 자세히 · 층 단추 · 고객 체크(끄면 셈에서 뺌) · 목록에서 빼기)
+//   건물 자료에 없는 주소(새 건물): 상가정보에서 그 주소 가게들의 자리를 찾아 가상 상자(전용면적 크기, 주소 뒤 "85㎡"·"30평")를 세우고 후보지로 쓴다
 //             (점수 = 표적 고객 35 · 가까움 20 · 규모 15 → 100점, 경쟁·영업은 상가정보가 없어 뺌 — site_report)
 //   interior · interiorclear  고른 건물의 몇 층에 인테리어 컨셉대로 가구를 놓는다(가상 — interior_layout) · 지운다
 //   siteai    Claude 연동 — 할 가게 글을 Claude API(claude-opus-5-5)로 업종 설정표로 읽는다(claude_ai). 키: 클립보드에서 · 지우기 · 끄기·켜기.
@@ -40,6 +43,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -50,6 +54,16 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#pragma comment(lib, "shell32.lib")
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
+#endif
 
 namespace {
 
@@ -413,19 +427,26 @@ namespace {
         return files;
     }
 
+    double g_pendingArea = 0;   // 주소에 적은 전용면적 m²(0 = 안 적음) — 건물 자료에 없는 건물의 가상 상자 크기
+
+    void sayNotFound(const std::string& t, const std::string& where) {
+        print("[주소] 못 찾았습니다 (" + t + ", " + where + ") — 법정동 이름과 지번을 확인하세요. 도로명 주소는 아직 못 씁니다");
+        if (where.find("전체") != std::string::npos)
+            print("  다른 시도라면 시·군 이름을 앞에 붙이세요(예: 해운대구 우동 1234) — 그 시도 자료가 없으면 어느 파일이 필요한지 알려 줍니다");
+        CAD_ShowMessage("주소: 못 찾았습니다", 4.0);
+        g_pendingFloor = PendingFloor{};
+        g_pendingArea = 0;
+    }
+    // 건물 자료에 없으면 상가정보의 그 주소 가게 자리로(아래 가상 상자)
+    void startShopPlaceSearch(const site::AddressQuery& q, const std::vector<std::string>& codes, const std::string& t, const std::string& where);
+
     // 엔진 스레드 — 훑은 결과를 고를 것으로
     void onSearchDone(const std::vector<site::ShpFile>& files, const site::SearchResult& r, const std::string& boundsError,
-                      const std::string& where) {
+                      const std::string& where, const site::AddressQuery& q, const std::vector<std::string>& codes) {
         char t[64];
         std::snprintf(t, sizeof t, "%.1f초", r.seconds);
         if (!r.error.empty()) print("[주소] " + r.error);
-        if (r.hits.empty()) {
-            print(std::string("[주소] 못 찾았습니다 (") + t + ", " + where + ") — 법정동 이름과 지번을 확인하세요. 도로명 주소는 아직 못 씁니다");
-            if (where.find("전체") != std::string::npos)
-                print("  다른 시도라면 시·군 이름을 앞에 붙이세요(예: 해운대구 우동 1234) — 그 시도 자료가 없으면 어느 파일이 필요한지 알려 줍니다");
-            CAD_ShowMessage("주소: 못 찾았습니다", 4.0);
-            return;
-        }
+        if (r.hits.empty()) { startShopPlaceSearch(q, codes, t, where); return; }
         if (!boundsError.empty()) print("[주소] 자리 읽기: " + boundsError);
         std::vector<Choice> choices;
         for (const auto& parcel : site::groupByParcel(r.hits)) {
@@ -488,11 +509,11 @@ namespace {
         else for (const auto& c : have) where += (where.empty() ? "" : " · ") + site::sidoShort(c);
         print("[주소] " + where + " · 파일 " + std::to_string(files.size()) + "개에서 찾는 중…");
         CAD_ShowMessage("주소 찾는 중…", 2.0);
-        runInBackground([q, files = std::move(files), where]() -> Finish {
+        runInBackground([q, files = std::move(files), where, have]() -> Finish {
             auto r = std::make_shared<site::SearchResult>(site::searchBuildings(files, q, kMaxHits, &g_cancel));
             auto boundsError = std::make_shared<std::string>();
             if (!g_cancel) site::fillBounds(files, r->hits, boundsError.get());
-            return [files, r, boundsError, where] { onSearchDone(files, *r, *boundsError, where); };
+            return [files, r, boundsError, where, q, have] { onSearchDone(files, *r, *boundsError, where, q, have); };
         });
     }
 
@@ -513,6 +534,7 @@ namespace {
         std::string addr;
         double radius = 500;
         std::string floorText = "1";
+        std::string sel, confirmRm;   // ⑤ 고른 후보지 글자 · 빼기를 한 번 누른 후보지(두 번 눌러야 뺀다)
         site::Settings settings;   // 가중치 · 표적 비율 · 가입률(~/.lotcad/site_settings.json)
     } g_ui;
 
@@ -535,6 +557,8 @@ namespace {
     // 고른 객체 중 SHP 건물 — A1 들과 첫 객체
     std::map<std::string, std::vector<uint32_t>> sceneIdsByA1();
     std::string tagText(int32_t (*get)(uint32_t, char*, uint32_t), uint32_t id);
+    std::vector<uint32_t> sceneIdsOfKey(const std::string& a1);
+    bool vsiteKeyLabel(uint32_t id, uint32_t& marker, std::string& key, std::string& label, int* floors = nullptr);
 
     bool selectedBuildings(std::vector<std::string>& a1s, uint32_t& anchor, std::string& label) {
         const int32_t n = CAD_GetSelection(nullptr, 0);
@@ -548,7 +572,6 @@ namespace {
         // 층 표시·배치 객체를 골랐으면(주소+층 뒤에는 그것이 골라져 있다) 그 건물로
         {
             std::vector<uint32_t> more;
-            std::map<std::string, std::vector<uint32_t>> byA1;
             for (uint32_t id : ids) {
                 if (readShpAttrs(id, a, buf)) continue;
                 bool has = false;
@@ -556,9 +579,8 @@ namespace {
                 if (tagText(&CAD_GetPluginTagOwner, id) != kOwner || tagText(&CAD_GetPluginTagType, id) != "interior") continue;
                 mj::Value v;
                 if (!mj::parse(tagText(&CAD_GetPluginTagData, id), v)) continue;
-                if (byA1.empty()) byA1 = sceneIdsByA1();
-                auto it = byA1.find(v.str("a1"));
-                if (it != byA1.end()) more.insert(more.end(), it->second.begin(), it->second.end());
+                const auto found = sceneIdsOfKey(v.str("a1"));
+                more.insert(more.end(), found.begin(), found.end());
             }
             for (uint32_t id : more) if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
         }
@@ -577,6 +599,12 @@ namespace {
                 if (a1s.size() > 1) std::swap(a1s.front(), a1s.back());   // 첫 A1 = 딱지 붙는 건물(목록에서 같은 건물 찾기)
             }
         }
+        if (!anchor)   // 건물 자료에 없는 건물의 가상 상자
+            for (uint32_t id : ids) {
+                uint32_t marker = 0;
+                std::string key;
+                if (vsiteKeyLabel(id, marker, key, label)) { anchor = marker; a1s = {key}; break; }
+            }
         return anchor != 0;
     }
 
@@ -607,7 +635,7 @@ namespace {
     std::map<std::string, FloorInfo> g_siteFloors;
 
     void attachFloor(mj::Value& v, const std::string& a1) {
-        for (const char* k : {"floor", "floors", "concept", "interior"}) v.erase(k);
+        for (const char* k : {"floor", "concept", "interior"}) v.erase(k);   // floors(건물 층수)는 남긴다 — 패널 층 단추
         auto it = g_siteFloors.find(a1);
         if (it == g_siteFloors.end() || it->second.floor <= 0) return;
         v.set("floor", mj::Value::of(static_cast<double>(it->second.floor)));
@@ -651,6 +679,141 @@ namespace {
         for (uint32_t id : allObjectIds())
             if (readShpAttrs(id, a, buf) && !a["A1"].empty()) m[a["A1"]].push_back(id);
         return m;
+    }
+
+
+    // ── 건물 자료에 없는 건물 — 상가정보 자리에 세운 가상 상자(vsite) ─────────
+    // 새로 지은 건물은 건물통합정보에 늦게 들어간다(동탄 영천동 849 등). 상가정보에서 그 주소 가게들의 가운데를 얻어
+    // 전용면적 크기 상자를 세우고 딱지 type "vsite"(글은 "vsitetext")로 남긴다. 키 "v<x>_<y>"(EPSG:5186 m)가 후보지·층 배치에서 A1 자리를 대신한다.
+    struct VSite {
+        std::string key, label, building, sido, month;
+        double x = 0, y = 0, w = 10, d = 10;   // 가운데 · 상자 동서·남북 길이 m
+        int floors = 1, shops = 0;
+    };
+    bool isVirtualKey(const std::string& a1) { return a1.size() > 1 && a1[0] == 'v'; }
+
+    mj::Value vsiteJson(const VSite& v) {
+        mj::Value j = mj::Value::object();
+        j.set("key", mj::Value::of(v.key));
+        j.set("label", mj::Value::of(v.label));
+        if (!v.building.empty()) j.set("building", mj::Value::of(v.building));
+        j.set("sido", mj::Value::of(v.sido));
+        if (!v.month.empty()) j.set("month", mj::Value::of(v.month));
+        j.set("x", mj::Value::of(std::round(v.x * 100) / 100));
+        j.set("y", mj::Value::of(std::round(v.y * 100) / 100));
+        j.set("w", mj::Value::of(std::round(v.w * 100) / 100));
+        j.set("d", mj::Value::of(std::round(v.d * 100) / 100));
+        j.set("floors", mj::Value::of(static_cast<double>(v.floors)));
+        j.set("shops", mj::Value::of(static_cast<double>(v.shops)));
+        return j;
+    }
+    VSite vsiteFrom(const mj::Value& j) {
+        VSite v;
+        v.key = j.str("key");
+        v.label = j.str("label");
+        v.building = j.str("building");
+        v.sido = j.str("sido");
+        v.month = j.str("month");
+        v.x = j.num("x");
+        v.y = j.num("y");
+        v.w = std::max(2.0, j.num("w", 10));
+        v.d = std::max(2.0, j.num("d", 10));
+        v.floors = std::max(1, static_cast<int>(j.num("floors", 1)));
+        v.shops = static_cast<int>(j.num("shops"));
+        return v;
+    }
+    uint32_t vsiteMarker(const std::string& key, VSite* out = nullptr);
+    // 이 객체가 가상 상자(또는 그 글)면 상자 id(글이면 그 상자를 찾아서), 아니면 0
+    uint32_t vsiteAt(uint32_t id, VSite* out) {
+        bool has = false;
+        if (CAD_HasPluginTag(id, &has) != CAD_OK || !has || tagText(&CAD_GetPluginTagOwner, id) != kOwner) return 0;
+        const std::string type = tagText(&CAD_GetPluginTagType, id);
+        if (type != "vsite" && type != "vsitetext" && type != "site") return 0;
+        mj::Value v;
+        if (!mj::parse(tagText(&CAD_GetPluginTagData, id), v)) return 0;
+        if (type == "vsitetext") return vsiteMarker(v.str("key"), out);
+        // around 가 후보지로 삼으면 상자 딱지가 "site" 로 바뀌고 상자 정보는 그 안 "virtual" 에 남는다
+        if (type == "site") {
+            const mj::Value* vv = v.get("virtual");
+            if (!vv) return 0;
+            if (out) *out = vsiteFrom(*vv);
+            return id;
+        }
+        if (out) *out = vsiteFrom(v);
+        return id;
+    }
+    uint32_t vsiteMarker(const std::string& key, VSite* out) {
+        if (key.empty()) return 0;
+        for (uint32_t id : allObjectIds()) {
+            bool has = false;
+            if (CAD_HasPluginTag(id, &has) != CAD_OK || !has) continue;
+            const std::string type = tagText(&CAD_GetPluginTagType, id);
+            if (type != "vsite" && type != "site") continue;
+            VSite v;
+            if (vsiteAt(id, &v) && v.key == key) { if (out) *out = v; return id; }
+        }
+        return 0;
+    }
+    site::BuildingShape vsiteShape(const VSite& v) {
+        site::BuildingShape sh;
+        const double x0 = v.x - v.w / 2, x1 = v.x + v.w / 2, y0 = v.y - v.d / 2, y1 = v.y + v.d / 2;
+        sh.rings = {{{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}};
+        sh.box[0] = x0; sh.box[1] = y0; sh.box[2] = x1; sh.box[3] = y1;
+        return sh;
+    }
+    // 후보지·배치의 건물 키(A1 또는 가상 키) → 장면 객체들
+    std::vector<uint32_t> sceneIdsOfKey(const std::string& a1) {
+        if (a1.empty()) return {};
+        if (isVirtualKey(a1)) {
+            const uint32_t m = vsiteMarker(a1);
+            return m ? std::vector<uint32_t>{m} : std::vector<uint32_t>{};
+        }
+        auto byA1 = sceneIdsByA1();
+        auto it = byA1.find(a1);
+        return it == byA1.end() ? std::vector<uint32_t>{} : it->second;
+    }
+    // 가상 상자의 윤곽 — 장면에 없으면 후보지 목록의 "virtual" 에서
+    bool virtualShapeOf(const std::string& key, site::BuildingShape& out, int* floors = nullptr) {
+        VSite v;
+        if (!vsiteMarker(key, &v)) {
+            std::vector<mj::Value> reg;
+            std::string e;
+            bool found = false;
+            if (site::loadCandidates(reg, &e))
+                for (const auto& c : reg)
+                    if (c.str("a1") == key && c.get("virtual")) { v = vsiteFrom(*c.get("virtual")); found = true; break; }
+            if (!found) return false;
+        }
+        out = vsiteShape(v);
+        if (floors) *floors = v.floors;
+        return true;
+    }
+    // 건물 객체의 지상 층수 — SHP A26 또는 가상 상자(모르면 0)
+    int floorsOf(uint32_t id) {
+        VSite v;
+        if (vsiteAt(id, &v)) return v.floors;
+        std::map<std::string, std::string> a;
+        std::string buf;
+        return readShpAttrs(id, a, buf) ? std::max(1, std::atoi(a["A26"].c_str())) : 0;
+    }
+
+    // .shp 머리의 상자(Xmin Ymin Xmax Ymax, 작은 끝 double — 36바이트부터)
+    bool shpBox(const std::string& path, double box[4]) {
+        std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
+        unsigned char h[100];
+        if (!f.read(reinterpret_cast<char*>(h), sizeof h)) return false;
+        for (int i = 0; i < 4; ++i) std::memcpy(&box[i], h + 36 + 8 * i, 8);
+        return box[2] > box[0] && box[3] > box[1];
+    }
+
+    bool vsiteKeyLabel(uint32_t id, uint32_t& marker, std::string& key, std::string& label, int* floors) {
+        VSite v;
+        marker = vsiteAt(id, &v);
+        if (!marker) return false;
+        key = v.key;
+        label = v.label;
+        if (floors) *floors = v.floors;
+        return true;
     }
 
     int highlightCustomers(const std::vector<Customer>& cs) {
@@ -833,6 +996,12 @@ namespace {
         v.set("centre", std::move(centre));
         v.set("epsg", mj::Value::of(5186.0));
         v.set("savedAt", mj::Value::of(site::nowText("%Y-%m-%d %H:%M")));
+        {
+            VSite vs;
+            if (isVirtualKey(anchorA1) && vsiteAt(g_around.anchor, &vs)) v.set("virtual", vsiteJson(vs));
+            const int floors = floorsOf(g_around.anchor);
+            if (floors > 0) v.set("floors", mj::Value::of(static_cast<double>(floors)));
+        }
         attachFloor(v, anchorA1);
 
         if (CAD_SetPluginTag(g_around.anchor, kOwner, "site", mj::dump(v).c_str()) != CAD_OK) {
@@ -864,17 +1033,26 @@ namespace {
         g_around.anchor = anchor;
         g_around.label = label;
         g_around.centreA1s = a1s;
+        VSite vs;
+        const bool virt = a1s.size() == 1 && isVirtualKey(a1s.front()) && vsiteAt(anchor, &vs);
         // 좌표계가 같은 파일끼리만 — 중심 건물이 든 묶음에서 반경을 잰다(시도 경계를 넘는 반경도 같은 좌표계면 이어진다)
         auto groups = site::filesByProjection(dataIndex());
         if (groups.empty()) { dataFiles("[주변]"); return; }
         print("[주변] 반경 " + std::to_string(static_cast<int>(g_around.radius)) + " m 안 건물을 모으는 중…");
         const double radius = g_around.radius;
-        runInBackground([groups = std::move(groups), a1s, radius]() -> Finish {
+        runInBackground([groups = std::move(groups), a1s, radius, virt, vx = vs.x, vy = vs.y]() -> Finish {
             const auto t0 = std::chrono::steady_clock::now();
             auto err = std::make_shared<std::string>();
             auto bs = std::make_shared<std::vector<site::Building>>();
             double box[4] = {0, 0, 0, 0};
             for (const auto& files : groups) {
+                if (virt) {   // 가상 상자 — 가운데를 안다
+                    box[0] = box[2] = vx;
+                    box[1] = box[3] = vy;
+                    *bs = site::buildingsWithin(files, vx, vy, radius, &g_cancel, err.get());
+                    if (!bs->empty()) break;
+                    continue;
+                }
                 std::string e;
                 if (!site::locateBuildings(files, a1s, box, &g_cancel, &e)) { if (groups.size() == 1) *err = e; continue; }
                 *bs = site::buildingsWithin(files, 0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3]), radius, &g_cancel, err.get());
@@ -934,7 +1112,7 @@ namespace {
         for (const auto& r : site::rankCandidates(cands, g_ui.settings)) {
             const auto& c = cands[r.index];
             s += "\n  " + std::to_string(++k) + "위 " + c.str("letter") + " " + withCommas(r.score) + "점 · " + site::addressWithFloor(c) +
-                 " · 고객 " + std::to_string(c.arr("customers").size()) + "곳 · 표적 " + withCommas(r.targetPeople) + "명";
+                 " · 고객 " + std::to_string(site::activeCustomers(c).size()) + "곳 · 표적 " + withCommas(r.targetPeople) + "명";
             s += "\n      " + r.reason;
         }
         print(s);
@@ -945,7 +1123,7 @@ namespace {
         std::string text = inputText(r);
         std::vector<mj::Value> cands;
         if (!loadRegistry(cands, "[후보지]")) return;
-        for (char& c : text) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        for (char& c : text) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');   // 영문만(한글 UTF-8 은 그대로)
         std::vector<mj::Value> keep;
         std::string gone;
         const bool all = text == "ALL" || text == "*" || text == "\xEC\xA0\x84\xEB\xB6\x80";   // 전부
@@ -1011,16 +1189,38 @@ namespace {
         writeReportTo(path);
     }
 
+    // 만든 PDF 를 기본 앱(미리보기 · Acrobat …)으로 연다. LOTCAD_SITE_NO_OPEN 이 있으면 안 연다(자동 시험)
+    void openWithDefaultApp(const std::string& path) {
+        if (std::getenv("LOTCAD_SITE_NO_OPEN")) return;
+#ifdef _WIN32
+        const std::wstring w = std::filesystem::u8path(path).wstring();
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) print("  (PDF 를 열지 못했습니다 — 위 경로에서 여세요)");
+#else
+#ifdef __APPLE__
+        const char* tool = "/usr/bin/open";
+#else
+        const char* tool = "xdg-open";
+#endif
+        std::string p = path;
+        char* argv[] = {const_cast<char*>(tool), p.data(), nullptr};
+        pid_t pid = 0;
+        if (posix_spawnp(&pid, tool, nullptr, nullptr, argv, environ) != 0) { print("  (PDF 를 열지 못했습니다 — 위 경로에서 여세요)"); return; }
+        int st = 0;
+        waitpid(pid, &st, 0);   // open 은 앱에 맡기고 바로 끝난다
+#endif
+    }
+
     void writeReportTo(const std::string& path) {
         std::vector<mj::Value> cands;
         if (!loadRegistry(cands, "[보고서]")) return;
         std::string err;
         if (!site::writeReport(cands, reportFont(), path, "상권 비교 보고서", &err)) { print("[보고서] 못 만들었습니다: " + err); return; }
         const auto rs = site::rankCandidates(cands);
-        const std::string msg = "보고서: 후보지 " + std::to_string(cands.size()) + "곳 · 1위 " + cands[rs.front().index].str("letter") + " " +
+        const std::string msg = "보고서 PDF: 후보지 " + std::to_string(cands.size()) + "곳 · 1위 " + cands[rs.front().index].str("letter") + " " +
                                 withCommas(rs.front().score) + "점";
         print("[보고서] " + msg + "\n  " + path);
         CAD_ShowMessage(msg.c_str(), 5.0);
+        openWithDefaultApp(path);
     }
 
     void onSiteReport(void*) {
@@ -1091,13 +1291,21 @@ namespace {
             if (f > bestFloors || (f == bestFloors && named && !bestNamed)) { best = id; bestFloors = f; bestNamed = named; }
         }
         if (best && readShpAttrs(best, a, buf)) return take(best);
+        auto takeVirtual = [&](uint32_t id) {
+            uint32_t marker = 0;
+            if (!vsiteKeyLabel(id, marker, a1, label, &floors)) return false;
+            building = marker;
+            return true;
+        };
+        for (uint32_t id : ids) if (takeVirtual(id)) return true;
         for (uint32_t id : ids) {
             if (!tagOf(id, "interior", data)) continue;
             mj::Value v;
             if (!mj::parse(data, v)) continue;
-            const auto byA1 = sceneIdsByA1();
-            auto it = byA1.find(v.str("a1"));
-            if (it != byA1.end() && !it->second.empty() && readShpAttrs(it->second.front(), a, buf)) return take(it->second.front());
+            const auto found = sceneIdsOfKey(v.str("a1"));
+            if (found.empty()) continue;
+            if (takeVirtual(found.front())) return true;
+            if (readShpAttrs(found.front(), a, buf)) return take(found.front());
         }
         return false;
     }
@@ -1297,8 +1505,14 @@ namespace {
 
     void startInterior(uint32_t building, const std::string& a1, const std::string& label, int floor, int floors, const std::string& concept) {
         if (g_busy) { print("[층 배치] " + busyText()); return; }
-        auto files = dataFiles("[층 배치]");
-        if (files.empty()) return;
+        site::BuildingShape vshape;
+        const bool virt = isVirtualKey(a1);
+        if (virt && !virtualShapeOf(a1, vshape)) { print("[층 배치] 가상 상자 " + label + " 의 자리를 못 찾았습니다"); return; }
+        std::vector<site::ShpFile> files;
+        if (!virt) {
+            files = dataFiles("[층 배치]");
+            if (files.empty()) return;
+        }
         const auto read = conceptProgram(concept, "[층 배치]", [=] { startInterior(building, a1, label, floor, floors, concept); });
         if (!read) return;
         g_int.building = building;
@@ -1309,10 +1523,10 @@ namespace {
         g_int.concept = concept;
         g_ui.floorText = std::to_string(floor);
         print("[층 배치] " + label + " " + std::to_string(floor) + "층 윤곽을 읽는 중…");
-        runInBackground([files = std::move(files), building, a1, label, floor, floors, p = *read]() -> Finish {
-            auto shape = std::make_shared<site::BuildingShape>();
+        runInBackground([files = std::move(files), building, a1, label, floor, floors, p = *read, virt, vshape]() -> Finish {
+            auto shape = std::make_shared<site::BuildingShape>(vshape);
             auto err = std::make_shared<std::string>();
-            const bool ok = site::readBuildingShape(files, a1, *shape, &g_cancel, err.get());
+            const bool ok = virt || site::readBuildingShape(files, a1, *shape, &g_cancel, err.get());
             auto prog = std::make_shared<site::InteriorProgram>(p);
             auto fp = std::make_shared<site::FloorPlan>();
             if (ok) *fp = site::layoutFloor(shape->rings, *prog);
@@ -1460,13 +1674,19 @@ namespace {
         g_int.floors = floors;
         g_int.floor = pf.floor;
         if (!pf.concept.empty()) { startInterior(building, a1, label, pf.floor, floors, pf.concept); return; }
-        auto files = dataFiles("[층]");
-        if (files.empty()) return;
+        site::BuildingShape vshape;
+        const bool virt = isVirtualKey(a1);
+        if (virt && !virtualShapeOf(a1, vshape)) { print("[층] 가상 상자의 자리를 못 찾았습니다"); return; }
+        std::vector<site::ShpFile> files;
+        if (!virt) {
+            files = dataFiles("[층]");
+            if (files.empty()) return;
+        }
         const int floor = pf.floor;
-        runInBackground([files = std::move(files), building, a1, label, floor, floors]() -> Finish {
-            auto shape = std::make_shared<site::BuildingShape>();
+        runInBackground([files = std::move(files), building, a1, label, floor, floors, virt, vshape]() -> Finish {
+            auto shape = std::make_shared<site::BuildingShape>(vshape);
             auto err = std::make_shared<std::string>();
-            const bool ok = site::readBuildingShape(files, a1, *shape, &g_cancel, err.get());
+            const bool ok = virt || site::readBuildingShape(files, a1, *shape, &g_cancel, err.get());
             return [=] {
                 if (!ok) { print("[층] 윤곽을 못 읽었습니다: " + *err); return; }
                 markFloor(building, a1, label, floor, floors, *shape);
@@ -1496,9 +1716,17 @@ namespace {
     // ── 가게 분석 — 모든 후보지에 같은 가게(예시 HTML 의 접근) ───────────────
     // 설정의 가게 컨셉(g_ui.settings.concept)을 후보지마다 그 층(안 정했으면 1층)에 가상 배치해 홀 가구 대수를 세고(규모),
     // 상가정보로 반경 안 같은 업종 가게를 센다(경쟁) → 후보지 store · competition. 장면에 열린 후보지 건물에는 실제로 배치한다.
-    struct AnalysisItem { std::string letter, a1, sido, label; int floor = 1, floors = 0; double cx = 0, cy = 0, radius = 500; };
+    struct AnalysisItem {
+        std::string letter, a1, sido, label;
+        int floor = 1, floors = 0;
+        double cx = 0, cy = 0, radius = 500;
+        bool virt = false;              // 건물 자료에 없는 건물 — 가상 상자 윤곽
+        site::BuildingShape vshape;
+    };
     struct AnalysisOut { bool shapeOk = false; site::BuildingShape shape; site::FloorPlan fp; site::Competition comp; std::string err; };
     bool g_shopImportTried = false;
+    std::string g_focusAfter;                    // 분석이 끝나면 이 후보지로(패널 층 단추)
+    void focusCandidate(const std::string& letter);
 
     std::string shopNeedText() {
         return "경쟁 가게 자료가 없습니다 — 공공데이터포털 '소상공인시장진흥공단_상가(상권)정보'(data.go.kr 15083033, 로그인 없이 받음) zip 을 "
@@ -1586,21 +1814,27 @@ namespace {
         // 장면에 열린 후보지 건물에는 실제로 놓는다
         const auto byA1 = sceneIdsByA1();
         int placed = 0;
-        std::map<std::string, std::string> a;
-        std::string buf;
         for (std::size_t i = 0; i < items.size(); ++i) {
             const auto& o = outs[i];
-            auto f = byA1.find(items[i].a1);
-            if (!o.shapeOk || !o.fp.ok || f == byA1.end() || f->second.empty()) continue;
+            if (!o.shapeOk || !o.fp.ok) continue;
+            std::vector<uint32_t> ids;
+            if (items[i].virt) ids = sceneIdsOfKey(items[i].a1);
+            else if (auto f = byA1.find(items[i].a1); f != byA1.end()) ids = f->second;
+            if (ids.empty()) continue;
             int floors = items[i].floors;
-            if (floors <= 0 && readShpAttrs(f->second.front(), a, buf)) floors = std::max(1, std::atoi(a["A26"].c_str()));
+            if (floors <= 0) floors = floorsOf(ids.front());
             if (items[i].floor > std::max(1, floors)) continue;
-            placeInterior(f->second.front(), items[i].a1, items[i].label, items[i].floor, std::max(1, floors), prog, o.fp, o.shape);
+            placeInterior(ids.front(), items[i].a1, items[i].label, items[i].floor, std::max(1, floors), prog, o.fp, o.shape);
             ++placed;
         }
         if (placed) print("  장면에 열린 후보지 " + std::to_string(placed) + "곳에는 가구를 놓았습니다(인테리어(가상) 도면층)");
         if (!quiet || placed) CAD_ShowMessage(("가게 분석: 후보지 " + std::to_string(items.size()) + "곳").c_str(), 4.0);
         refreshPanel();
+        if (!g_focusAfter.empty()) {   // 패널에서 층을 바꾼 후보지로 돌아간다
+            const std::string L = g_focusAfter;
+            g_focusAfter.clear();
+            focusCandidate(L);
+        }
     }
 
     void startAnalysis(bool quiet) {
@@ -1647,6 +1881,13 @@ namespace {
             if (ce.size() >= 2) { it.cx = ce[0].n; it.cy = ce[1].n; }
             it.radius = c.num("radius", 500);
             it.sido = site::sidoOfWord(it.label.substr(0, it.label.find(' ')));
+            if (const mj::Value* vj = c.get("virtual")) {
+                const VSite vs = vsiteFrom(*vj);
+                it.virt = true;
+                it.vshape = vsiteShape(vs);
+                if (!vs.sido.empty()) it.sido = vs.sido;
+                if (it.floors <= 0) it.floors = vs.floors;
+            }
             if (!it.a1.empty()) items.push_back(std::move(it));
         }
         if (!quiet || items.size() > 0)
@@ -1656,7 +1897,8 @@ namespace {
             auto outs = std::make_shared<std::vector<AnalysisOut>>(items.size());
             for (std::size_t i = 0; i < items.size() && !g_cancel; ++i) {
                 auto& o = (*outs)[i];
-                o.shapeOk = site::readBuildingShape(files, items[i].a1, o.shape, &g_cancel, &o.err);
+                if (items[i].virt) { o.shape = items[i].vshape; o.shapeOk = true; }
+                else o.shapeOk = site::readBuildingShape(files, items[i].a1, o.shape, &g_cancel, &o.err);
                 if (o.shapeOk) o.fp = site::layoutFloor(o.shape.rings, prog);
                 if (!classes.empty() && !shops.empty() && items[i].cx != 0)
                     o.comp = site::countCompetitors(site::shopFilesFor(shops, items[i].sido.empty() ? "11" : items[i].sido), classes, items[i].cx,
@@ -1787,9 +2029,382 @@ namespace {
         if (CAD_EdGetString("Claude [키/지우기/끄기/켜기/다시] <상태만>:", &o) != CAD_OK) print("[Claude] 물을 수 없습니다: " + lastError());
     }
 
-    // ── 명령 ────────────────────────────────────────────────────────────────
-    void startAddress(const std::string& text) {
+    // ── 건물 자료에 없는 건물 — 가상 상자 세우기 ───────────────────────────
+    // 그 자리를 담은 건물 자료 파일을 열고(둘레가 보이게), 가까운 실제 건물 하나로 파일 좌표 ↔ 장면 좌표를 맞춰 상자를 세운다.
+    const char* kVirtualLayer = "후보지(가상 건물)";
+    static const uint32_t kBoxIdx[36] = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
+                                         1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7};
+
+    // 그 시도 자료 중 (x,y) 를 담은 .shp(머리 상자로)
+    std::vector<site::ShpFile> filesAt(const std::string& sido, double x, double y) {
+        const auto idx = dataIndex();
+        const auto files = sido.empty() ? idx.all() : idx.forRegions({sido});
+        std::vector<site::ShpFile> out;
+        double b[4];
+        for (const auto& f : files)
+            if (shpBox(f.shp, b) && x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]) out.push_back(f);
+        return out;
+    }
+
+    bool openAround(const site::ShpFile& f, double x, double y, double r, const char* tag) {
+        char cmd[2048];
+        std::snprintf(cmd, sizeof cmd, "open \"%s\" %.2f,%.2f %.0f", f.shp.c_str(), x, y, r);
+        print(std::string(tag) + " 여는 중: " + std::filesystem::u8path(f.shp).filename().u8string() + " 반경 " +
+              std::to_string(static_cast<int>(r)) + " m");
+        if (CAD_ExecuteCommand(cmd) != CAD_OK) { print(std::string(tag) + " 열기 실패: " + lastError()); return false; }
+        return true;
+    }
+
+    void removeVirtualMarker(const std::string& key) {
+        for (uint32_t id : allObjectIds()) {
+            bool has = false;
+            if (CAD_HasPluginTag(id, &has) != CAD_OK || !has || tagText(&CAD_GetPluginTagOwner, id) != kOwner) continue;
+            const std::string type = tagText(&CAD_GetPluginTagType, id);
+            if (type != "vsite" && type != "vsitetext" && type != "site") continue;
+            mj::Value v;
+            if (!mj::parse(tagText(&CAD_GetPluginTagData, id), v)) continue;
+            const mj::Value* vv = type == "site" ? v.get("virtual") : &v;
+            if (vv && vv->str("key") == key) CAD_DeleteObject(id);
+        }
+    }
+
+    void placeVirtualSite(const VSite& vs, const site::ShpFile& file, const std::vector<site::Building>& near,
+                          const std::vector<site::BuildingShape>& shapes, const std::function<void(uint32_t)>& then) {
+        if (shapes.empty()) { print("[주소] 그 자리 2 km 안에 건물 자료가 없어 장면 좌표를 맞출 수 없습니다 — 가상 상자를 못 세웠습니다"); return; }
+        auto findRef = [&](uint32_t& id, std::size_t& k) {
+            const auto byA1 = sceneIdsByA1();
+            for (k = 0; k < shapes.size(); ++k) {
+                auto it = byA1.find(near[k].a1);
+                if (it != byA1.end() && !it->second.empty()) { id = it->second.front(); return true; }
+            }
+            return false;
+        };
+        uint32_t ref = 0;
+        std::size_t k = 0;
+        if (!findRef(ref, k)) {
+            // 기준 건물이 멀면(새 동네) 그 건물까지 닿게 엽니다
+            const double r = std::max(kOpenRadiusM, std::ceil((near.empty() ? 0.0 : near.front().dist) + 100.0));
+            if (!openAround(file, vs.x, vs.y, r, "[주소]")) return;
+            if (!findRef(ref, k)) { print("[주소] 열었지만 둘레 건물을 장면에서 못 찾았습니다 — 가상 상자를 못 세웠습니다"); return; }
+        }
+        CAD_GeVec3 mn{}, mx{};
+        if (CAD_EntityGetExtents(ref, &mn, &mx) != CAD_OK) { print("[주소] 둘레 건물 범위를 못 읽었습니다: " + lastError()); return; }
+        const double* sb = shapes[k].box;
+        const double bw = sb[2] - sb[0], bh = sb[3] - sb[1];
+        const double sx = bw > 0.1 ? (mx.x - mn.x) / bw : 1000.0, sy = bh > 0.1 ? (mx.y - mn.y) / bh : 1000.0;
+        auto scene = [&](double x, double y, double z) { return CAD_GeVec3{mn.x + (x - sb[0]) * sx, mn.y + (y - sb[1]) * sy, z}; };
+        removeVirtualMarker(vs.key);
+        const auto shape = vsiteShape(vs);
+        const double* b = shape.box;
+        const double z0 = mn.z, z1 = z0 + vs.floors * kDefaultFloorMm;
+        const double xs[4] = {b[0], b[2], b[2], b[0]}, ys[4] = {b[1], b[1], b[3], b[3]};
+        CAD_GeVec3 pts[8];
+        for (int i = 0; i < 4; ++i) { pts[i] = scene(xs[i], ys[i], z0); pts[i + 4] = scene(xs[i], ys[i], z1); }
+        uint32_t id = 0;
+        if (CAD_CreateMesh(pts, 8, kBoxIdx, 36, nullptr, nullptr, &id) != CAD_OK) { print("[주소] 가상 상자를 못 만들었습니다: " + lastError()); return; }
+        uint32_t layer = 0;
+        if (CAD_FindLayer(kVirtualLayer, &layer) != CAD_OK) CAD_CreateLayer(kVirtualLayer, &layer);
+        CAD_SetColor(id, CAD_Color{0.95, 0.55, 0.15});
+        CAD_SetObjectOpacity(id, 0.6);
+        if (layer) CAD_SetObjectLayer(id, layer);
+        CAD_SetPluginTag(id, kOwner, "vsite", mj::dump(vsiteJson(vs)).c_str());
+        mj::Value small = mj::Value::object();
+        small.set("key", mj::Value::of(vs.key));
+        const double textH = std::clamp(std::min(vs.w, vs.d) * 1000.0 / 14.0, 400.0, 1500.0);   // 상자가 작으면 글도 작게
+        uint32_t tid = 0;
+        if (CAD_CreateText(scene(b[0], b[1] - 4.0, z1 + 500.0), (vs.label + " — 건물 자료에 없음(가상 상자)").c_str(), textH, nullptr, &tid) == CAD_OK) {
+            CAD_SetColor(tid, CAD_Color{0.75, 0.30, 0.05});
+            if (layer) CAD_SetObjectLayer(tid, layer);
+            CAD_SetPluginTag(tid, kOwner, "vsitetext", mj::dump(small).c_str());
+        }
+        CAD_SetSelection(&id, 1, CAD_SELECT_REPLACE);
+        CAD_SetView(CAD_VIEW_ISOMETRIC);
+        CAD_FocusSelected();
+        CAD_ShowMessage((vs.label + " (가상 상자)").c_str(), 5.0);
+        refreshPanel();
+        if (then) then(id);
+    }
+
+    void showVirtualSite(const VSite& vs, std::function<void(uint32_t)> then) {
         if (g_busy) { print("[주소] " + busyText()); return; }
+        auto files = filesAt(vs.sido, vs.x, vs.y);
+        if (files.empty()) {
+            print("[주소] 그 자리를 담은 건물 자료 파일이 없습니다(" + (vs.sido.empty() ? std::string("시도 모름") : site::sidoShort(vs.sido)) +
+                  ") — 둘레를 열 수 없어 가상 상자를 못 세웁니다");
+            return;
+        }
+        runInBackground([vs, files = std::move(files), then = std::move(then)]() -> Finish {
+            auto near = std::make_shared<std::vector<site::Building>>();
+            auto shapes = std::make_shared<std::vector<site::BuildingShape>>();
+            auto file = std::make_shared<site::ShpFile>(files.front());
+            std::string e;
+            // 새로 지은 동네는 건물 자료에 둘레가 비어 있을 수 있어 반경을 넓혀 가며 기준 건물을 찾습니다
+            for (double r : {150.0, 600.0, 2000.0}) {
+                for (const auto& f : files) {
+                    *near = site::buildingsWithin({f}, vs.x, vs.y, r, &g_cancel, &e);
+                    if (!near->empty()) { *file = f; break; }
+                }
+                if (!near->empty()) break;
+            }
+            std::sort(near->begin(), near->end(), [](const site::Building& a, const site::Building& b) { return a.dist < b.dist; });
+            if (near->size() > 3) near->resize(3);
+            for (const auto& bd : *near) {
+                site::BuildingShape sh;
+                if (!site::readBuildingShape({*file}, bd.a1, sh, &g_cancel, &e)) break;
+                shapes->push_back(std::move(sh));
+            }
+            return [vs, file, near, shapes, then] { placeVirtualSite(vs, *file, *near, *shapes, then); };
+        });
+    }
+
+    // ── 주소가 건물 자료에 없을 때 — 상가정보의 그 주소 가게 자리 ──────────
+    constexpr double kDefaultUnitM2 = 100.0;   // 전용면적을 모를 때 가상 상자(가정)
+    std::vector<site::ShopPlace> g_places;
+
+    void adoptPlace(const site::ShopPlace& p) {
+        VSite vs;
+        vs.x = p.x;
+        vs.y = p.y;
+        vs.key = "v" + std::to_string(std::llround(p.x)) + "_" + std::to_string(std::llround(p.y));
+        vs.sido = site::sidoOfWord(p.address.substr(0, p.address.find(' ')));
+        vs.label = p.address + (p.building.empty() ? std::string() : " · " + p.building);
+        vs.building = p.building;
+        vs.month = p.month;
+        vs.shops = p.shops;
+        const double area = g_pendingArea > 0 ? g_pendingArea : kDefaultUnitM2;
+        vs.w = vs.d = std::sqrt(area);
+        vs.floors = std::max({1, p.maxFloor, g_pendingFloor.floor, g_pendingFloor.total});
+        std::string samples;
+        for (const auto& sm : p.samples) samples += "\n    " + sm;
+        print("[주소] 건물 자료(건물통합정보)에 없는 건물입니다 — 새로 지어 아직 자료에 없을 수 있습니다.\n  상가정보 " + p.month +
+              " 에 그 주소 가게가 " + std::to_string(p.shops) + "곳 있어 그 자리로 대신합니다: " + vs.label + samples +
+              "\n  가상 상자 " + withCommas(area) + " m²" +
+              (g_pendingArea > 0 ? std::string("(적은 전용면적)") : std::string("(전용면적을 몰라 100 m² 가정 — 주소 뒤에 85㎡·30평처럼 적으면 그 크기)")) + " · " +
+              std::to_string(vs.floors) + "층 — 실제 건물 모양이 아닙니다");
+        g_pendingArea = 0;
+        showVirtualSite(vs, [](uint32_t) {
+            const PendingFloor pf = g_pendingFloor;
+            g_pendingFloor = PendingFloor{};
+            if (pf.floor > 0 || !pf.word.empty()) goToFloor(pf);
+        });
+    }
+
+    void gotPlaceNumber(const CAD_EdInputResult* r, void*) {
+        if (r->status == CAD_ED_RESULT_CANCEL) { g_places.clear(); g_pendingFloor = PendingFloor{}; g_pendingArea = 0; return; }
+        const int k = static_cast<int>(r->value);
+        if (k < 1 || k > static_cast<int>(g_places.size())) { print("[주소] 1~" + std::to_string(g_places.size()) + " 중에서 고르세요"); g_places.clear(); return; }
+        const site::ShopPlace p = g_places[static_cast<std::size_t>(k - 1)];
+        g_places.clear();
+        adoptPlace(p);
+    }
+
+    void startShopPlaceSearch(const site::AddressQuery& q, const std::vector<std::string>& codes, const std::string& t, const std::string& where) {
+        if (q.jibun.empty()) { sayNotFound(t, where); return; }
+        const auto shops = site::findShopFiles(loadDirs());
+        std::vector<site::ShopFile> files;
+        for (const auto& f : shops) {
+            bool want = codes.empty();
+            for (const auto& c : f.sidos) if (std::find(codes.begin(), codes.end(), c) != codes.end()) want = true;
+            if (want) files.push_back(f);
+        }
+        if (files.empty()) {
+            sayNotFound(t, where);
+            print("  (새로 지은 건물은 건물 자료에 늦게 들어갑니다 — 상가정보가 있으면 그 주소 가게 자리로 찾습니다. " + shopNeedText() + ")");
+            return;
+        }
+        print("[주소] 건물 자료에 없습니다 (" + t + ") — 상가정보에서 그 주소의 가게를 찾는 중…");
+        runInBackground([q, files, t, where]() -> Finish {
+            auto places = std::make_shared<std::vector<site::ShopPlace>>(site::findShopPlaces(files, q.names, q.jibun, q.san, &g_cancel));
+            return [places, t, where] {
+                if (places->empty()) { sayNotFound(t, where); return; }
+                if (places->size() == 1) { adoptPlace(places->front()); return; }
+                g_places = *places;
+                if (g_places.size() > kMaxList) g_places.resize(kMaxList);
+                std::string list = "[주소] 건물 자료에는 없고 상가정보에 같은 주소가 " + std::to_string(g_places.size()) + "곳:";
+                for (std::size_t i = 0; i < g_places.size(); ++i)
+                    list += "\n  " + std::to_string(i + 1) + ") " + g_places[i].address + (g_places[i].building.empty() ? "" : " · " + g_places[i].building) +
+                            " (가게 " + std::to_string(g_places[i].shops) + "곳)";
+                print(list);
+                CAD_EdInputOptions o = {};
+                o.size = sizeof o;
+                o.flags = CAD_ED_NO_ZERO | CAD_ED_NO_NEGATIVE;
+                o.hasDefault = true;
+                o.defaultValue = 1;
+                o.onDone = &gotPlaceNumber;
+                const std::string prompt = "번호 (1-" + std::to_string(g_places.size()) + ") <1>:";
+                if (CAD_EdGetInteger(prompt.c_str(), &o) != CAD_OK) print("[주소] 번호를 물을 수 없습니다: " + lastError());
+            };
+        });
+    }
+
+    // ── 패널 ⑤ — 후보지 하나를 골라 보고서처럼 보기 ────────────────────────
+    bool findCandidate(const std::string& letter, std::vector<mj::Value>& reg, std::size_t& at) {
+        std::string err;
+        if (letter.empty() || !site::loadCandidates(reg, &err)) return false;
+        for (at = 0; at < reg.size(); ++at) if (reg[at].str("letter") == letter) return true;
+        return false;
+    }
+
+    // 그 건물·층의 배치 바닥판(없으면 층 표시) — 0 = 없음
+    uint32_t interiorPlate(const std::string& a1, int floor) {
+        uint32_t any = 0;
+        std::string data;
+        for (uint32_t id : allObjectIds()) {
+            if (!tagOf(id, "interior", data)) continue;
+            mj::Value v;
+            if (!mj::parse(data, v) || v.str("a1") != a1 || static_cast<int>(v.num("floor")) != floor) continue;
+            if (v.get("program")) return id;
+            if (!any && v.get("label")) any = id;
+        }
+        return any;
+    }
+
+    // 후보지로 간다 — 장면에 없으면 그 자리를 열고(가상 상자는 다시 세우고), 그 층 배치가 있으면 그 바닥판을, 없으면 놓는다
+    void focusCandidate(const std::string& letter) {
+        std::vector<mj::Value> reg;
+        std::size_t at = 0;
+        if (!findCandidate(letter, reg, at)) { print("[후보지] " + letter + " 가 목록에 없습니다"); return; }
+        const mj::Value c = reg[at];
+        const std::string a1 = c.str("a1"), label = c.str("address");
+        const int floor = static_cast<int>(c.num("floor"));
+        auto ids = sceneIdsOfKey(a1);
+        if (ids.empty() && c.get("virtual")) {
+            if (g_busy) { print("[후보지] " + busyText()); return; }
+            const std::string L = letter;
+            showVirtualSite(vsiteFrom(*c.get("virtual")), [L](uint32_t) { focusCandidate(L); });
+            return;
+        }
+        if (ids.empty()) {
+            const auto& ce = c.arr("centre");
+            if (ce.size() < 2 || a1.empty()) { print("[후보지] " + letter + " 의 자리를 모릅니다(예전 목록)"); return; }
+            const auto files = filesAt(site::sidoOfWord(label.substr(0, label.find(' '))), ce[0].n, ce[1].n);
+            for (const auto& f : files) {
+                if (!openAround(f, ce[0].n, ce[1].n, kOpenRadiusM, "[후보지]")) return;
+                ids = sceneIdsOfKey(a1);
+                if (!ids.empty()) break;
+            }
+            if (ids.empty()) { print("[후보지] " + letter + " 건물을 장면에서 못 찾았습니다 — 건물 자료 폴더를 확인하세요"); return; }
+        }
+        const int floors = floorsOf(ids.front());
+        if (floors > 0 && static_cast<int>(c.num("floors")) != floors) {
+            reg[at].set("floors", mj::Value::of(static_cast<double>(floors)));
+            std::string e;
+            site::saveCandidates(reg, &e);
+        }
+        const uint32_t plate = floor > 0 ? interiorPlate(a1, floor) : 0;
+        if (plate) CAD_SetSelection(&plate, 1, CAD_SELECT_REPLACE);
+        else CAD_SetSelection(ids.data(), static_cast<uint32_t>(ids.size()), CAD_SELECT_REPLACE);
+        CAD_SetView(CAD_VIEW_ISOMETRIC);
+        CAD_FocusSelected();
+        print("[후보지] " + letter + " — " + site::addressWithFloor(c));
+        if (plate || floor <= 0 || floor > std::max(1, floors)) return;
+        const mj::Value* store = c.get("store");
+        if (store) startInterior(ids.front(), a1, label, floor, std::max(1, floors), store->str("concept", g_ui.settings.concept));
+        else goToFloor(PendingFloor{floor, false, 0, {}, {}});
+    }
+
+    // 층 단추 — 그 후보지의 층을 바꾸고 앞 층 배치를 지운 뒤 모든 후보지를 다시 배치·분석(규모가 바뀐다)
+    void setCandidateFloor(const std::string& letter, int n) {
+        if (g_busy) { print("[후보지] " + busyText()); return; }
+        std::vector<mj::Value> reg;
+        std::size_t at = 0;
+        if (!findCandidate(letter, reg, at)) return;
+        const int floors = static_cast<int>(reg[at].num("floors"));
+        if (n < 1 || (floors > 0 && n > floors)) { print("[후보지] 층은 1~" + std::to_string(std::max(1, floors))); return; }
+        reg[at].set("floor", mj::Value::of(static_cast<double>(n)));
+        std::string e;
+        if (!site::saveCandidates(reg, &e)) { print("[후보지] " + e); return; }
+        const std::string a1 = reg[at].str("a1");
+        g_siteFloors[a1] = FloorInfo{n, floors, {}, {}};
+        const auto ids = sceneIdsOfKey(a1);
+        double prev = -1;
+        if (!ids.empty() && removeInterior(a1, 0, &prev) > 0) CAD_SetObjectOpacity(ids.front(), prev > 0 ? prev : 1.0);
+        print("[후보지] " + letter + " → " + std::to_string(n) + "층 — 다시 배치·분석합니다");
+        g_focusAfter = letter;
+        startAnalysis(true);
+        if (!g_busy) { g_focusAfter.clear(); focusCandidate(letter); }   // 분석을 못 했으면(후보지 없음 등) 바로 간다
+    }
+
+    void removeCandidate(const std::string& letter) {
+        std::vector<mj::Value> reg;
+        std::size_t at = 0;
+        if (!findCandidate(letter, reg, at)) return;
+        reg.erase(reg.begin() + static_cast<std::ptrdiff_t>(at));
+        std::string e;
+        if (!site::saveCandidates(reg, &e)) { print("[후보지] " + e); return; }
+        print("[후보지] 뺐습니다: " + letter + " · 남은 " + std::to_string(reg.size()) + "곳 (건물 딱지·배치는 장면에 그대로)");
+    }
+
+    // 고객 체크 — 끄면 셈(표적·가까움·보고서)에서 빠진다
+    void toggleCustomer(const std::string& letter, std::size_t i, bool on) {
+        std::vector<mj::Value> reg;
+        std::size_t at = 0;
+        if (!findCandidate(letter, reg, at)) return;
+        for (auto& kv : reg[at].o) {
+            if (kv.first != "customers" || i >= kv.second.a.size()) continue;
+            if (on) kv.second.a[i].erase("off");
+            else kv.second.a[i].set("off", mj::Value::flag(true));
+        }
+        std::string e;
+        if (!site::saveCandidates(reg, &e)) print("[후보지] " + e);
+    }
+
+    // sitego — 패널 ⑤ 와 같은 일을 명령줄로: "A" = 그 후보지로 가서 자세히 · "A 3" = 3층으로 바꿔 다시 배치·분석
+    void gotSiteGo(const CAD_EdInputResult* r, void*) {
+        if (r->status == CAD_ED_RESULT_CANCEL) return;
+        std::string t = inputText(r);
+        std::string letter;
+        int floor = 0;
+        for (std::size_t i = 0; i < t.size(); ++i) {
+            const unsigned char ch = static_cast<unsigned char>(t[i]);
+            const bool ascii = ch < 0x80;
+            if (letter.empty() && ascii && std::isalpha(ch)) letter = std::string(1, static_cast<char>(std::toupper(ch)));
+            else if (ascii && std::isdigit(ch)) { floor = std::atoi(t.c_str() + i); break; }
+        }
+        if (letter.empty()) letter = g_ui.sel;
+        if (letter.empty()) { print("[후보지] 글자를 적으세요 (예: A · A 3)"); return; }
+        g_ui.sel = letter;
+        g_ui.confirmRm.clear();
+        if (floor > 0) setCandidateFloor(letter, floor);
+        else focusCandidate(letter);
+        refreshPanel();
+    }
+
+    void onSiteGo(void*) {
+        std::vector<mj::Value> cands;
+        if (!loadRegistry(cands, "[후보지]")) return;
+        std::string letters;
+        for (const auto& c : cands) letters += c.str("letter");
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.flags = CAD_ED_ALLOW_SPACES;
+        o.onDone = &gotSiteGo;
+        CAD_EdGetString(("후보지 글자 [층] (" + letters + " 중 — 예: A · A 3 = 3층으로 다시 배치):").c_str(), &o);
+    }
+
+    // ── 명령 ────────────────────────────────────────────────────────────────
+    // "85㎡" · "85m2" · "85 m²" · "30평" → m²(글에서 뺀다). 없으면 0
+    double takeArea(std::string& text) {
+        static const std::vector<std::pair<std::string, double>> units = {
+            {"\xE3\x8E\xA1", 1.0}, {"m\xC2\xB2", 1.0}, {"m2", 1.0}, {"M2", 1.0}, {"\xED\x8F\x89", 3.305785}};   // ㎡ m² 평
+        for (const auto& [u, k] : units) {
+            const std::size_t at = text.find(u);
+            if (at == std::string::npos) continue;
+            std::size_t e = at;
+            while (e > 0 && text[e - 1] == ' ') --e;
+            std::size_t b = e;
+            while (b > 0 && (std::isdigit(static_cast<unsigned char>(text[b - 1])) || text[b - 1] == '.')) --b;
+            if (b == e) continue;
+            const double v = std::atof(text.substr(b, e - b).c_str()) * k;
+            text.erase(b, at + u.size() - b);
+            if (v > 3 && v < 100000) return v;
+        }
+        return 0;
+    }
+
+    void startAddress(std::string text) {
+        if (g_busy) { print("[주소] " + busyText()); return; }
+        g_pendingArea = takeArea(text);
         const site::AddressQuery q = site::parseAddressQuery(text);
         if (q.names.empty()) { print("[주소] 법정동 이름을 함께 적으세요 (예: 풍덕천동 1234-5 3층)"); return; }
         g_pendingFloor = PendingFloor{q.floor, q.basement, q.totalFloors, q.floorWord, q.concept};
@@ -1996,21 +2611,96 @@ namespace {
                         "muted"));
         }
         add(row("sep"));
-        add(textRow("⑤ 후보지 (점수 차례)"));
+        add(textRow("⑤ 후보지 (점수 차례 — 누르면 그 후보지로 가서 자세히)"));
         {
             std::vector<mj::Value> cands;
             std::string err;
             if (!site::loadCandidates(cands, &err)) add(textRow(err, "danger"));
             else if (cands.empty()) add(textRow("아직 없습니다 — ②에서 고객을 골라 저장하면 생깁니다", "muted"));
             else {
+                const auto ranked = site::rankCandidates(cands, g_ui.settings);
+                bool selOk = false;
+                for (const auto& r : ranked) selOk |= cands[r.index].str("letter") == g_ui.sel;
+                if (!selOk) g_ui.sel = cands[ranked.front().index].str("letter");   // 처음엔 1위
                 int k = 0;
-                for (const auto& r : site::rankCandidates(cands, g_ui.settings)) {
+                for (const auto& r : ranked) {
                     const auto& c = cands[r.index];
-                    int corp = 0;
-                    for (const auto& g : c.arr("bigCorps")) corp += static_cast<int>(g.num("count"));
-                    add(textRow(std::to_string(++k) + "위 " + c.str("letter") + " " + withCommas(r.score) + "점 · " + site::addressWithFloor(c) + " · 고객 " +
-                                std::to_string(c.arr("customers").size()) + "곳" + (corp ? " · 대기업 " + std::to_string(corp) : std::string())));
-                    add(textRow("   " + r.reason, "muted"));
+                    const std::string L = c.str("letter");
+                    const bool on = L == g_ui.sel;
+                    ++k;
+                    add(buttonRow(("pick:" + L).c_str(), std::string(on ? "● " : "") + std::to_string(k) + "위 " + L + " " + withCommas(r.score) + "점 · " +
+                                                         site::addressWithFloor(c)));
+                    if (!on) {
+                        add(textRow("   표적 " + withCommas(r.targetPeople) + "명" + (r.compCount >= 0 ? " · 경쟁 " + withCommas(r.compCount) + "곳" : std::string()) +
+                                        (r.hall >= 0 ? " · 홀 " + withCommas(r.hall) + "대" : std::string()) +
+                                        (r.walk > 0 ? " · 걸어서 " + std::to_string(static_cast<int>(r.walk + 0.5)) + "분" : std::string()),
+                                    "muted"));
+                        continue;
+                    }
+                    // 고른 후보지 — 보고서 한 장처럼
+                    const site::Settings& st = g_ui.settings;
+                    add(textRow("후보지 " + L + " — " + std::to_string(k) + "위 · " + withCommas(r.score) + "점", "accent"));
+                    if (const mj::Value* vj = c.get("virtual"))
+                        add(textRow("건물 자료에 없는 건물 — 상가정보 자리에 세운 가상 상자(" + withCommas(vj->num("w") * vj->num("d")) + " m²)", "warn"));
+                    add(textRow(r.reason, "muted"));
+                    if (const mj::Value* store = c.get("store"))
+                        add(textRow("가게(가상, " + std::to_string(static_cast<int>(store->num("floor"))) + "층" +
+                                    (store->str("reader") == "claude" ? " · Claude 설정표" : "") + "): " + store->str("summary")));
+                    else add(textRow("가게 배치 없음 — ④ 모든 후보지에 배치·분석", "muted"));
+                    add(textRow("근무 " + withCommas(site::peopleOf(c)) + "명 → 표적 " + withCommas(r.targetPeople) + "명 · 예상 회원 " +
+                                withCommas(r.targetPeople * st.joinRate) + "명(가정)" +
+                                (r.walk > 0 ? " · 고객까지 걸어서 평균 " + std::to_string(static_cast<int>(r.walk + 0.5)) + "분" : std::string())));
+                    if (const mj::Value* comp = c.get("competition")) {
+                        std::string ct;
+                        const mj::Value* counts = comp->get("counts");
+                        const mj::Value* labels = comp->get("labels");
+                        if (counts)
+                            for (const auto& kv : counts->o)
+                                ct += (ct.empty() ? "" : ", ") + (labels && labels->get(kv.first) ? labels->str(kv.first) : kv.first) + " " + withCommas(kv.second.n) + "곳";
+                        char per[32];
+                        std::snprintf(per, sizeof per, "%.1f", r.compPer);
+                        add(textRow("경쟁: 반경 " + withCommas(comp->num("radius", c.num("radius"))) + " m 안 " + ct + " (표적 1천 명당 " + per + "곳)"));
+                        int m = 0;
+                        for (const auto& n : comp->arr("nearest")) {
+                            if (++m > 3) break;
+                            const std::string fl = n.str("floor");
+                            add(textRow("   " + n.str("cls") + " · " + n.str("name") + " · " + withCommas(n.num("dist")) + " m" +
+                                            (fl.empty() ? std::string() : " · " + fl + (fl.back() == '\xb5' ? "" : "층")),
+                                        "muted"));
+                        }
+                    }
+                    {
+                        std::string corps;
+                        for (const auto& g : c.arr("bigCorps"))
+                            corps += (corps.empty() ? "" : " · ") + g.str("group") + (g.num("count") > 1 ? " " + withCommas(g.num("count")) : std::string());
+                        add(textRow("반경 " + withCommas(c.num("radius")) + " m · 건물 " + withCommas(c.num("buildings")) + "동 · 업무시설 " +
+                                        withCommas(c.num("officeArea")) + " m²" + (corps.empty() ? std::string() : " · 대기업 " + corps),
+                                    "muted"));
+                    }
+                    // 층 — 단추(6개씩 한 줄), 층이 많으면 칸
+                    const int floors = static_cast<int>(c.num("floors"));
+                    const int floor = static_cast<int>(c.num("floor"));
+                    add(textRow("층" + (floors > 0 ? " (지상 " + std::to_string(floors) + "층)" : std::string(" (건물로 가면 층수를 압니다)")) +
+                                    " — 누르면 그 층에 다시 배치·분석"));
+                    if (floors > 0 && floors <= 30) {
+                        for (int f = 1; f <= floors; ++f)
+                            add(buttonRow(("fl" + std::to_string(f)).c_str(), std::string(f == floor ? "●" : "") + std::to_string(f) + "층", !busy, (f - 1) % 6 != 0));
+                    } else {
+                        add(fieldRow("selFloor", "층 (Enter)", floor > 0 ? std::to_string(floor) : std::string(), 60));
+                    }
+                    add(buttonRow("go", "건물로 가기", !busy));
+                    add(buttonRow("rm", g_ui.confirmRm == L ? "정말 빼기?" : "목록에서 빼기", true, true));
+                    const auto& cs = c.arr("customers");
+                    add(textRow("고객 " + std::to_string(site::activeCustomers(c).size()) + "/" + std::to_string(cs.size()) + "곳 — 체크를 끄면 셈에서 뺍니다"));
+                    for (std::size_t i = 0; i < cs.size(); ++i) {
+                        const auto& cu = cs[i];
+                        mj::Value ck = row("check", "[" + cu.str("kind") + (cu.str("group").empty() ? "" : " " + cu.str("group")) + "] " + cu.str("name") + " · " +
+                                                        withCommas(cu.num("people")) + "명 · 걸어서 " + std::to_string(static_cast<int>(cu.num("dist") / 80.0 + 0.5)) + "분",
+                                           ("k" + std::to_string(i)).c_str());
+                        ck.set("v", mj::Value::flag(site::customerOn(cu)));
+                        add(std::move(ck));
+                    }
+                    add(row("sep"));
                 }
             }
             add(textRow("무엇을 중요하게 볼까 (가중치 0~50)"));
@@ -2034,7 +2724,7 @@ namespace {
                 slider("targetRate", "표적 비율 그 밖 %", st.targetRate * 100, 5, 60, 0);
             }
             slider("joinRate", "가입률 %", st.joinRate * 100, 0.5, 5, 1);
-            add(buttonRow("report", "비교 보고서 PDF", !cands.empty()));
+            add(buttonRow("report", "보고서 출력 (PDF 로 저장하고 열기)", !cands.empty()));
         }
         if (CAD_SetPluginPanelForm(g_ui.item, mj::dump(rows).c_str()) != CAD_OK)
             std::printf("[SitePlugin] 패널을 못 그렸습니다: %s\n", lastError().c_str());
@@ -2092,6 +2782,21 @@ namespace {
             else if (!g_int.a1.empty()) clearInteriorOf(g_int.building, g_int.a1, g_int.label);
         }
         else if (what == "report") writeReportTo(defaultReportPath());
+        else if (what.rfind("pick:", 0) == 0) {
+            g_ui.sel = what.substr(5);
+            g_ui.confirmRm.clear();
+            focusCandidate(g_ui.sel);
+        }
+        else if (what == "go") focusCandidate(g_ui.sel);
+        else if (what == "rm") {
+            if (g_ui.confirmRm != g_ui.sel) g_ui.confirmRm = g_ui.sel;
+            else { removeCandidate(g_ui.sel); g_ui.confirmRm.clear(); g_ui.sel.clear(); }
+        }
+        else if (what.size() > 2 && what.rfind("fl", 0) == 0 && std::isdigit(static_cast<unsigned char>(what[2]))) setCandidateFloor(g_ui.sel, std::atoi(what.c_str() + 2));
+        else if (what == "selFloor") { if (std::atoi(text.c_str()) > 0) setCandidateFloor(g_ui.sel, std::atoi(text.c_str())); }
+        else if (what.size() > 1 && what[0] == 'k' && std::isdigit(static_cast<unsigned char>(what[1])) && v) {
+            toggleCustomer(g_ui.sel, static_cast<std::size_t>(std::atoi(what.c_str() + 1)), v->b);
+        }
         else if (what == "store") {
             if (!text.empty() && text != g_ui.settings.concept) {
                 g_ui.settings.concept = text;
@@ -2172,6 +2877,8 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     if (CAD_RegisterCommand("siteanalyze",   "가게 분석",    &onSiteAnalyze,   nullptr, g_id) != CAD_OK) return false;
     if (CAD_RegisterCommand("siteaudience",  "고객 성별·연령", &onSiteAudience, nullptr, g_id) != CAD_OK) return false;
     if (CAD_RegisterCommand("siteai",        "Claude 연동",   &onSiteAi,       nullptr, g_id) != CAD_OK) return false;
+    if (CAD_RegisterCommand("sitego",        "후보지로 가기",  &onSiteGo,       nullptr, g_id) != CAD_OK) return false;
+    CAD_AddUiItem(0, "상권", "후보지로 가기(층)", "sitego", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "Claude 연동(키·끄기)", "siteai", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "고객 성별·연령대", "siteaudience", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "가게 분석(모든 후보지)", "siteanalyze", "", g_id, nullptr);
