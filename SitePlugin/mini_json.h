@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <map>
 #include <memory>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,9 @@ struct Value {
         static const std::vector<Value> empty;
         const Value* v = get(k);
         return v && v->kind == Array ? v->a : empty;
+    }
+    void erase(const std::string& k) {
+        o.erase(std::remove_if(o.begin(), o.end(), [&](const std::pair<std::string, Value>& e) { return e.first == k; }), o.end());
     }
     Value& set(const std::string& k, Value v) {
         for (auto& kv : o) if (kv.first == k) { kv.second = std::move(v); return kv.second; }

@@ -528,6 +528,9 @@ namespace {
     } g_around;
 
     // 고른 객체 중 SHP 건물 — A1 들과 첫 객체
+    std::map<std::string, std::vector<uint32_t>> sceneIdsByA1();
+    std::string tagText(int32_t (*get)(uint32_t, char*, uint32_t), uint32_t id);
+
     bool selectedBuildings(std::vector<std::string>& a1s, uint32_t& anchor, std::string& label) {
         const int32_t n = CAD_GetSelection(nullptr, 0);
         std::vector<uint32_t> ids(n > 0 ? static_cast<std::size_t>(n) : 0);
@@ -537,6 +540,23 @@ namespace {
         }
         std::map<std::string, std::string> a;
         std::string buf;
+        // 층 표시·배치 객체를 골랐으면(주소+층 뒤에는 그것이 골라져 있다) 그 건물로
+        {
+            std::vector<uint32_t> more;
+            std::map<std::string, std::vector<uint32_t>> byA1;
+            for (uint32_t id : ids) {
+                if (readShpAttrs(id, a, buf)) continue;
+                bool has = false;
+                if (CAD_HasPluginTag(id, &has) != CAD_OK || !has) continue;
+                if (tagText(&CAD_GetPluginTagOwner, id) != kOwner || tagText(&CAD_GetPluginTagType, id) != "interior") continue;
+                mj::Value v;
+                if (!mj::parse(tagText(&CAD_GetPluginTagData, id), v)) continue;
+                if (byA1.empty()) byA1 = sceneIdsByA1();
+                auto it = byA1.find(v.str("a1"));
+                if (it != byA1.end()) more.insert(more.end(), it->second.begin(), it->second.end());
+            }
+            for (uint32_t id : more) if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+        }
         anchor = 0;
         bool named = false;
         for (uint32_t id : ids) {
@@ -575,6 +595,38 @@ namespace {
         if (p == std::string::npos) return {};
         const std::size_t e = d.find('"', p + key.size());
         return d.substr(p + key.size(), e == std::string::npos ? std::string::npos : e - p - key.size());
+    }
+
+    // 건물(a1)마다 고른 층 — 주소에 적은 층·층 배치가 남기고, 후보지 저장·목록이 가져간다
+    struct FloorInfo { int floor = 0, floors = 0; std::string concept, summary; };
+    std::map<std::string, FloorInfo> g_siteFloors;
+
+    void attachFloor(mj::Value& v, const std::string& a1) {
+        for (const char* k : {"floor", "floors", "concept", "interior"}) v.erase(k);
+        auto it = g_siteFloors.find(a1);
+        if (it == g_siteFloors.end() || it->second.floor <= 0) return;
+        v.set("floor", mj::Value::of(static_cast<double>(it->second.floor)));
+        v.set("floors", mj::Value::of(static_cast<double>(it->second.floors)));
+        if (!it->second.concept.empty()) v.set("concept", mj::Value::of(it->second.concept));
+        if (!it->second.summary.empty()) v.set("interior", mj::Value::of(it->second.summary));
+    }
+
+    // 이미 후보지인 건물이면 목록(과 그 건물의 딱지)에 층을 바로 반영
+    void updateCandidateFloor(const std::string& a1, uint32_t building) {
+        std::vector<mj::Value> registry;
+        std::string err;
+        if (a1.empty() || !site::loadCandidates(registry, &err)) return;
+        std::string letters;
+        for (auto& c : registry) {
+            if (c.str("a1") != a1) continue;
+            attachFloor(c, a1);
+            letters += c.str("letter");
+            if (!siteLetterOf(building).empty()) CAD_SetPluginTag(building, kOwner, "site", mj::dump(c).c_str());
+        }
+        if (letters.empty()) return;
+        if (!site::saveCandidates(registry, &err)) { print("[후보지] " + err); return; }
+        auto it = g_siteFloors.find(a1);
+        print("  후보지 " + letters + " 에 반영: " + (it == g_siteFloors.end() ? std::string("층 없음") : std::to_string(it->second.floor) + "층"));
     }
 
     // 다음 글자 — 지금 탭의 딱지와 후보지 목록(모든 탭) 둘 다 피한다
@@ -774,6 +826,7 @@ namespace {
         v.set("centre", std::move(centre));
         v.set("epsg", mj::Value::of(5186.0));
         v.set("savedAt", mj::Value::of(site::nowText("%Y-%m-%d %H:%M")));
+        attachFloor(v, anchorA1);
 
         if (CAD_SetPluginTag(g_around.anchor, kOwner, "site", mj::dump(v).c_str()) != CAD_OK) {
             print("[주변] 후보지 딱지를 못 붙였습니다: " + lastError());
@@ -785,7 +838,7 @@ namespace {
         if (!replaced) registry.push_back(v);
         if (!site::saveCandidates(registry, &err)) print("[주변] 후보지 목록을 못 썼습니다: " + err);
         highlightCustomers(chosen);
-        const std::string msg = "후보지 " + letter + " — " + g_around.label + " · 고객 " + std::to_string(chosen.size()) + "곳 · 추정 " +
+        const std::string msg = "후보지 " + letter + " — " + site::addressWithFloor(v) + " · 고객 " + std::to_string(chosen.size()) + "곳 · 추정 " +
                                 withCommas(static_cast<double>(people)) + "명";
         print("[주변] " + msg + " — 후보지 목록에 " + (replaced ? "고침" : "더함") + "(sites · sitereport), 딱지는 저장하면 .lot 에 남습니다");
         CAD_ShowMessage(msg.c_str(), 5.0);
@@ -870,7 +923,7 @@ namespace {
         int k = 0;
         for (const auto& r : site::rankCandidates(cands)) {
             const auto& c = cands[r.index];
-            s += "\n  " + std::to_string(++k) + "위 " + c.str("letter") + " " + withCommas(r.score) + "점 · " + c.str("address") +
+            s += "\n  " + std::to_string(++k) + "위 " + c.str("letter") + " " + withCommas(r.score) + "점 · " + site::addressWithFloor(c) +
                  " · 고객 " + std::to_string(c.arr("customers").size()) + "곳 · 추정 " + withCommas(c.num("people")) + "명";
             s += "\n      " + r.reason;
         }
@@ -1159,6 +1212,8 @@ namespace {
             CAD_FocusSelected();
         }
         g_int.summary = std::to_string(floor) + "층 · " + fp.summary;
+        g_siteFloors[a1] = FloorInfo{floor, floors, prog.concept, fp.summary};
+        updateCandidateFloor(a1, building);
         char fh[32];
         std::snprintf(fh, sizeof fh, "%.1f m", floorH / 1000.0);
         std::string s = "[층 배치] " + label + " · " + std::to_string(floor) + "/" + std::to_string(floors) + "층(층높이 " + fh + ")\n  " + fp.summary +
@@ -1296,6 +1351,8 @@ namespace {
         std::snprintf(fh, sizeof fh, "바닥 높이 %.1f m · 층높이 %.1f m", (z0 - mn.z) / 1000.0, floorH / 1000.0);
         print("[층] " + label + " · " + std::to_string(floor) + "/" + std::to_string(floors) + "층 표시(" + fh + ")\n  컨셉을 적으면(패널 ③ 또는 interior) 이 층에 가구를 놓습니다");
         CAD_ShowMessage((std::to_string(floor) + "층").c_str(), 4.0);
+        g_siteFloors[a1] = FloorInfo{floor, floors, {}, {}};
+        updateCandidateFloor(a1, building);
         refreshPanel();
     }
 
@@ -1353,6 +1410,7 @@ namespace {
         if (n > 0 && CAD_ObjectExists(building, &exists) == CAD_OK && exists) CAD_SetObjectOpacity(building, prev > 0 ? prev : 1.0);
         print(n ? "[층 배치] " + label + " 배치 " + std::to_string(n) + "개를 지웠습니다" : "[층 배치] " + label + " 에 배치가 없습니다");
         if (g_int.a1 == a1) g_int.summary.clear();
+        if (n > 0) { g_siteFloors.erase(a1); updateCandidateFloor(a1, building); }
         refreshPanel();
     }
 
@@ -1548,7 +1606,7 @@ namespace {
                     const auto& c = cands[r.index];
                     int corp = 0;
                     for (const auto& g : c.arr("bigCorps")) corp += static_cast<int>(g.num("count"));
-                    add(textRow(std::to_string(++k) + "위 " + c.str("letter") + " " + withCommas(r.score) + "점 · " + c.str("address") + " · 고객 " +
+                    add(textRow(std::to_string(++k) + "위 " + c.str("letter") + " " + withCommas(r.score) + "점 · " + site::addressWithFloor(c) + " · 고객 " +
                                 std::to_string(c.arr("customers").size()) + "곳" + (corp ? " · 대기업 " + std::to_string(corp) : std::string())));
                     add(textRow("   " + r.reason, "muted"));
                 }

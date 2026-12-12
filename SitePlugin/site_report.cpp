@@ -229,6 +229,18 @@ namespace {
     };
 }  // namespace
 
+std::string floorTextOf(const mj::Value& c) {
+    const int f = static_cast<int>(c.num("floor"));
+    if (f <= 0) return {};
+    const int n = static_cast<int>(c.num("floors"));
+    return std::to_string(f) + (n > 0 ? "/" + std::to_string(n) : std::string()) + "\xEC\xB8\xB5";   // 층
+}
+
+std::string addressWithFloor(const mj::Value& c) {
+    const std::string f = floorTextOf(c);
+    return f.empty() ? c.str("address") : c.str("address") + " \xC2\xB7 " + f;   // ·
+}
+
 bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPath, const std::string& pdfPath,
                  const std::string& title, std::string* err) {
     if (cands.empty()) { if (err) *err = "후보지가 없습니다 — around 로 먼저 고객을 고르세요"; return false; }
@@ -259,7 +271,7 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         if (k == 0) d.rect(kL - 6, top, kR - kL + 12, 52, kBand);
         d.text(kL, top + 20, 15, std::to_string(k + 1) + "위", k == 0 ? kAccent : kInk);
         d.text(kL + 40, top + 20, 15, c.str("letter"), k == 0 ? kAccent : kInk);
-        d.text(kL + 62, top + 19, 10.5, w.fit(c.str("address"), 10.5, scoreX - kL - 72), kInk);
+        d.text(kL + 62, top + 19, 10.5, w.fit(addressWithFloor(c), 10.5, scoreX - kL - 72), kInk);
         d.rect(scoreX, top + 10, 80, 10, kRule);
         d.rect(scoreX, top + 10, 80 * r.score / 100.0, 10, k == 0 ? kAccent : kBar);
         w.right(kR, top + 19, 12, withCommas(r.score) + "점", kInk);
@@ -316,8 +328,12 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         d.text(kL, w.y + 14, 17, "후보지 " + c.str("letter"), kAccent);
         w.right(kR, w.y + 14, 13, withCommas(r.score) + "점", kInk);
         w.y += 22;
-        w.para(c.str("address"), 11, kInk);
+        w.para(addressWithFloor(c), 11, kInk);
         w.y += 2;
+        if (!c.str("concept").empty() || !c.str("interior").empty()) {
+            w.para("층 배치(가상): " + c.str("concept") + (c.str("interior").empty() ? std::string() : " → " + c.str("interior")), 9, kSub);
+            w.y += 2;
+        }
         w.para("반경 " + withCommas(c.num("radius")) + " m · 건물 " + withCommas(c.num("buildings")) + "동 · 업무시설 연면적 " +
                    withCommas(c.num("officeArea")) + " m² · 고객 " + std::to_string(c.arr("customers").size()) + "곳 · 추정 " +
                    withCommas(c.num("people")) + "명 → 표적 " + withCommas(c.num("people") * st.targetRate) + "명 · 예상 회원 " +

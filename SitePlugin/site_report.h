@@ -2,7 +2,8 @@
 //
 // 목록: ~/.lotcad/site_candidates.json — {"version":1,"candidates":[후보지…]}
 //   후보지 = around 가 만든 글(딱지와 같은 모양): letter, address, a1, radius, m2PerPerson, customers[{kind,name,a1,area,floors,dist,people}],
-//            people, officeArea, buildings, uses[{name,count,area}], centre[x,y], epsg, savedAt
+//            people, officeArea, buildings, uses[{name,count,area}], centre[x,y], epsg, savedAt,
+//            floor·floors(그 건물 몇 층 — 주소에 적은 층 또는 층 배치), concept·interior(층 배치 컨셉·요약)
 // 점수(키 없이 되는 것만): 표적 고객 · 가까움 · 규모 가중치(기본 35 · 20 · 15) → 100점으로 환산.
 //   경쟁 적음 · 지금 영업 은 상가(상권)정보가 있어야 해서 빼고, 보고서에 그렇게 적는다.
 // 설정 ~/.lotcad/site_settings.json: 가중치 + 표적 비율(근무 인원 중 업종 표적, 기본 30 % 가정) · 가입률(표적 중 회원, 기본 2 % 가정)
@@ -43,6 +44,9 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
                  const std::string& title, std::string* err);
 
 std::string withCommas(double v);
+// 후보지의 층 — "3/20층" (층을 안 정했으면 "") · 주소 + 층
+std::string floorTextOf(const mj::Value& cand);
+std::string addressWithFloor(const mj::Value& cand);
 std::string nowText(const char* fmt);   // strftime 형식, 지금 시각
 
 }  // namespace site
