@@ -78,6 +78,9 @@ Settings loadSettings() {
     s.targetRate = std::clamp(v.num("targetRate", s.targetRate), 0.0, 1.0);
     s.joinRate = std::clamp(v.num("joinRate", s.joinRate), 0.0, 1.0);
     if (v.get("concept") && !v.str("concept").empty()) s.concept = v.str("concept");
+    s.audience.sex = std::clamp(static_cast<int>(v.num("audienceSex", s.audience.sex)), 0, 2);
+    s.audience.ageMin = std::clamp(static_cast<int>(v.num("audienceAgeMin", s.audience.ageMin)), 0, 100);
+    s.audience.ageMax = std::clamp(static_cast<int>(v.num("audienceAgeMax", s.audience.ageMax)), s.audience.ageMin, 110);
     return s;
 }
 
@@ -92,6 +95,9 @@ bool saveSettings(const Settings& s, std::string* err) {
     v.set("targetRate", mj::Value::of(s.targetRate));
     v.set("joinRate", mj::Value::of(s.joinRate));
     v.set("concept", mj::Value::of(s.concept));
+    v.set("audienceSex", mj::Value::of(static_cast<double>(s.audience.sex)));
+    v.set("audienceAgeMin", mj::Value::of(static_cast<double>(s.audience.ageMin)));
+    v.set("audienceAgeMax", mj::Value::of(static_cast<double>(s.audience.ageMax)));
     std::error_code ec;
     fs::create_directories(fs::u8path(settingsPath()).parent_path(), ec);
     std::ofstream f(fs::u8path(settingsPath()), std::ios::binary | std::ios::trunc);
@@ -127,9 +133,23 @@ double Settings::rateFor(const std::string& kind) const {
     return targetRate;
 }
 
+double audienceShareOf(const mj::Value& c, const Settings& s, std::string* region) {
+    return audienceShare(c.str("address"), s.audience, region);
+}
+
+namespace {
+    // 고객 하나의 표적 비율 — 인구 자료 몫(후보지마다 한 번) 또는 구분별 가정값
+    struct RateOf {
+        double share;
+        const Settings& s;
+        double operator()(const mj::Value& cu) const { return share >= 0 ? share : s.rateFor(cu.str("kind")); }
+    };
+}
+
 double targetOf(const mj::Value& c, const Settings& s) {
+    const RateOf rate{audienceShareOf(c, s), s};
     double t = 0;
-    for (const auto& cu : c.arr("customers")) t += cu.num("people") * s.rateFor(cu.str("kind"));
+    for (const auto& cu : c.arr("customers")) t += cu.num("people") * rate(cu);
     return t;
 }
 
@@ -177,9 +197,10 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
         Ranked r;
         r.index = i;
         r.targetPeople = targetOf(c, st);
+        const RateOf rate{audienceShareOf(c, st), st};
         double w = 0, wd = 0;
         for (const auto& cu : c.arr("customers")) {
-            const double t = cu.num("people") * st.rateFor(cu.str("kind"));
+            const double t = cu.num("people") * rate(cu);
             w += t;
             wd += t * cu.num("dist");
         }
@@ -218,7 +239,8 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
         std::stable_sort(fs.begin(), fs.end(), [](const F& a, const F& b) { return a.v > b.v; });
         // 표적 고객 이름 둘
         std::vector<std::pair<double, std::string>> top;
-        for (const auto& cu : c.arr("customers")) top.push_back({cu.num("people") * st.rateFor(cu.str("kind")), cu.str("name")});
+        const RateOf rate{audienceShareOf(c, st), st};
+        for (const auto& cu : c.arr("customers")) top.push_back({cu.num("people") * rate(cu), cu.str("name")});
         std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         std::string names;
         for (std::size_t k = 0; k < top.size() && k < 2; ++k) names += (k ? ", " : "") + top[k].second;
@@ -226,8 +248,8 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
         const mj::Value* store = c.get("store");
         auto phrase = [&](const std::string& key, bool good) -> std::string {
             if (key == "tgt")
-                return good ? "반경 " + withCommas(c.num("radius")) + " m 표적 고객 " + withCommas(r.targetPeople) + "명(" + names + ")"
-                            : "표적 고객 " + withCommas(r.targetPeople) + "명으로 적음";
+                return good ? "반경 " + withCommas(c.num("radius")) + " m " + st.audience.text() + " 표적 " + withCommas(r.targetPeople) + "명(" + names + ")"
+                            : st.audience.text() + " 표적 " + withCommas(r.targetPeople) + "명으로 적음";
             if (key == "cmp") {
                 char per[32];
                 std::snprintf(per, sizeof per, "%.1f", r.compPer);
@@ -360,6 +382,7 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         for (const auto& c : cands) if (const mj::Value* comp = c.get("competition")) month = std::max(month, comp->str("month"));
         w.y += 6;
         w.para("할 가게: " + st.concept, 11, kInk);
+        w.para("고객: " + st.audience.text() + (populationReady() ? " (주민등록 인구 " + populationMonth() + " — 후보지 시·군·구의 20~64세 중 이 몫)" : " (인구 자료 없음 — 구분별 가정값)"), 9.5, kInk);
         if (!month.empty()) w.para("경쟁 가게 자료: 소상공인시장진흥공단 상가(상권)정보 " + month.substr(0, 4) + "년 " + month.substr(4) + "월", 8.5, kSub);
     }
 
@@ -419,8 +442,12 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
             (ri.comp ? std::string() : " 경쟁 적음은 상가(상권)정보가 없는 후보지가 있어 뺐습니다.") +
             " 지금 영업(가동 예정 사업장)은 건물 자료에 지을 건물이 없어 뺐습니다. 가중치는 상권 패널에서 바꿉니다.",
         "근무 인원 = 고른 고객 사업장 연면적 ÷ 1인 면적(가정: 업무 15 · 연구 20 · 병원 25 · 공장 40 · 창고 100 m²) — 실제 인원이 아닙니다.",
-        "표적 = 근무 인원 × 표적 비율(가정: 공공 " + pct(st.ratePublic) + " · 대기업 " + pct(st.rateCorp) + " · 그 밖 " + pct(st.targetRate) +
-            " — 업종 표적(필라테스면 25~49세 여성) 비율, 통계청 자료로 바꿔야 함), 예상 회원 = 표적 × " + pct(st.joinRate) + "(가정). 표적 고객 점수 = 표적 ÷ 후보 중 최대.",
+        populationReady()
+            ? "표적 = 근무 인원 × 표적 비율. 표적 비율 = 후보지 시·군·구 주민 20~64세 중 " + st.audience.text() + "의 몫(행정안전부 주민등록 인구 " + populationMonth() +
+                  ") — 근무자의 성·연령 구성이 그 시·군·구 주민과 같다고 가정(사업장별 근무자 성·연령은 공개 자료가 없음). 예상 회원 = 표적 × " + pct(st.joinRate) +
+                  "(가정). 표적 고객 점수 = 표적 ÷ 후보 중 최대."
+            : "표적 = 근무 인원 × 표적 비율(가정: 공공 " + pct(st.ratePublic) + " · 대기업 " + pct(st.rateCorp) + " · 그 밖 " + pct(st.targetRate) +
+                  " — 주민등록 인구 자료(공공데이터포털 15099158)를 두면 고른 성별·연령대로 바뀝니다), 예상 회원 = 표적 × " + pct(st.joinRate) + "(가정).",
         "경쟁 적음 = 후보 중 가장 적은 '표적 1천 명당 경쟁 가게' ÷ 이 후보의 값. 경쟁 가게 = 반경 안 상가정보의 같은 업종 소분류(필라테스 → 요가/필라테스 학원, 피부관리 → 피부 관리실 …) — "
         "상가정보 업종 분류가 틀린 가게도 섞여 있고, 주민 고객은 세지 않아 1천 명당 값은 크게 나옵니다(후보끼리 견주는 데만 씁니다).",
         "가까움 = 100 − (고객 사업장까지 표적 가중 평균 걸어서 분 − 3) × 7. 거리는 건물 가운데끼리 직선, 걸어서 = 직선 ÷ 분당 80 m(실제 길은 더 멂).",

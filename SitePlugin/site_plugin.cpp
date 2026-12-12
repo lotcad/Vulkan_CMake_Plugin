@@ -1608,6 +1608,52 @@ namespace {
         startAnalysis(false);
     }
 
+    // "여성 25-49", "남녀 30~59세", "여 20 39" → 고객 성별·연령대
+    void gotAudience(const CAD_EdInputResult* r, void*) {
+        if (r->status == CAD_ED_RESULT_CANCEL) return;
+        const std::string t = inputText(r);
+        site::Audience& au = g_ui.settings.audience;
+        if (r->status != CAD_ED_RESULT_NONE && !t.empty()) {
+            if (t.find("남녀") != std::string::npos || t.find("모두") != std::string::npos || t.find("전체") != std::string::npos) au.sex = 0;
+            else if (t.find("여") != std::string::npos) au.sex = 2;
+            else if (t.find("남") != std::string::npos) au.sex = 1;
+            std::vector<int> nums;
+            for (std::size_t i = 0; i < t.size();) {
+                if (!std::isdigit(static_cast<unsigned char>(t[i]))) { ++i; continue; }
+                std::size_t j = i;
+                while (j < t.size() && std::isdigit(static_cast<unsigned char>(t[j]))) ++j;
+                nums.push_back(std::atoi(t.substr(i, j - i).c_str()));
+                i = j;
+            }
+            if (nums.size() >= 2) { au.ageMin = std::min(nums[0], nums[1]); au.ageMax = std::max(nums[0], nums[1]); }
+            else if (nums.size() == 1) { au.ageMin = nums[0]; au.ageMax = nums[0] + 9; }   // "30대" 처럼 하나면 그 10년
+            std::string err;
+            if (!site::saveSettings(g_ui.settings, &err)) print("[고객] 설정을 못 썼습니다: " + err);
+        }
+        std::vector<mj::Value> cands;
+        std::string err, s = "[고객] " + au.text();
+        if (site::loadCandidates(cands, &err))
+            for (const auto& c : cands) {
+                std::string region;
+                const double share = site::audienceShareOf(c, g_ui.settings, &region);
+                s += "\n  " + c.str("letter") + " " + (share >= 0 ? region + " 20~64세 중 " + withCommas(share * 100) + " % → 표적 " +
+                                                                  withCommas(site::targetOf(c, g_ui.settings)) + "명"
+                                                            : std::string("인구 자료에서 시·군·구를 못 찾음 — 가정 비율"));
+            }
+        print(s);
+        refreshPanel();
+    }
+
+    void onSiteAudience(void*) {
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.flags = CAD_ED_ALLOW_SPACES;
+        o.onDone = &gotAudience;
+        const std::string now = g_ui.settings.audience.text();
+        if (CAD_EdGetString(("고객 성별·연령대 (예: 여성 25-49, 남녀 30~59, 여 30대) <" + now + ">:").c_str(), &o) != CAD_OK)
+            print("[고객] 물을 수 없습니다: " + lastError());
+    }
+
     void onSiteAnalyze(void*) {
         CAD_EdInputOptions o = {};
         o.size = sizeof o;
@@ -1655,6 +1701,7 @@ namespace {
         }
         const auto dirs = splitDirs(text);
         if (!saveDirs(dirs)) { print("[주소] 설정을 못 썼습니다: " + configPath().u8string()); return; }
+        site::setPopulationFolders(dirs);
         const auto files = site::findShpFiles(dirs);
         print("[주소] 자료 폴더 " + std::to_string(dirs.size()) + "곳 · .shp " + std::to_string(files.size()) + "개");
         for (const auto& f : files) print("  " + f.shp);
@@ -1767,7 +1814,10 @@ namespace {
             const site::Settings& st = g_ui.settings;
             double target = 0;
             for (std::size_t i = 0; i < g_around.list.size() && i < g_around.picked.size(); ++i)
-                if (g_around.picked[i]) target += static_cast<double>(g_around.list[i].people) * st.rateFor(g_around.list[i].kind);
+                if (g_around.picked[i]) {
+                    const double share = site::audienceShare(g_around.label, st.audience);
+                    target += static_cast<double>(g_around.list[i].people) * (share >= 0 ? share : st.rateFor(g_around.list[i].kind));
+                }
             add(textRow("고른 " + std::to_string(picked) + "곳 · 근무 약 " + withCommas(people) + "명 → 표적 " + withCommas(target) +
                         "명 · 예상 회원 " + withCommas(target * st.joinRate) + "명 (가정)", "accent"));
             add(buttonRow("save", "고른 " + std::to_string(picked) + "곳 → 후보지로 저장", picked > 0));
@@ -1796,6 +1846,29 @@ namespace {
         add(textRow("④ 할 가게 — 모든 후보지에 같이 배치 · 경쟁 가게"));
         add(fieldRow("store", "가게 (Enter = 분석)", g_ui.settings.concept));
         add(buttonRow("analyze", "모든 후보지에 배치·분석", !busy));
+        {
+            const site::Audience& au = g_ui.settings.audience;
+            std::string region;
+            const double share = g_around.label.empty() ? -1 : site::audienceShare(g_around.label, au, &region);
+            add(textRow("고객: " + au.text() + (share >= 0 ? " — " + region + " 20~64세 중 " + withCommas(share * 100) + " %" : std::string()),
+                        "accent"));
+            add(buttonRow("sexF", std::string(au.sex == 2 ? "● " : "") + "여성", true));
+            add(buttonRow("sexM", std::string(au.sex == 1 ? "● " : "") + "남성", true, true));
+            add(buttonRow("sexA", std::string(au.sex == 0 ? "● " : "") + "남녀", true, true));
+            auto sl = [&](const char* id, const char* label, double v) {
+                mj::Value r = row("slider", label, id);
+                r.set("v", mj::Value::of(v));
+                r.set("min", mj::Value::of(15.0));
+                r.set("max", mj::Value::of(80.0));
+                r.set("dec", mj::Value::of(0.0));
+                add(std::move(r));
+            };
+            sl("ageMin", "나이 부터", au.ageMin);
+            sl("ageMax", "나이 까지", au.ageMax);
+            add(textRow(site::populationReady() ? "주민등록 인구 " + site::populationMonth() + " — 근무자 구성이 그 시·군·구 주민(20~64세)과 같다고 가정"
+                                                : "주민등록 인구 자료가 없어 아래 가정 비율을 씁니다 — 공공데이터포털 15099158 csv 를 자료 폴더나 다운로드 폴더에",
+                        "muted"));
+        }
         add(row("sep"));
         add(textRow("⑤ 후보지 (점수 차례)"));
         {
@@ -1828,10 +1901,12 @@ namespace {
             slider("wComp", "경쟁 적음", st.wComp, 0, 50, 0);
             slider("wNear", "가까움", st.wNear, 0, 50, 0);
             slider("wScale", "규모(들어가는 기구)", st.wScale, 0, 50, 0);
-            add(textRow("가정 — 표적 비율(업종 표적, 예: 25~49세 여성) · 가입률. 실제 값이 생기면 바꾸세요", "muted"));
-            slider("ratePublic", "표적 비율 공공 %", st.ratePublic * 100, 5, 60, 0);
-            slider("rateCorp", "표적 비율 대기업 %", st.rateCorp * 100, 5, 60, 0);
-            slider("targetRate", "표적 비율 그 밖 %", st.targetRate * 100, 5, 60, 0);
+            add(textRow("가정 — 가입률" + std::string(site::populationReady() ? "" : " · 표적 비율") + ". 실제 값이 생기면 바꾸세요", "muted"));
+            if (!site::populationReady()) {
+                slider("ratePublic", "표적 비율 공공 %", st.ratePublic * 100, 5, 60, 0);
+                slider("rateCorp", "표적 비율 대기업 %", st.rateCorp * 100, 5, 60, 0);
+                slider("targetRate", "표적 비율 그 밖 %", st.targetRate * 100, 5, 60, 0);
+            }
             slider("joinRate", "가입률 %", st.joinRate * 100, 0.5, 5, 1);
             add(buttonRow("report", "비교 보고서 PDF", !cands.empty()));
         }
@@ -1900,6 +1975,19 @@ namespace {
             startAnalysis(false);
         }
         else if (what == "analyze") startAnalysis(false);
+        else if (what == "sexF" || what == "sexM" || what == "sexA") {
+            g_ui.settings.audience.sex = what == "sexF" ? 2 : what == "sexM" ? 1 : 0;
+            std::string err;
+            if (!site::saveSettings(g_ui.settings, &err)) print("[고객] 설정을 못 썼습니다: " + err);
+        }
+        else if ((what == "ageMin" || what == "ageMax") && v && v->kind == mj::Value::Number) {
+            site::Audience& au = g_ui.settings.audience;
+            const int a = static_cast<int>(std::lround(v->n));
+            if (what == "ageMin") { au.ageMin = a; au.ageMax = std::max(au.ageMax, a); }
+            else { au.ageMax = a; au.ageMin = std::min(au.ageMin, a); }
+            std::string err;
+            if (!in.get("live") && !site::saveSettings(g_ui.settings, &err)) print("[고객] 설정을 못 썼습니다: " + err);
+        }
         else if (v && v->kind == mj::Value::Number &&
                  (what == "wTarget" || what == "wComp" || what == "wNear" || what == "wScale" || what == "ratePublic" || what == "rateCorp" ||
                   what == "targetRate" || what == "joinRate")) {
@@ -1954,6 +2042,8 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     if (CAD_RegisterCommand("interiorclear", "층 배치 지우기", &onInteriorClear, nullptr, g_id) != CAD_OK) return false;
     if (CAD_RegisterCommand("sitepanel",     "상권 패널",    &onPanelOpen,     nullptr, g_id) != CAD_OK) return false;
     if (CAD_RegisterCommand("siteanalyze",   "가게 분석",    &onSiteAnalyze,   nullptr, g_id) != CAD_OK) return false;
+    if (CAD_RegisterCommand("siteaudience",  "고객 성별·연령", &onSiteAudience, nullptr, g_id) != CAD_OK) return false;
+    CAD_AddUiItem(0, "상권", "고객 성별·연령대", "siteaudience", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "가게 분석(모든 후보지)", "siteanalyze", "", g_id, nullptr);
     CAD_AddUiItem(3, "상권/후보지", "가게 분석", "siteanalyze", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "층 배치",        "interior",      "", g_id, nullptr);
@@ -1970,6 +2060,7 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
         std::printf("[SitePlugin] 패널 입력을 못 듣습니다: %s\n", lastError().c_str());
     }
     g_ui.settings = site::loadSettings();
+    site::setPopulationFolders(loadDirs());   // 주민등록 인구(고객 성별·연령대)
     {   // 다운로드 폴더에 새 지역 zip 이 있으면 바로 푼다
         const auto idx = dataIndex();
         auto zips = site::findNewZips(idx, loadDirs());

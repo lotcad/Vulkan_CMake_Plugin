@@ -10,6 +10,7 @@
 #pragma once
 
 #include "mini_json.h"
+#include "population.h"
 
 #include <string>
 #include <vector>
@@ -26,9 +27,12 @@ struct Settings {
     double ratePublic = 0.38, rateCorp = 0.30, targetRate = 0.30;
     double joinRate = 0.02;                          // 가입률(가정)
     std::string concept = "필라테스인데 방 2개를 만들어 피부관리 기기를 두고, 쉬는 공간도 같이";   // 할 가게 — 모든 후보지에 같이
+    Audience audience;   // 고객 성별·연령대(기본 여성 25~49세) — 주민등록 인구가 있으면 표적 비율을 그 시·군·구 자료로
     double rateFor(const std::string& kind) const;
 };
-// 후보지의 표적 = Σ 고객 추정 인원 × 구분별 표적 비율
+// 후보지의 표적 비율 — 주민등록 인구로(그 시·군·구 20~64세 중 고른 성별·연령대 몫), 없으면 -1
+double audienceShareOf(const mj::Value& cand, const Settings& s, std::string* region = nullptr);
+// 후보지의 표적 = Σ 고객 추정 인원 × 표적 비율(인구 자료 몫, 없으면 구분별 가정값)
 double targetOf(const mj::Value& cand, const Settings& s);
 Settings loadSettings();
 bool saveSettings(const Settings& s, std::string* err);
