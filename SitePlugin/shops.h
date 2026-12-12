@@ -45,7 +45,7 @@ struct ShopPlace {
     std::vector<std::string> samples;       // "핸드폰소매업 1층 상호" 몇 개
 };
 std::vector<ShopPlace> findShopPlaces(const std::vector<ShopFile>& files, const std::vector<std::string>& names, const std::string& jibun,
-                                      bool san, const std::atomic<bool>* cancel);
+                                      bool san, const std::atomic<bool>* cancel, bool sameMain = false);
 
 // 경위도 → EPSG:5186 (GRS80, 원점 38°N 127°E, 가산 200,000 · 600,000 m)
 void lonLatTo5186(double lon, double lat, double& x, double& y);

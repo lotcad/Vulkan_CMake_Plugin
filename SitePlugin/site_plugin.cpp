@@ -2161,7 +2161,7 @@ namespace {
     constexpr double kDefaultUnitM2 = 100.0;   // 전용면적을 모를 때 가상 상자(가정)
     std::vector<site::ShopPlace> g_places;
 
-    void adoptPlace(const site::ShopPlace& p) {
+    void adoptPlace(const site::ShopPlace& p, const std::string& nearNote = {}) {
         VSite vs;
         vs.x = p.x;
         vs.y = p.y;
@@ -2176,8 +2176,9 @@ namespace {
         vs.floors = std::max({1, p.maxFloor, g_pendingFloor.floor, g_pendingFloor.total});
         std::string samples;
         for (const auto& sm : p.samples) samples += "\n    " + sm;
-        print("[주소] 건물 자료(건물통합정보)에 없는 건물입니다 — 새로 지어 아직 자료에 없을 수 있습니다.\n  상가정보 " + p.month +
-              " 에 그 주소 가게가 " + std::to_string(p.shops) + "곳 있어 그 자리로 대신합니다: " + vs.label + samples +
+        print("[주소] 건물 자료(건물통합정보)에 없는 건물입니다 — 새로 지어 아직 자료에 없을 수 있습니다.\n  " +
+              (nearNote.empty() ? "상가정보 " + p.month + " 에 그 주소 가게가 " + std::to_string(p.shops) + "곳 있어 그 자리로 대신합니다: " + vs.label
+                                : nearNote) + samples +
               "\n  가상 상자 " + withCommas(area) + " m²" +
               (g_pendingArea > 0 ? std::string("(적은 전용면적)") : std::string("(전용면적을 몰라 100 m² 가정 — 주소 뒤에 85㎡·30평처럼 적으면 그 크기)")) + " · " +
               std::to_string(vs.floors) + "층 — 실제 건물 모양이 아닙니다");
@@ -2215,7 +2216,32 @@ namespace {
         print("[주소] 건물 자료에 없습니다 (" + t + ") — 상가정보에서 그 주소의 가게를 찾는 중…");
         runInBackground([q, files, t, where]() -> Finish {
             auto places = std::make_shared<std::vector<site::ShopPlace>>(site::findShopPlaces(files, q.names, q.jibun, q.san, &g_cancel));
-            return [places, t, where] {
+            // 그 지번이 상가정보에도 없으면 본번이 같은 이웃 지번(406-6 → 406-5 …) 중 부번이 가장 가까운 자리
+            auto nearPlace = std::make_shared<site::ShopPlace>();
+            if (places->empty()) {
+                const auto subOf = [](const std::string& j) {
+                    const auto d = j.rfind('-');
+                    return d == std::string::npos ? 0 : std::atoi(j.c_str() + d + 1);
+                };
+                const int want = subOf(q.jibun);
+                int best = -1;
+                for (const auto& p : site::findShopPlaces(files, q.names, q.jibun, q.san, &g_cancel, true)) {
+                    const std::string j = p.address.substr(p.address.rfind(' ') + 1);
+                    const int gap = std::abs(subOf(j) - want);
+                    if (best < 0 || gap < best || (gap == best && p.shops > nearPlace->shops)) { best = gap; *nearPlace = p; }
+                }
+            }
+            return [places, nearPlace, q, t, where] {
+                if (places->empty() && nearPlace->shops > 0) {
+                    site::ShopPlace p = *nearPlace;
+                    const std::string nearAddr = p.address;
+                    const std::string asked = (q.san ? std::string("\xEC\x82\xB0") : std::string()) + q.jibun;   // 산
+                    p.address = nearAddr.substr(0, nearAddr.rfind(' ') + 1) + asked;
+                    p.building.clear();
+                    adoptPlace(p, asked + " 은 상가정보에도 없어 본번이 같은 옆 지번 " + nearAddr.substr(nearAddr.rfind(' ') + 1) + " 가게 자리(가게 " +
+                                      std::to_string(p.shops) + "곳, 상가정보 " + p.month + ")로 대신합니다 — 실제 자리와 수십 m 다를 수 있습니다: " + p.address);
+                    return;
+                }
                 if (places->empty()) { sayNotFound(t, where); return; }
                 if (places->size() == 1) { adoptPlace(places->front()); return; }
                 g_places = *places;

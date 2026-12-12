@@ -146,11 +146,12 @@ std::vector<CompetitorClass> competitorClasses(const InteriorProgram& prog) {
 }
 
 std::vector<ShopPlace> findShopPlaces(const std::vector<ShopFile>& files, const std::vector<std::string>& names, const std::string& jibun,
-                                      bool san, const std::atomic<bool>* cancel) {
+                                      bool san, const std::atomic<bool>* cancel, bool sameMain) {
     struct Acc { ShopPlace p; double sx = 0, sy = 0; std::map<std::string, int> names; };
     std::map<std::string, Acc> by;
     if (jibun.empty()) return {};
-    const std::string tail = std::string(" ") + (san ? "\xEC\x82\xB0" : "") + jibun;   // " 산12" · " 849"
+    // sameMain: 본번이 같은 이웃 지번 모두(" 406" · " 406-5" …) — 그 지번 자체가 자료에 없을 때 가까운 자리로 쓴다
+    const std::string tail = std::string(" ") + (san ? "\xEC\x82\xB0" : "") + (sameMain ? jibun.substr(0, jibun.find('-')) : jibun);
     std::string line, addr;
     std::vector<std::string> f;
     for (const auto& file : files) {
@@ -161,7 +162,12 @@ std::vector<ShopPlace> findShopPlaces(const std::vector<ShopFile>& files, const 
         while (std::getline(in, line)) {
             if ((++n & 0xFFFF) == 0 && cancel && cancel->load(std::memory_order_relaxed)) return {};
             if (!fieldAt(line, 24, addr)) continue;
-            if (addr.size() < tail.size() || addr.compare(addr.size() - tail.size(), tail.size(), tail) != 0) continue;
+            bool hit = addr.size() >= tail.size() && addr.compare(addr.size() - tail.size(), tail.size(), tail) == 0;
+            if (!hit && sameMain) {
+                const auto at = addr.rfind(tail + "-");
+                hit = at != std::string::npos && addr.find(' ', at + 1) == std::string::npos;
+            }
+            if (!hit) continue;
             bool all = true;
             for (const auto& w : names) if (addr.find(w) == std::string::npos) { all = false; break; }
             if (!all) continue;
