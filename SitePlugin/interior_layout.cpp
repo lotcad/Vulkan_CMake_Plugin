@@ -714,8 +714,29 @@ FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& pro
             fp.roomsPlaced.push_back({r.label, it == roomPlaced.end() ? 0 : it->second});
     }
     for (const auto& n : prog.notes) fp.notes.push_back(n);
+    if (!prog.theme.empty()) applyTheme(fp, prog.theme);
     fp.ok = true;
     return fp;
+}
+
+std::vector<std::pair<std::string, std::string>> themeOptions() {
+    return {{"", "기본"}, {"light", "밝은 원목"}, {"dark", "짙은 원목"}, {"white", "화이트"}, {"concrete", "콘크리트"}};
+}
+
+void applyTheme(FloorPlan& fp, const std::string& theme) {
+    Rgb3 floor, wall;
+    if (theme == "light") { floor = {0.86, 0.74, 0.56}; wall = {0.95, 0.93, 0.88}; }
+    else if (theme == "dark") { floor = {0.50, 0.35, 0.22}; wall = {0.90, 0.87, 0.82}; }
+    else if (theme == "white") { floor = {0.94, 0.94, 0.93}; wall = {0.99, 0.99, 0.99}; }
+    else if (theme == "concrete") { floor = {0.60, 0.61, 0.62}; wall = {0.78, 0.78, 0.77}; }
+    else return;
+    for (auto& b : fp.boxes) {
+        if (b.cat == "wall") b.color = wall;
+        else if (b.cat == "floor") {
+            if (b.label == "사용 가능 영역") b.color = floor;
+            else b.color = {(floor.r + b.color.r) / 2, (floor.g + b.color.g) / 2, (floor.b + b.color.b) / 2};   // 방 바닥은 본디 빛을 반쯤 남긴다
+        }
+    }
 }
 
 }  // namespace site

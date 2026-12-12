@@ -47,6 +47,7 @@ struct InteriorProgram {
     std::vector<RoomSpec> rooms;
     bool lounge = false;
     Furn counter;           // 리셉션 카운터(카페는 바)
+    std::string theme;      // 분위기(바닥·벽 색) — "" 기본 · light · dark · white · concrete (JSON 에는 안 남김 — 후보지 custom 에)
     std::vector<std::string> notes;   // 못 알아들은 것 등
     std::string source = "keywords"; // 누가 읽었나: keywords(낱말 표) · claude
 };
@@ -93,7 +94,10 @@ struct FloorPlan {
     std::pair<double, double> toFile(double u, double v) const { return {ox + u * ax - v * ay, oy + u * ay + v * ax}; }
 };
 
-// rings = 파일 좌표(m) 고리들(짝홀 채우기). 윤곽이 없거나 너무 작으면 ok = false
+// rings = 파일 좌표(m) 고리들(짝홀 채우기). 윤곽이 없거나 너무 작으면 ok = false. prog.theme 이 있으면 바닥·벽 색을 그 분위기로
 FloorPlan layoutFloor(const std::vector<std::vector<std::pair<double, double>>>& rings, const InteriorProgram& prog);
+// 분위기 — 값 · 이름 (패널 고르기). 바닥판(사용 가능 영역)·방 바닥·벽 색을 바꾼다
+std::vector<std::pair<std::string, std::string>> themeOptions();
+void applyTheme(FloorPlan& fp, const std::string& theme);
 
 }  // namespace site
