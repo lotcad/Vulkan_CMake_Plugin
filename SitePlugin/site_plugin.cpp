@@ -8,6 +8,8 @@
 //   around    고른 건물 둘레 반경(기본 500 m) 안 건물을 용도별로 세고, 이름 있는 업무시설(공공·기업)을 고객 후보로
 //             연면적 순 목록 → 번호로 고르면 후보지 A·B·C 딱지(type site)로 그 건물에 붙인다(.lot 에 남음).
 //             추정 인원 = 연면적 ÷ 15 m²(가정). 장면에 보이는 고객 건물은 강조(보기 상태 — 저장 안 됨).
+//   sites · siterm · sitereport  후보지 목록(모든 탭 공통 ~/.lotcad/site_candidates.json) · 빼기 · 비교 보고서 PDF
+//             (점수 = 표적 고객 35 · 가까움 20 · 규모 15 → 100점, 경쟁·영업은 상가정보가 없어 뺌 — site_report)
 //   addrdata  자료 폴더(건물통합정보 .shp·.dbf·.shx 가 든 곳, 여러 개는 ;)를 정한다
 //             — ~/.lotcad/site_plugin.txt 에 남는다.
 //
@@ -15,7 +17,9 @@
 #include "plugin/lot_plugin_sdk.h"
 #include "api/LotCAD_API.h"
 
+#include "mini_json.h"
 #include "shp_search.h"
+#include "site_report.h"
 
 #include <algorithm>
 #include <atomic>
@@ -384,21 +388,7 @@ namespace {
     constexpr std::size_t kMaxCustomers = 20;
     const char* kOwner = "SitePlugin";
 
-    std::string jsonEscape(const std::string& s) {
-        std::string o;
-        for (unsigned char c : s) {
-            if (c == '"' || c == '\\') { o += '\\'; o += static_cast<char>(c); }
-            else if (c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); o += b; }
-            else o += static_cast<char>(c);
-        }
-        return o;
-    }
-
-    std::string withCommas(double v) {
-        std::string s = std::to_string(static_cast<long long>(std::llround(v)));
-        for (int i = static_cast<int>(s.size()) - 3; i > 0 && s[static_cast<std::size_t>(i - 1)] != '-'; i -= 3) s.insert(static_cast<std::size_t>(i), ",");
-        return s;
-    }
+    using site::withCommas;
 
     bool contains(const std::string& s, std::initializer_list<const char*> words) {
         for (const char* w : words) if (s.find(w) != std::string::npos) return true;
@@ -418,6 +408,10 @@ namespace {
         double radius = 500;
         std::vector<std::string> centreA1s;   // 중심 건물들 — 고객에서 뺀다
         std::vector<Customer> list;
+        // 보고서에 남길 요약
+        double officeArea = 0, centre[2] = {0, 0};
+        std::size_t buildings = 0;
+        std::vector<std::pair<std::string, std::pair<int, double>>> uses;   // 용도 · (동 수, 연면적) 상위
     } g_around;
 
     // 고른 객체 중 SHP 건물 — A1 들과 첫 객체
@@ -431,14 +425,18 @@ namespace {
         std::map<std::string, std::string> a;
         std::string buf;
         anchor = 0;
+        bool named = false;
         for (uint32_t id : ids) {
             if (!readShpAttrs(id, a, buf) || a["A1"].empty()) continue;
             a1s.push_back(a["A1"]);
-            if (!anchor) {
+            // 딱지는 이름 있는 동에 — 한 필지에 여러 동이면 이름 없는 부속동이 먼저 올 수 있다(기흥구청사)
+            if (!anchor || (!named && !a["A24"].empty())) {
                 anchor = id;
+                named = !a["A24"].empty();
                 std::string jibun = a["A5"];
                 if (a["A6"] == "2") jibun = "\xEC\x82\xB0" + jibun;
                 label = a["A4"] + " " + jibun + (a["A24"].empty() ? std::string() : " · " + a["A24"]);
+                if (a1s.size() > 1) std::swap(a1s.front(), a1s.back());   // 첫 A1 = 딱지 붙는 건물(목록에서 같은 건물 찾기)
             }
         }
         return anchor != 0;
@@ -466,9 +464,11 @@ namespace {
         return d.substr(p + key.size(), e == std::string::npos ? std::string::npos : e - p - key.size());
     }
 
-    std::string nextSiteLetter() {
+    // 다음 글자 — 지금 탭의 딱지와 후보지 목록(모든 탭) 둘 다 피한다
+    std::string nextSiteLetter(const std::vector<mj::Value>& registry) {
         std::string used;
         for (uint32_t id : allObjectIds()) used += siteLetterOf(id);
+        for (const auto& c : registry) used += c.str("letter");
         for (char c = 'A'; c <= 'Z'; ++c) if (used.find(c) == std::string::npos) return std::string(1, c);
         return "Z";
     }
@@ -569,6 +569,9 @@ namespace {
         }
         print(s);
         g_around.list = std::move(cs);
+        g_around.officeArea = officeArea;
+        g_around.buildings = bs.size();
+        g_around.uses.assign(uses.begin(), uses.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(6, uses.size())));
         const int lit = highlightCustomers(g_around.list);
         if (lit) print("  (장면에 보이는 " + std::to_string(lit) + "개를 강조했습니다)");
 
@@ -617,32 +620,72 @@ namespace {
 
         bool exists = false;
         if (CAD_ObjectExists(g_around.anchor, &exists) != CAD_OK || !exists) { print("[주변] 중심 건물이 장면에 없습니다(탭을 바꿨나요?)"); return; }
+        std::vector<mj::Value> registry;
+        std::string err;
+        if (!site::loadCandidates(registry, &err)) { print("[주변] " + err + " — 고치거나 지운 뒤 다시"); return; }
+        const std::string anchorA1 = g_around.centreA1s.empty() ? std::string() : g_around.centreA1s.front();
+        // 글자: 이 건물에 붙은 딱지 → 목록에서 같은 건물 → 새 글자
         std::string letter = siteLetterOf(g_around.anchor);
-        if (letter.empty()) letter = nextSiteLetter();
+        if (letter.empty())
+            for (const auto& c : registry)
+                if (!anchorA1.empty() && c.str("a1") == anchorA1) letter = c.str("letter");
+        if (letter.empty()) letter = nextSiteLetter(registry);
 
         std::vector<Customer> chosen;
-        long people = 0;
-        std::string j = "{\"letter\":\"" + letter + "\",\"address\":\"" + jsonEscape(g_around.label) + "\",\"radius\":" +
-                        std::to_string(static_cast<int>(g_around.radius)) + ",\"m2PerPerson\":" + std::to_string(static_cast<int>(kOfficeM2PerPerson)) +
-                        ",\"customers\":[";
-        for (std::size_t k = 0; k < pick.size(); ++k) {
-            const Customer& c = g_around.list[pick[k]];
+        double people = 0;
+        mj::Value v = mj::Value::object();
+        v.set("letter", mj::Value::of(letter));
+        v.set("address", mj::Value::of(g_around.label));
+        v.set("a1", mj::Value::of(anchorA1));
+        v.set("radius", mj::Value::of(std::round(g_around.radius)));
+        v.set("m2PerPerson", mj::Value::of(kOfficeM2PerPerson));
+        mj::Value list = mj::Value::array();
+        for (std::size_t k : pick) {
+            const Customer& c = g_around.list[k];
             chosen.push_back(c);
-            people += c.people;
-            if (k) j += ",";
-            j += "{\"kind\":\"" + c.kind + "\",\"name\":\"" + jsonEscape(c.name) + "\",\"a1\":\"" + c.a1 + "\",\"area\":" +
-                 std::to_string(std::llround(c.area)) + ",\"floors\":" + std::to_string(c.floors) + ",\"dist\":" +
-                 std::to_string(std::llround(c.dist)) + ",\"people\":" + std::to_string(c.people) + "}";
+            people += static_cast<double>(c.people);
+            mj::Value cu = mj::Value::object();
+            cu.set("kind", mj::Value::of(c.kind));
+            cu.set("name", mj::Value::of(c.name));
+            cu.set("a1", mj::Value::of(c.a1));
+            cu.set("area", mj::Value::of(std::round(c.area)));
+            cu.set("floors", mj::Value::of(static_cast<double>(c.floors)));
+            cu.set("dist", mj::Value::of(std::round(c.dist)));
+            cu.set("people", mj::Value::of(static_cast<double>(c.people)));
+            list.a.push_back(std::move(cu));
         }
-        j += "],\"people\":" + std::to_string(people) + "}";
-        if (CAD_SetPluginTag(g_around.anchor, kOwner, "site", j.c_str()) != CAD_OK) {
+        v.set("customers", std::move(list));
+        v.set("people", mj::Value::of(people));
+        v.set("officeArea", mj::Value::of(std::round(g_around.officeArea)));
+        v.set("buildings", mj::Value::of(static_cast<double>(g_around.buildings)));
+        mj::Value uses = mj::Value::array();
+        for (const auto& u : g_around.uses) {
+            mj::Value e = mj::Value::object();
+            e.set("name", mj::Value::of(u.first));
+            e.set("count", mj::Value::of(static_cast<double>(u.second.first)));
+            e.set("area", mj::Value::of(std::round(u.second.second)));
+            uses.a.push_back(std::move(e));
+        }
+        v.set("uses", std::move(uses));
+        mj::Value centre = mj::Value::array();
+        centre.a = {mj::Value::of(std::round(g_around.centre[0] * 100) / 100), mj::Value::of(std::round(g_around.centre[1] * 100) / 100)};
+        v.set("centre", std::move(centre));
+        v.set("epsg", mj::Value::of(5186.0));
+        v.set("savedAt", mj::Value::of(site::nowText("%Y-%m-%d %H:%M")));
+
+        if (CAD_SetPluginTag(g_around.anchor, kOwner, "site", mj::dump(v).c_str()) != CAD_OK) {
             print("[주변] 후보지 딱지를 못 붙였습니다: " + lastError());
             return;
         }
+        // 목록(모든 탭 공통)에 넣거나 바꾼다
+        bool replaced = false;
+        for (auto& c : registry) if (c.str("letter") == letter) { c = v; replaced = true; }
+        if (!replaced) registry.push_back(v);
+        if (!site::saveCandidates(registry, &err)) print("[주변] 후보지 목록을 못 썼습니다: " + err);
         highlightCustomers(chosen);
         const std::string msg = "후보지 " + letter + " — " + g_around.label + " · 고객 " + std::to_string(chosen.size()) + "곳 · 추정 " +
                                 withCommas(static_cast<double>(people)) + "명";
-        print("[주변] " + msg + " (저장하면 .lot 에 남습니다)");
+        print("[주변] " + msg + " — 후보지 목록에 " + (replaced ? "고침" : "더함") + "(sites · sitereport), 딱지는 저장하면 .lot 에 남습니다");
         CAD_ShowMessage(msg.c_str(), 5.0);
     }
 
@@ -664,11 +707,16 @@ namespace {
             const auto t0 = std::chrono::steady_clock::now();
             auto err = std::make_shared<std::string>();
             auto bs = std::make_shared<std::vector<site::Building>>();
-            double box[4];
+            double box[4] = {0, 0, 0, 0};
             if (site::locateBuildings(files, a1s, box, &g_cancel, err.get()))
                 *bs = site::buildingsWithin(files, 0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3]), radius, &g_cancel, err.get());
             const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            return [bs, err, secs] { onAroundDone(*bs, *err, secs); };
+            const double cx = 0.5 * (box[0] + box[2]), cy = 0.5 * (box[1] + box[3]);
+            return [bs, err, secs, cx, cy] {
+                g_around.centre[0] = cx;
+                g_around.centre[1] = cy;
+                onAroundDone(*bs, *err, secs);
+            };
         });
     }
 
@@ -688,6 +736,121 @@ namespace {
         o.defaultValue = 500;
         o.onDone = &gotRadius;
         if (CAD_EdGetInteger(("[" + label + "] 반경 m <500>:").c_str(), &o) != CAD_OK) print("[주변] 물을 수 없습니다: " + lastError());
+    }
+
+    // ── 후보지 목록 · 보고서 ───────────────────────────────────────────────
+    //   sites       후보지 목록(모든 탭 공통 — ~/.lotcad/site_candidates.json)을 점수 차례로
+    //   siterm      목록에서 뺀다(글자, all = 전부). 건물에 붙은 딱지는 .lot 에 그대로
+    //   sitereport  비교 보고서 PDF — 순위·이유·요인 표·후보지마다 용도와 고객
+    bool loadRegistry(std::vector<mj::Value>& cands, const char* tag) {
+        std::string err;
+        if (!site::loadCandidates(cands, &err)) { print(std::string(tag) + " " + err); return false; }
+        if (cands.empty()) { print(std::string(tag) + " 후보지가 없습니다 — addr 로 건물을 찾고 around 로 고객을 고르면 생깁니다"); return false; }
+        return true;
+    }
+
+    void onSites(void*) {
+        std::vector<mj::Value> cands;
+        if (!loadRegistry(cands, "[후보지]")) return;
+        std::string s = "[후보지] " + std::to_string(cands.size()) + "곳 (점수 차례, 키 없이 되는 항목만 — 표적 고객·가까움·규모):";
+        int k = 0;
+        for (const auto& r : site::rankCandidates(cands)) {
+            const auto& c = cands[r.index];
+            s += "\n  " + std::to_string(++k) + "위 " + c.str("letter") + " " + withCommas(r.score) + "점 · " + c.str("address") +
+                 " · 고객 " + std::to_string(c.arr("customers").size()) + "곳 · 추정 " + withCommas(c.num("people")) + "명";
+            s += "\n      " + r.reason;
+        }
+        print(s);
+    }
+
+    void gotRemove(const CAD_EdInputResult* r, void*) {
+        if (r->status == CAD_ED_RESULT_CANCEL) return;
+        std::string text = inputText(r);
+        std::vector<mj::Value> cands;
+        if (!loadRegistry(cands, "[후보지]")) return;
+        for (char& c : text) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        std::vector<mj::Value> keep;
+        std::string gone;
+        const bool all = text == "ALL" || text == "*" || text == "\xEC\xA0\x84\xEB\xB6\x80";   // 전부
+        for (const auto& c : cands) {
+            const std::string L = c.str("letter");
+            if (all || (!L.empty() && text.find(L) != std::string::npos)) gone += L;
+            else keep.push_back(c);
+        }
+        if (gone.empty()) { print("[후보지] 뺄 것이 없습니다: " + text); return; }
+        std::string err;
+        if (!site::saveCandidates(keep, &err)) { print("[후보지] " + err); return; }
+        print("[후보지] 뺐습니다: " + gone + " · 남은 " + std::to_string(keep.size()) + "곳 (건물 딱지는 .lot 에 그대로)");
+    }
+
+    void onSiteRemove(void*) {
+        std::vector<mj::Value> cands;
+        if (!loadRegistry(cands, "[후보지]")) return;
+        std::string letters;
+        for (const auto& c : cands) letters += c.str("letter");
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.flags = CAD_ED_ALLOW_SPACES;
+        o.onDone = &gotRemove;
+        CAD_EdGetString(("뺄 후보지 글자 (" + letters + " 중, 여럿은 붙여 쓰기 · all = 전부):").c_str(), &o);
+    }
+
+    // 보고서 글꼴 — 엔진 실행 폴더의 fonts/(어느 플랫폼이든 같이 배포), 없으면 시스템 글꼴
+    std::string reportFont() {
+        const char* tries[] = {"fonts/NotoSansKR-Regular.ttf",
+#ifdef _WIN32
+                               "C:/Windows/Fonts/malgun.ttf",
+#elif defined(__APPLE__)
+                               "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
+#else
+                               "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+#endif
+        };
+        std::error_code ec;
+        for (const char* t : tries) if (std::filesystem::exists(std::filesystem::u8path(t), ec)) return t;
+        return tries[0];
+    }
+
+    // 기본 보고서 자리 — 첫 자료 폴더 안 reports/(없으면 ~/.lotcad/reports)
+    std::string defaultReportPath() {
+        const auto dirs = loadDirs();
+        std::filesystem::path base = dirs.empty() ? configPath().parent_path() : std::filesystem::u8path(dirs.front());
+        return (base / "reports" / std::filesystem::u8path("상권비교_" + site::nowText("%Y%m%d_%H%M") + ".pdf")).u8string();
+    }
+
+    std::string g_reportDefault;
+
+    void gotReportPath(const CAD_EdInputResult* r, void*) {
+        if (r->status == CAD_ED_RESULT_CANCEL) return;
+        std::string path = inputText(r);
+        if (r->status == CAD_ED_RESULT_NONE || path.empty()) path = g_reportDefault;
+        while (!path.empty() && (path.front() == '"' || path.front() == ' ')) path.erase(path.begin());
+        while (!path.empty() && (path.back() == '"' || path.back() == ' ')) path.pop_back();
+        if (!path.empty() && path[0] == '~') if (const char* h = std::getenv("HOME")) path = h + path.substr(1);
+        std::string lower = path;
+        for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (lower.size() < 4 || lower.compare(lower.size() - 4, 4, ".pdf") != 0) path += ".pdf";
+        std::vector<mj::Value> cands;
+        if (!loadRegistry(cands, "[보고서]")) return;
+        std::string err;
+        if (!site::writeReport(cands, reportFont(), path, "상권 비교 보고서", &err)) { print("[보고서] 못 만들었습니다: " + err); return; }
+        const auto rs = site::rankCandidates(cands);
+        const std::string msg = "보고서: 후보지 " + std::to_string(cands.size()) + "곳 · 1위 " + cands[rs.front().index].str("letter") + " " +
+                                withCommas(rs.front().score) + "점";
+        print("[보고서] " + msg + "\n  " + path);
+        CAD_ShowMessage(msg.c_str(), 5.0);
+    }
+
+    void onSiteReport(void*) {
+        std::vector<mj::Value> cands;
+        if (!loadRegistry(cands, "[보고서]")) return;
+        g_reportDefault = defaultReportPath();
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.flags = CAD_ED_ALLOW_SPACES;
+        o.defaultText = g_reportDefault.c_str();
+        o.onDone = &gotReportPath;
+        CAD_EdGetString(("보고서 PDF 경로 <" + g_reportDefault + ">:").c_str(), &o);
     }
 
     // ── 명령 ────────────────────────────────────────────────────────────────
@@ -754,6 +917,14 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     CAD_AddUiItem(0, "상권", "주소 찾기",      "addr",     "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "주소 자료 폴더", "addrdata", "", g_id, nullptr);
     if (CAD_RegisterCommand("around",   "주변 고객",      &onAround,   nullptr, g_id) != CAD_OK) return false;
+    if (CAD_RegisterCommand("sites",      "후보지 목록",   &onSites,      nullptr, g_id) != CAD_OK) return false;
+    if (CAD_RegisterCommand("siterm",     "후보지 빼기",   &onSiteRemove, nullptr, g_id) != CAD_OK) return false;
+    if (CAD_RegisterCommand("sitereport", "비교 보고서",   &onSiteReport, nullptr, g_id) != CAD_OK) return false;
+    CAD_AddUiItem(0, "상권", "후보지 목록", "sites",      "", g_id, nullptr);
+    CAD_AddUiItem(0, "상권", "후보지 빼기", "siterm",     "", g_id, nullptr);
+    CAD_AddUiItem(0, "상권", "비교 보고서", "sitereport", "", g_id, nullptr);
+    CAD_AddUiItem(3, "상권/후보지", "목록",   "sites",      "", g_id, nullptr);
+    CAD_AddUiItem(3, "상권/후보지", "보고서", "sitereport", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "주변 고객",      "around",   "", g_id, nullptr);
     CAD_AddUiItem(3, "상권/찾기", "주소", "addr", "", g_id, nullptr);
     CAD_AddUiItem(3, "상권/분석", "주변 고객", "around", "", g_id, nullptr);
