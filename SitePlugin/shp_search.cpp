@@ -317,10 +317,74 @@ bool fillBounds(const std::vector<ShpFile>& files, std::vector<BuildingHit>& hit
 }
 
 // ── 반경 안 건물 ─────────────────────────────────────────────────────────────
+namespace {
+    // .dbf 를 훑어 A1 이 맞는 레코드(파일 · 레코드 번호). 취소면 false
+    bool recordsOfA1(const std::vector<ShpFile>& files, const std::vector<std::string>& a1s, std::vector<BuildingHit>& hits,
+                     const std::atomic<bool>* cancel, std::string* err);
+}
+
 bool locateBuildings(const std::vector<ShpFile>& files, const std::vector<std::string>& a1s,
                      double box[4], const std::atomic<bool>* cancel, std::string* err) {
-    std::unordered_set<std::string> want(a1s.begin(), a1s.end());
     std::vector<BuildingHit> hits;
+    if (!recordsOfA1(files, a1s, hits, cancel, err)) return false;
+    if (hits.empty()) { if (err) *err = "고른 건물을 자료 파일에서 못 찾았습니다(다른 날짜의 자료?)"; return false; }
+    fillBounds(files, hits, err);
+    box[0] = box[1] = 1e300;
+    box[2] = box[3] = -1e300;
+    for (const auto& h : hits) {
+        if (h.maxX < h.minX) continue;
+        box[0] = std::min(box[0], h.minX); box[1] = std::min(box[1], h.minY);
+        box[2] = std::max(box[2], h.maxX); box[3] = std::max(box[3], h.maxY);
+    }
+    return box[2] >= box[0];
+}
+
+bool readBuildingShape(const std::vector<ShpFile>& files, const std::string& a1, BuildingShape& out,
+                       const std::atomic<bool>* cancel, std::string* err) {
+    std::vector<BuildingHit> hits;
+    if (!recordsOfA1(files, {a1}, hits, cancel, err)) return false;
+    if (hits.empty()) { if (err) *err = "그 건물(A1 " + a1 + ")을 자료 파일에서 못 찾았습니다"; return false; }
+    const BuildingHit& h = hits.front();
+    std::ifstream shx(fs::u8path(files[h.file].shx), std::ios::binary), shp(fs::u8path(files[h.file].shp), std::ios::binary);
+    if (!shx || !shp) { if (err) *err = "못 엶: " + files[h.file].shp; return false; }
+    unsigned char e[8];
+    shx.seekg(100 + 8 * static_cast<std::streamoff>(h.record));
+    if (!shx.read(reinterpret_cast<char*>(e), 8)) { if (err) *err = ".shx 가 짧습니다"; return false; }
+    const uint64_t words = (static_cast<uint32_t>(e[0]) << 24) | (e[1] << 16) | (e[2] << 8) | e[3];
+    shp.seekg(static_cast<std::streamoff>(words * 2 + 8));
+    int32_t type = 0, nParts = 0, nPoints = 0;
+    double box[4];
+    if (!shp.read(reinterpret_cast<char*>(&type), 4) || (type != 5 && type != 15 && type != 25) ||   // 다각형(·Z·M)
+        !shp.read(reinterpret_cast<char*>(box), sizeof box) || !shp.read(reinterpret_cast<char*>(&nParts), 4) ||
+        !shp.read(reinterpret_cast<char*>(&nPoints), 4) || nParts <= 0 || nPoints <= 0 || nParts > 10000 || nPoints > 1000000) {
+        if (err) *err = "다각형이 아닌 레코드입니다(형 " + std::to_string(type) + ")";
+        return false;
+    }
+    std::vector<int32_t> parts(static_cast<size_t>(nParts));
+    std::vector<double> xy(static_cast<size_t>(nPoints) * 2);
+    if (!shp.read(reinterpret_cast<char*>(parts.data()), static_cast<std::streamsize>(parts.size() * 4)) ||
+        !shp.read(reinterpret_cast<char*>(xy.data()), static_cast<std::streamsize>(xy.size() * 8))) {
+        if (err) *err = ".shp 레코드가 짧습니다";
+        return false;
+    }
+    out = BuildingShape{};
+    out.box[0] = box[0]; out.box[1] = box[1]; out.box[2] = box[2]; out.box[3] = box[3];
+    for (int32_t p = 0; p < nParts; ++p) {
+        const int32_t b = parts[static_cast<size_t>(p)], en = p + 1 < nParts ? parts[static_cast<size_t>(p) + 1] : nPoints;
+        if (b < 0 || en > nPoints || en - b < 3) continue;
+        std::vector<std::pair<double, double>> ring;
+        for (int32_t k = b; k < en; ++k) ring.emplace_back(xy[2 * static_cast<size_t>(k)], xy[2 * static_cast<size_t>(k) + 1]);
+        if (ring.size() > 3 && ring.front() == ring.back()) ring.pop_back();   // 닫는 점은 뺀다
+        out.rings.push_back(std::move(ring));
+    }
+    if (out.rings.empty()) { if (err) *err = "윤곽 점이 없습니다"; return false; }
+    return true;
+}
+
+namespace {
+bool recordsOfA1(const std::vector<ShpFile>& files, const std::vector<std::string>& a1s, std::vector<BuildingHit>& hits,
+                 const std::atomic<bool>* cancel, std::string* err) {
+    std::unordered_set<std::string> want(a1s.begin(), a1s.end());
     for (size_t fi = 0; fi < files.size() && hits.size() < want.size(); ++fi) {
         std::ifstream in(fs::u8path(files[fi].dbf), std::ios::binary);
         DbfLayout L;
@@ -349,17 +413,9 @@ bool locateBuildings(const std::vector<ShpFile>& files, const std::vector<std::s
             }
         }
     }
-    if (hits.empty()) { if (err) *err = "고른 건물을 자료 파일에서 못 찾았습니다(다른 날짜의 자료?)"; return false; }
-    fillBounds(files, hits, err);
-    box[0] = box[1] = 1e300;
-    box[2] = box[3] = -1e300;
-    for (const auto& h : hits) {
-        if (h.maxX < h.minX) continue;
-        box[0] = std::min(box[0], h.minX); box[1] = std::min(box[1], h.minY);
-        box[2] = std::max(box[2], h.maxX); box[3] = std::max(box[3], h.maxY);
-    }
-    return box[2] >= box[0];
+    return true;
 }
+}  // namespace
 
 std::vector<Building> buildingsWithin(const std::vector<ShpFile>& files, double cx, double cy, double r,
                                       const std::atomic<bool>* cancel, std::string* err) {

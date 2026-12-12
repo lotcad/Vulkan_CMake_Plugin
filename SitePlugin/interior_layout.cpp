@@ -1,0 +1,582 @@
+// 층 윤곽 + 인테리어 컨셉 → 가구 배치(가상). 설명은 interior_layout.h
+#include "interior_layout.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+
+namespace site {
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kInset = 0.3;    // 윤곽에서 들여 놓기(벽 두께·마감)
+constexpr double kCorr = 1.2;     // 방 앞 복도
+constexpr double kWallT = 0.1, kWallH = 2.4, kDoor = 0.9;
+
+// ── 업종 낱말 표 ─────────────────────────────────────────────────────────────
+enum class RuleKind { Hall, Room, Lounge, Locker };
+struct Rule {
+    std::vector<const char*> words;
+    RuleKind kind = RuleKind::Hall;
+    Furn unit;          // Hall
+    double clear = 1.0; // Hall
+    RoomSpec room;      // Room
+    bool lockers = false;   // 이 업종이면 탈의실 2
+    bool bar = false;       // 카운터 대신 바
+};
+
+Rule hall(std::vector<const char*> w, Furn unit, double clear, bool lockers = false, bool bar = false) {
+    Rule r;
+    r.words = std::move(w);
+    r.kind = RuleKind::Hall;
+    r.unit = std::move(unit);
+    r.clear = clear;
+    r.lockers = lockers;
+    r.bar = bar;
+    return r;
+}
+Rule room(std::vector<const char*> w, RoomSpec spec) {
+    Rule r;
+    r.words = std::move(w);
+    r.kind = RuleKind::Room;
+    r.room = std::move(spec);
+    return r;
+}
+Rule plain(std::vector<const char*> w, RuleKind k) {
+    Rule r;
+    r.words = std::move(w);
+    r.kind = k;
+    return r;
+}
+
+// 업종 설정표 — 가구 크기(m)·띄움은 흔한 제품·동선 기준의 어림값
+const std::vector<Rule>& rules() {
+    static const std::vector<Rule> r = {
+        hall({"필라테스"}, {"리포머", 2.4, 0.7, 0.45, {0.86, 0.74, 0.58}}, 0.9, true),
+        hall({"요가"}, {"요가 매트", 1.8, 0.6, 0.03, {0.52, 0.76, 0.64}}, 0.5, true),
+        hall({"헬스", "피트니스", "트레이닝", "PT샵", "GYM"}, {"운동기구", 1.8, 0.9, 1.4, {0.38, 0.40, 0.46}}, 1.0, true),
+        hall({"카페", "커피", "베이커리", "디저트"}, {"4인 테이블", 0.8, 0.8, 0.75, {0.70, 0.54, 0.40}}, 1.3, false, true),
+        hall({"공유오피스", "사무실", "오피스", "스타트업"}, {"책상", 1.4, 0.7, 0.73, {0.86, 0.86, 0.80}}, 0.9),
+        hall({"네일"}, {"네일 테이블", 1.2, 0.5, 0.75, {0.92, 0.70, 0.76}}, 1.0),
+        hall({"미용실", "헤어", "살롱"}, {"미용 의자", 0.7, 0.7, 1.0, {0.30, 0.30, 0.32}}, 1.0),
+        room({"피부관리", "에스테틱", "마사지", "관리실", "스파"}, {"관리실", "bed", 3.0, 3.6, 3}),
+        room({"상담"}, {"상담실", "table", 3.0, 3.0, 1}),
+        room({"회의실", "미팅룸"}, {"회의실", "table", 4.0, 3.6, 1}),
+        plain({"휴식", "라운지", "대기"}, RuleKind::Lounge),
+        plain({"탈의실", "샤워", "락커", "라커"}, RuleKind::Locker),
+    };
+    return r;
+}
+
+bool isSep(const std::string& s, std::size_t i, std::size_t& len) {
+    const char c = s[i];
+    if (c == '+' || c == ',' || c == '/' || c == ';' || c == '\n' || c == '&') { len = 1; return true; }
+    if (s.compare(i, 2, "\xC2\xB7") == 0) { len = 2; return true; }   // ·
+    for (const char* w : {"\xEB\xB0\x8F", "\xEA\xB7\xB8\xEB\xA6\xAC\xEA\xB3\xA0"}) {   // 및 · 그리고
+        if (s.compare(i, std::strlen(w), w) == 0) { len = std::strlen(w); return true; }
+    }
+    return false;
+}
+
+struct Hit { std::size_t pos; std::size_t rule; std::string word; };
+
+}  // namespace
+
+std::string knownConceptWords() {
+    std::string s;
+    for (const auto& r : rules()) {
+        if (!s.empty()) s += " · ";
+        s += r.words.front();
+    }
+    return s;
+}
+
+InteriorProgram parseConcept(const std::string& text) {
+    InteriorProgram p;
+    p.concept = text;
+    p.counter = {"카운터", 1.8, 0.6, 1.05, {0.96, 0.96, 0.96}};
+    // 토막(구분자로 나눔) 번호
+    std::vector<int> seg(text.size() + 1, 0);
+    {
+        int k = 0;
+        for (std::size_t i = 0; i < text.size();) {
+            std::size_t len = 0;
+            if (isSep(text, i, len)) { ++k; for (std::size_t j = 0; j < len; ++j) seg[i + j] = k; i += len; continue; }
+            seg[i++] = k;
+        }
+        seg[text.size()] = k;
+    }
+    // 낱말 자리
+    std::vector<Hit> hits;
+    for (std::size_t ri = 0; ri < rules().size(); ++ri)
+        for (const char* w : rules()[ri].words)
+            for (std::size_t pos = text.find(w); pos != std::string::npos; pos = text.find(w, pos + 1)) {
+                bool covered = false;   // "관리실" 안의 "관리실"·"피부관리" 겹침 — 같은 규칙이면 하나로
+                for (const auto& h : hits) if (h.rule == ri && pos < h.pos + h.word.size() && h.pos < pos + std::strlen(w)) covered = true;
+                if (!covered) hits.push_back({pos, ri, w});
+            }
+    std::sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.pos < b.pos; });
+    // 숫자 → 같은 토막에서 바로 앞 낱말(없으면 뒤 낱말)
+    std::vector<int> count(rules().size(), 0);
+    bool orphanRooms = false;
+    int orphanCount = 0;
+    for (std::size_t i = 0; i < text.size();) {
+        if (!std::isdigit(static_cast<unsigned char>(text[i]))) { ++i; continue; }
+        std::size_t j = i;
+        while (j < text.size() && std::isdigit(static_cast<unsigned char>(text[j]))) ++j;
+        const int n = std::atoi(text.substr(i, j - i).c_str());
+        // "3층" 은 개수가 아니다
+        if (text.compare(j, 3, "\xEC\xB8\xB5") == 0 || text.compare(j, 4, " \xEC\xB8\xB5") == 0) { i = j; continue; }
+        const Hit* best = nullptr;
+        for (const auto& h : hits) if (h.pos < i && seg[h.pos] == seg[i]) best = &h;
+        if (!best) for (const auto& h : hits) if (h.pos > i && seg[h.pos] == seg[i]) { best = &h; break; }
+        if (best) count[best->rule] = n;
+        else {
+            orphanCount = n;   // "방 3개" 만 — 아래에서 방 업종에 붙이거나 개인룸으로
+            orphanRooms = true;
+        }
+        i = j;
+    }
+    bool lockers = false, roomsSeen = false;
+    int lockerCount = 2;
+    std::vector<bool> used(rules().size(), false);
+    for (const auto& h : hits) {
+        if (used[h.rule]) continue;
+        used[h.rule] = true;
+        const Rule& r = rules()[h.rule];
+        p.recognized.push_back(h.word);
+        switch (r.kind) {
+            case RuleKind::Hall:
+                if (!p.hasHall) {
+                    p.hasHall = true;
+                    p.hallUnit = r.unit;
+                    p.hallClear = r.clear;
+                    p.hallWant = count[h.rule];
+                } else {
+                    p.notes.push_back("홀 가구는 한 가지만 — 첫 업종(" + p.hallUnit.name + ")만 깔고 '" + h.word + "'는 뺐습니다");
+                }
+                if (r.lockers) lockers = true;
+                if (r.bar) p.counter = {"바", 3.0, 0.7, 1.05, {0.55, 0.42, 0.32}};
+                break;
+            case RuleKind::Room: {
+                RoomSpec rs = r.room;
+                if (count[h.rule] > 0) rs.count = std::min(count[h.rule], 12);
+                p.rooms.push_back(rs);
+                roomsSeen = true;
+                break;
+            }
+            case RuleKind::Lounge: p.lounge = true; break;
+            case RuleKind::Locker:
+                lockers = true;
+                if (count[h.rule] > 0) lockerCount = std::min(count[h.rule], 4);
+                break;
+        }
+    }
+    if (orphanRooms && orphanCount > 0) {
+        const bool roomWord = text.find("\xEB\xB0\xA9") != std::string::npos || text.find("\xEB\xA3\xB8") != std::string::npos ||
+                              text.find("\xEC\x8B\xA4") != std::string::npos;   // 방 · 룸 · 실
+        if (roomWord) {
+            if (roomsSeen) p.rooms.front().count = std::min(orphanCount, 12);
+            else p.rooms.push_back({"룸", "table", 3.0, 3.0, std::min(orphanCount, 12)});
+        }
+    }
+    if (lockers) p.rooms.push_back({"탈의실", "locker", 2.2, 3.6, lockerCount});
+    if (p.recognized.empty() && p.rooms.empty())
+        p.notes.push_back("알아들은 업종이 없어 리셉션만 놓았습니다 — 아는 낱말: " + knownConceptWords());
+    return p;
+}
+
+mj::Value programToJson(const InteriorProgram& p) {
+    auto furn = [](const Furn& f) {
+        mj::Value v = mj::Value::object();
+        v.set("name", mj::Value::of(f.name));
+        v.set("w", mj::Value::of(f.w));
+        v.set("d", mj::Value::of(f.d));
+        v.set("h", mj::Value::of(f.h));
+        return v;
+    };
+    mj::Value v = mj::Value::object();
+    v.set("concept", mj::Value::of(p.concept));
+    mj::Value rec = mj::Value::array();
+    for (const auto& r : p.recognized) rec.a.push_back(mj::Value::of(r));
+    v.set("recognized", std::move(rec));
+    if (p.hasHall) {
+        mj::Value h = furn(p.hallUnit);
+        h.set("clear", mj::Value::of(p.hallClear));
+        h.set("want", mj::Value::of(static_cast<double>(p.hallWant)));
+        v.set("hall", std::move(h));
+    }
+    mj::Value rooms = mj::Value::array();
+    for (const auto& r : p.rooms) {
+        mj::Value e = mj::Value::object();
+        e.set("label", mj::Value::of(r.label));
+        e.set("style", mj::Value::of(r.style));
+        e.set("w", mj::Value::of(r.w));
+        e.set("d", mj::Value::of(r.d));
+        e.set("count", mj::Value::of(static_cast<double>(r.count)));
+        rooms.a.push_back(std::move(e));
+    }
+    v.set("rooms", std::move(rooms));
+    v.set("lounge", mj::Value::flag(p.lounge));
+    v.set("counter", furn(p.counter));
+    return v;
+}
+
+// ── 사용 가능 영역 ───────────────────────────────────────────────────────────
+namespace {
+
+using Ring = std::vector<std::pair<double, double>>;
+
+struct Rect { double area = 0, u0 = 0, v0 = 0, u1 = 0, v1 = 0; };
+
+// 지역 고리들(짝홀) 안 가장 큰 축 정렬 직사각형 — 격자 칸 가운데가 안이면 칠함
+Rect largestRect(const std::vector<Ring>& rings) {
+    double minU = 1e300, minV = 1e300, maxU = -1e300, maxV = -1e300;
+    for (const auto& r : rings)
+        for (const auto& p : r) {
+            minU = std::min(minU, p.first); maxU = std::max(maxU, p.first);
+            minV = std::min(minV, p.second); maxV = std::max(maxV, p.second);
+        }
+    if (maxU <= minU || maxV <= minV) return {};
+    const double cs = std::max(0.25, std::sqrt((maxU - minU) * (maxV - minV) / 250000.0));
+    const int nx = static_cast<int>(std::ceil((maxU - minU) / cs)), ny = static_cast<int>(std::ceil((maxV - minV) / cs));
+    std::vector<int> height(static_cast<std::size_t>(nx), 0);
+    std::vector<char> row(static_cast<std::size_t>(nx));
+    std::vector<double> xs;
+    Rect best;
+    std::vector<int> stack;
+    for (int j = 0; j < ny; ++j) {
+        const double y = minV + (j + 0.5) * cs;
+        xs.clear();
+        for (const auto& r : rings)
+            for (std::size_t k = 0; k < r.size(); ++k) {
+                const auto& a = r[k];
+                const auto& b = r[(k + 1) % r.size()];
+                if ((a.second <= y) == (b.second <= y)) continue;
+                xs.push_back(a.first + (y - a.second) * (b.first - a.first) / (b.second - a.second));
+            }
+        std::sort(xs.begin(), xs.end());
+        std::fill(row.begin(), row.end(), 0);
+        for (std::size_t k = 0; k + 1 < xs.size(); k += 2) {
+            const int c0 = std::max(0, static_cast<int>(std::ceil((xs[k] - minU) / cs - 0.5)));
+            const int c1 = std::min(nx - 1, static_cast<int>(std::floor((xs[k + 1] - minU) / cs - 0.5)));
+            for (int c = c0; c <= c1; ++c) row[static_cast<std::size_t>(c)] = 1;
+        }
+        for (int c = 0; c < nx; ++c) height[static_cast<std::size_t>(c)] = row[static_cast<std::size_t>(c)] ? height[static_cast<std::size_t>(c)] + 1 : 0;
+        // 막대그래프 최대 직사각형
+        stack.clear();
+        for (int c = 0; c <= nx; ++c) {
+            const int h = c < nx ? height[static_cast<std::size_t>(c)] : 0;
+            while (!stack.empty() && height[static_cast<std::size_t>(stack.back())] >= h) {
+                const int top = stack.back();
+                stack.pop_back();
+                const int hh = height[static_cast<std::size_t>(top)];
+                const int left = stack.empty() ? 0 : stack.back() + 1;
+                const double area = static_cast<double>(hh) * (c - left) * cs * cs;
+                if (hh > 0 && area > best.area) {
+                    best.area = area;
+                    best.u0 = minU + left * cs;
+                    best.u1 = minU + c * cs;
+                    best.v0 = minV + (j - hh + 1) * cs;
+                    best.v1 = minV + (j + 1) * cs;
+                }
+            }
+            stack.push_back(c);
+        }
+    }
+    return best;
+}
+
+std::vector<Ring> toLocal(const std::vector<Ring>& rings, double ox, double oy, double ax, double ay) {
+    std::vector<Ring> out;
+    for (const auto& r : rings) {
+        Ring q;
+        for (const auto& p : r) {
+            const double dx = p.first - ox, dy = p.second - oy;
+            q.emplace_back(dx * ax + dy * ay, -dx * ay + dy * ax);
+        }
+        out.push_back(std::move(q));
+    }
+    return out;
+}
+
+void addBox(FloorPlan& fp, const char* cat, const std::string& label, double u0, double v0, double u1, double v1, double h,
+            double z0, Rgb3 c) {
+    if (u1 - u0 <= 1e-3 || v1 - v0 <= 1e-3) return;
+    PlanBox b;
+    b.cat = cat;
+    b.label = label;
+    b.u = 0.5 * (u0 + u1);
+    b.v = 0.5 * (v0 + v1);
+    b.w = u1 - u0;
+    b.d = v1 - v0;
+    b.h = h;
+    b.z0 = z0;
+    b.color = c;
+    fp.boxes.push_back(std::move(b));
+}
+
+void addFurn(FloorPlan& fp, const Furn& f, double cu, double cv, bool rotated) {
+    const double w = rotated ? f.d : f.w, d = rotated ? f.w : f.d;
+    addBox(fp, "furn", f.name, cu - w / 2, cv - d / 2, cu + w / 2, cv + d / 2, f.h, 0, f.color);
+}
+
+// 직사각형에 가구를 격자로 — 놓은 수
+int packGrid(FloorPlan& fp, Rect r, const Furn& f, double clear, int want) {
+    const double W = r.u1 - r.u0, D = r.v1 - r.v0;
+    if (W <= 0 || D <= 0) return 0;
+    int bestN = 0, bestNu = 0;
+    bool bestRot = false;
+    for (int o = 0; o < 2; ++o) {
+        const double w = o ? f.d : f.w, d = o ? f.w : f.d;
+        const int nu = static_cast<int>(std::floor((W + clear) / (w + clear) + 1e-9));
+        const int nv = static_cast<int>(std::floor((D + clear) / (d + clear) + 1e-9));
+        if (nu > 0 && nv > 0 && nu * nv > bestN) { bestN = nu * nv; bestNu = nu; bestRot = o == 1; }
+    }
+    if (bestN == 0) return 0;
+    int n = want > 0 ? std::min(want, bestN) : bestN;
+    // 놓을 수만큼 줄 수를 줄여 가운데로
+    const int rows = (n + bestNu - 1) / bestNu;
+    const int cols = std::min(bestNu, n);
+    const double w = bestRot ? f.d : f.w, d = bestRot ? f.w : f.d;
+    const double gw = cols * w + (cols - 1) * clear, gd = rows * d + (rows - 1) * clear;
+    const double su = r.u0 + (W - gw) / 2 + w / 2, sv = r.v0 + (D - gd) / 2 + d / 2;
+    int placed = 0;
+    for (int j = 0; j < rows && placed < n; ++j)
+        for (int i = 0; i < cols && placed < n; ++i, ++placed) addFurn(fp, f, su + i * (w + clear), sv + j * (d + clear), bestRot);
+    return placed;
+}
+
+std::string fmt1(double x) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.1f", x);
+    return b;
+}
+
+}  // namespace
+
+FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& prog) {
+    FloorPlan fp;
+    double minX = 1e300, minY = 1e300, maxX = -1e300, maxY = -1e300;
+    for (const auto& r : rings)
+        for (const auto& p : r) {
+            minX = std::min(minX, p.first); maxX = std::max(maxX, p.first);
+            minY = std::min(minY, p.second); maxY = std::max(maxY, p.second);
+        }
+    if (rings.empty() || maxX <= minX) { fp.error = "윤곽이 없습니다"; return fp; }
+    fp.ox = 0.5 * (minX + maxX);
+    fp.oy = 0.5 * (minY + maxY);
+
+    // 방향 후보 — 변 방향(90° 접기)마다 길이 합, 긴 차례 8개 + 0°
+    std::vector<std::pair<double, double>> dirs;   // 각 · 길이 합
+    for (const auto& r : rings)
+        for (std::size_t k = 0; k < r.size(); ++k) {
+            const auto& a = r[k];
+            const auto& b = r[(k + 1) % r.size()];
+            const double len = std::hypot(b.first - a.first, b.second - a.second);
+            if (len < 1.0) continue;
+            double ang = std::fmod(std::atan2(b.second - a.second, b.first - a.first), kPi / 2);
+            if (ang < 0) ang += kPi / 2;
+            bool merged = false;
+            for (auto& d : dirs) {
+                double diff = std::fabs(d.first - ang);
+                diff = std::min(diff, kPi / 2 - diff);
+                if (diff < kPi / 360) { d.second += len; merged = true; break; }
+            }
+            if (!merged) dirs.emplace_back(ang, len);
+        }
+    std::sort(dirs.begin(), dirs.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    if (dirs.size() > 8) dirs.resize(8);
+    dirs.emplace_back(0.0, 0.0);
+    Rect best;
+    double bestAng = 0;
+    for (const auto& d : dirs) {
+        const Rect r = largestRect(toLocal(rings, fp.ox, fp.oy, std::cos(d.first), std::sin(d.first)));
+        if (r.area > best.area * 1.001) { best = r; bestAng = d.first; }
+    }
+    fp.ax = std::cos(bestAng);
+    fp.ay = std::sin(bestAng);
+    double u0 = best.u0 + kInset, v0 = best.v0 + kInset, u1 = best.u1 - kInset, v1 = best.v1 - kInset;
+    if (u1 - u0 < 2.0 || v1 - v0 < 2.0) {
+        fp.error = "윤곽 안에 쓸 만한 직사각형이 없습니다(" + fmt1(std::max(0.0, u1 - u0)) + " × " + fmt1(std::max(0.0, v1 - v0)) + " m)";
+        return fp;
+    }
+    // 긴 변을 u 로: 지역 축을 90° 돌린다(새 u = 옛 v, 새 v = −옛 u)
+    if (v1 - v0 > u1 - u0) {
+        const double nax = -fp.ay, nay = fp.ax;
+        fp.ax = nax;
+        fp.ay = nay;
+        const double a = u0, b = u1;
+        u0 = v0; u1 = v1; v0 = -b; v1 = -a;
+    }
+    fp.u0 = u0; fp.v0 = v0; fp.u1 = u1; fp.v1 = v1;
+    fp.ringsLocal = toLocal(rings, fp.ox, fp.oy, fp.ax, fp.ay);
+    double W = u1 - u0, D = v1 - v0;
+
+    // 바닥(사용 가능 영역)
+    addBox(fp, "floor", "사용 가능 영역", u0, v0, u1, v1, 0.02, 0, {0.80, 0.82, 0.85});
+
+    // 층이 프로그램보다 훨씬 넓으면(오피스 빌딩 기준층) 필요한 만큼만 임대 구획으로 — 안쪽 벽(v1)·입구 끝(u0) 모서리에
+    int hallWant = prog.hallWant;
+    {
+        const double Lr0 = 3.0 + (prog.lounge ? 2.8 : 0.0);
+        double roomsW = 0, roomsD = 0;
+        for (const auto& r : prog.rooms) { roomsW += r.w * r.count; roomsD = std::max(roomsD, r.d); }
+        const double cellA = prog.hasHall ? (prog.hallUnit.w + prog.hallClear) * (prog.hallUnit.d + prog.hallClear) : 0;
+        int wantForZone = hallWant;
+        if (prog.hasHall && wantForZone == 0) wantForZone = std::max(4, static_cast<int>(std::lround(120.0 / cellA)));   // 홀 120 m² 어림
+        const double Dz = std::min(D, 12.0);
+        const double need = Lr0 * Dz + roomsW * (roomsD + kCorr) + wantForZone * cellA * 1.2;
+        if (W * D > need * 1.6 && W * D > 250) {
+            const double Lz = std::min(W, std::max(need / Dz * 1.1, Lr0 + roomsW + 3.0));
+            if (Lz < W - 1.0 || Dz < D - 1.0) {
+                if (prog.hasHall && hallWant == 0) hallWant = wantForZone;
+                const Rgb3 wc{0.93, 0.93, 0.90};
+                const double zu1 = u0 + Lz, zv0 = v1 - Dz;
+                // 구획 벽: 앞(v = zv0) · 옆(u = zu1) — 출입문은 앞벽 입구 쪽 끝 1.2 m
+                if (Dz < D - 0.5) {
+                    addBox(fp, "wall", "구획 벽", u0, zv0 - kWallT, u0 + 1.0, zv0, kWallH, 0, wc);
+                    addBox(fp, "wall", "구획 벽", u0 + 2.2, zv0 - kWallT, zu1, zv0, kWallH, 0, wc);
+                }
+                if (Lz < W - 0.5) addBox(fp, "wall", "구획 벽", zu1, zv0 - kWallT, zu1 + kWallT, v1, kWallH, 0, wc);
+                fp.texts.push_back({"임대 구획(가상) " + fmt1(Lz) + " × " + fmt1(Dz) + " m", u0, zv0 - 0.9, 0.45});
+                fp.notes.push_back("층 " + std::to_string(static_cast<int>(std::lround(W * D))) + " m² 가 넓어 " +
+                                   std::to_string(static_cast<int>(std::lround(Lz * Dz))) + " m² 구획만 잡았습니다");
+                fp.zoned = true;
+                u1 = zu1;
+                v0 = zv0;
+                W = u1 - u0;
+                D = v1 - v0;
+            }
+        }
+    }
+
+    // 리셉션(+ 라운지) — 입구 쪽 끝
+    double Lr = 3.0 + (prog.lounge ? 2.8 : 0.0);
+    Lr = std::min(Lr, W * (prog.lounge ? 0.45 : 0.3));
+    {
+        const Furn& c = prog.counter;
+        const bool along = D >= c.w + 1.2;   // 카운터 긴 변을 깊이 방향으로
+        const double cu = u0 + std::min(1.9, Lr * 0.6);
+        addFurn(fp, c, cu, v0 + D / 2, along);
+        fp.texts.push_back({"리셉션", u0 + std::min(1.9, Lr * 0.6) - 1.0, v0 + D / 2, 0.35});
+        if (prog.lounge && Lr > 4.5) {
+            const Furn sofa{"소파", 2.0, 0.85, 0.8, {0.42, 0.55, 0.70}}, table{"티 테이블", 1.0, 0.5, 0.45, {0.80, 0.70, 0.55}};
+            const double lu = u0 + 3.0 + (Lr - 3.0) / 2;
+            addFurn(fp, sofa, lu, v0 + 0.5, false);
+            addFurn(fp, table, lu, v0 + 1.6, false);
+            if (D >= 5.0) {
+                addFurn(fp, sofa, lu, v1 - 0.5, false);
+                addFurn(fp, table, lu, v1 - 1.6, false);
+            }
+            fp.texts.push_back({"라운지", lu - 0.6, v0 + D / 2 + 1.0, 0.35});
+        } else if (prog.lounge) {
+            fp.notes.push_back("폭이 모자라 라운지를 뺐습니다");
+        }
+    }
+    const double zoneU0 = u0 + Lr;
+
+    // 방 줄 — 안쪽 벽(v1)을 따라 u1 끝에서부터
+    std::vector<RoomSpec> list;
+    for (const auto& r : prog.rooms)
+        for (int k = 0; k < r.count; ++k) list.push_back(r);
+    double rowD = 0;
+    for (const auto& r : list) rowD = std::max(rowD, r.d);
+    if (!list.empty() && D - kCorr < 2.4) {
+        fp.notes.push_back("깊이 " + fmt1(D) + " m 로는 방을 둘 수 없습니다(방 2.4 m + 복도 1.2 m 필요) — 방을 뺐습니다");
+        list.clear();
+    }
+    // 방 앞에 홀이 2 m 도 안 남으면: 방을 줄여 2 m 를 남기거나(방 2.4 m 이상일 때), 안 되면 방이 깊이를 다 쓴다(홀은 방 줄 옆으로)
+    if (!list.empty() && D - kCorr - rowD < 2.0) {
+        const double shrunk = D - kCorr - 2.0;
+        rowD = shrunk >= 2.4 ? shrunk : std::min(rowD, D - kCorr);
+    }
+    double x = u1;
+    std::map<std::string, int> roomNo, roomPlaced, roomWanted;
+    for (const auto& r : list) roomWanted[r.label] += 1;
+    for (const auto& r : list) {
+        if (x - r.w < zoneU0 + 0.5) break;
+        const double a = x - r.w, b = x, rv0 = v1 - rowD;
+        const int no = ++roomNo[r.label];
+        roomPlaced[r.label] += 1;
+        const bool locker = r.style == "locker";
+        addBox(fp, "floor", r.label, a, rv0, b, v1, 0.03, 0, locker ? Rgb3{0.86, 0.90, 0.92} : Rgb3{0.90, 0.86, 0.95});
+        // 벽: 앞(문 틈 0.9 m, 오른쪽 끝 가까이) · 왼쪽 옆(오른쪽은 앞 방의 왼벽이거나 건물 벽)
+        const Rgb3 wc{0.93, 0.93, 0.90};
+        const double door1 = b - 0.25, door0 = door1 - kDoor;
+        addBox(fp, "wall", "칸막이", a, rv0, door0, rv0 + kWallT, kWallH, 0, wc);
+        addBox(fp, "wall", "칸막이", door1, rv0, b, rv0 + kWallT, kWallH, 0, wc);
+        addBox(fp, "wall", "칸막이", a, rv0, a + kWallT, v1, kWallH, 0, wc);
+        const double cu = (a + b) / 2;
+        if (r.style == "bed") {
+            const Furn bed{"베드", 0.7, 1.9, 0.75, {0.97, 0.95, 0.92}}, dev{"관리 기기", 0.5, 0.5, 1.2, {0.55, 0.60, 0.68}}, stool{"스툴", 0.4, 0.4, 0.5, {0.5, 0.5, 0.5}};
+            const double bv = std::max(rv0 + 0.2 + 0.95, v1 - 0.15 - 0.95);
+            addFurn(fp, bed, cu, bv, false);
+            addFurn(fp, dev, a + 0.4, v1 - 0.4, false);
+            addFurn(fp, stool, cu + 0.75, bv - 0.3, false);
+        } else if (r.style == "table") {
+            const bool big = r.w >= 3.6;
+            const Furn t{big ? "회의 테이블" : "테이블", big ? 2.4 : 1.2, big ? 1.0 : 0.8, 0.73, {0.80, 0.70, 0.55}};
+            const Furn ch{"의자", 0.45, 0.45, 0.85, {0.35, 0.35, 0.38}};
+            const double tv = (rv0 + v1) / 2 + 0.1;
+            addFurn(fp, t, cu, tv, false);
+            const int per = big ? 3 : 1;
+            for (int s = 0; s < per; ++s) {
+                const double off = per == 1 ? 0.0 : (s - 1) * 0.8;
+                addFurn(fp, ch, cu + off, tv - t.d / 2 - 0.35, false);
+                addFurn(fp, ch, cu + off, tv + t.d / 2 + 0.35, false);
+            }
+        } else if (locker) {
+            const Furn lk{"락커", r.w - 0.3, 0.45, 1.8, {0.62, 0.68, 0.74}}, bench{"벤치", 1.2, 0.35, 0.45, {0.75, 0.62, 0.45}};
+            addFurn(fp, lk, cu + 0.05, v1 - 0.3, false);
+            addFurn(fp, bench, cu, (rv0 + v1) / 2 - 0.2, false);
+        }
+        fp.texts.push_back({r.label + (roomWanted[r.label] > 1 ? " " + std::to_string(no) : std::string()), a + 0.25, rv0 + 0.45, 0.3});
+        x = a;
+    }
+    for (const auto& [label, want] : roomWanted)
+        if (roomPlaced[label] < want)
+            fp.notes.push_back(label + " " + std::to_string(want) + "개 중 " + std::to_string(roomPlaced[label]) + "개만 들어갑니다(폭 " + fmt1(W) + " m)");
+    const bool anyRoom = x < u1;
+
+    // 홀 — 복도 앞 줄 + 방 줄이 안 닿은 곳
+    std::string hallText;
+    if (prog.hasHall) {
+        std::vector<Rect> areas;
+        const double hu0 = zoneU0 + 0.4;
+        if (anyRoom) {
+            areas.push_back({0, hu0, v0 + 0.3, u1 - 0.3, v1 - rowD - kCorr});
+            if (x - hu0 > 1.0) areas.push_back({0, hu0, v1 - rowD - kCorr, x - 0.4, v1 - 0.3});
+        } else {
+            areas.push_back({0, hu0, v0 + 0.3, u1 - 0.3, v1 - 0.3});
+        }
+        int left = hallWant;
+        for (const auto& a : areas) {
+            const int n = packGrid(fp, a, prog.hallUnit, prog.hallClear, hallWant > 0 ? left : 0);
+            fp.hallPlaced += n;
+            if (hallWant > 0) { left -= n; if (left <= 0) break; }
+        }
+        if (hallWant > 0 && fp.hallPlaced < hallWant)
+            fp.notes.push_back(prog.hallUnit.name + " " + std::to_string(hallWant) + "개 중 " + std::to_string(fp.hallPlaced) + "개만 들어갑니다");
+        const Rect& a0 = areas.front();
+        hallText = prog.hallUnit.name + " " + std::to_string(fp.hallPlaced) + (prog.hallUnit.name == "리포머" || prog.hallUnit.name == "운동기구" ? "대" : "개");
+        if (a0.v1 > a0.v0) fp.texts.push_back({"홀 · " + hallText, a0.u0, a0.v0 + 0.15, 0.35});
+    }
+
+    // 요약
+    std::string s = std::string(fp.zoned ? "구획 " : "사용 가능 ") + fmt1(W) + " × " + fmt1(D) + " m (" + std::to_string(static_cast<int>(std::lround(W * D))) + " m²) · 리셉션";
+    if (prog.lounge && Lr > 4.5) s += " · 라운지";
+    if (!hallText.empty()) s += " · " + hallText;
+    for (const auto& [label, n] : roomPlaced) s += " · " + label + " " + std::to_string(n);
+    fp.summary = s;
+    for (const auto& n : prog.notes) fp.notes.push_back(n);
+    fp.ok = true;
+    return fp;
+}
+
+}  // namespace site

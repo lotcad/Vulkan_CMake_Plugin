@@ -64,6 +64,14 @@ std::vector<Parcel> groupByParcel(const std::vector<BuildingHit>& hits);
 bool locateBuildings(const std::vector<ShpFile>& files, const std::vector<std::string>& a1s,
                      double box[4], const std::atomic<bool>* cancel, std::string* err);
 
+// 건물 하나의 윤곽(A1 으로) — 고리마다 점들(파일 좌표 m, 닫는 점 뺌). 구멍 고리도 그대로 담긴다(짝홀 채우기로 쓰면 된다)
+struct BuildingShape {
+    std::vector<std::vector<std::pair<double, double>>> rings;
+    double box[4] = {0, 0, 0, 0};   // 레코드 상자(엔진이 돌출한 건물의 XY 상자와 같다 — 장면 좌표로 옮길 때 기준)
+};
+bool readBuildingShape(const std::vector<ShpFile>& files, const std::string& a1, BuildingShape& out,
+                       const std::atomic<bool>* cancel, std::string* err);
+
 struct Building {
     std::string a1, pnu, dong, jibun, usage, name, block;   // UTF-8
     double area = 0;        // A14 연면적 m²

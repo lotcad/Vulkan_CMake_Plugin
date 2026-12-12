@@ -44,6 +44,7 @@ struct Value {
     static Value of(double x) { Value v; v.kind = Number; v.n = x; return v; }
     static Value of(const std::string& x) { Value v; v.kind = String; v.s = x; return v; }
     static Value of(const char* x) { return of(std::string(x)); }
+    static Value flag(bool x) { Value v; v.kind = Bool; v.b = x; return v; }   // of(bool) 는 of(int→double) 와 헷갈려 이름을 따로
     static Value array() { Value v; v.kind = Array; return v; }
     static Value object() { Value v; v.kind = Object; return v; }
 };

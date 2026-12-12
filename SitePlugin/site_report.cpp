@@ -264,7 +264,8 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         "표적 고객 = 고른 고객 사업장의 추정 근무 인원 합 ÷ 후보 중 최대. 추정 근무 인원 = 업무시설 연면적 ÷ 15 m² (가정, 실제 인원 아님).",
         "가까움 = 1 − (고객까지 인원 가중 평균 거리 ÷ 반경). 거리는 건물 윤곽 상자 가운데끼리의 직선 거리입니다.",
         "규모 = 반경 안 업무시설 연면적 밀도(m²/km²) ÷ 후보 중 최대. 반경이 다른 후보끼리도 견줄 수 있게 넓이로 나눴습니다.",
-        "고객 후보는 이름(A24)이 있는 업무시설만이며, 공공·기업 구분은 건물 이름으로 나눈 것이라 틀릴 수 있습니다."};
+        "고객 후보는 이름(A24)이 있는 업무시설(과 이름에 대기업이 든 연구소·공장)이며, 공공·대기업·기업 구분은 건물 이름으로 나눈 것이라 틀릴 수 있습니다.",
+        "대기업은 건물 이름에 그룹 이름(삼성·SK·LG·현대자동차 …)이 든 사옥·연구소만 잡힙니다. 남의 건물에 세 든 대기업 사무실은 건물 자료에 없어 빠집니다."};
     for (const char* n : notes) { w.para(std::string("· ") + n, 8.5, kSub); w.y += 3; }
 
     // 후보지마다
@@ -280,6 +281,17 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
                    withCommas(c.num("officeArea")) + " m² · 고객 " + std::to_string(c.arr("customers").size()) + "곳 · 추정 " +
                    withCommas(c.num("people")) + "명" + (c.str("savedAt").empty() ? std::string() : " · " + c.str("savedAt")),
                9, kSub);
+        if (c.get("bigCorps")) {   // 대기업 인식 전에 저장한 후보지에는 없다
+            std::string corps;
+            int n = 0;
+            for (const auto& g : c.arr("bigCorps")) {
+                n += static_cast<int>(g.num("count"));
+                corps += (corps.empty() ? "" : " · ") + g.str("group") + (g.num("count") > 1 ? " " + withCommas(g.num("count")) : std::string());
+            }
+            w.y += 2;
+            w.para(n ? "주변 대기업 " + std::to_string(n) + "곳 (건물 이름 기준): " + corps : std::string("주변 대기업: 건물 이름으로는 없음"), 9,
+                   n ? kAccent : kSub);
+        }
 
         if (!c.arr("uses").empty()) {
             w.heading("반경 안 용도(연면적 순)");

@@ -10,6 +10,9 @@
 //             추정 인원 = 연면적 ÷ 15 m²(가정). 장면에 보이는 고객 건물은 강조(보기 상태 — 저장 안 됨).
 //   sites · siterm · sitereport  후보지 목록(모든 탭 공통 ~/.lotcad/site_candidates.json) · 빼기 · 비교 보고서 PDF
 //             (점수 = 표적 고객 35 · 가까움 20 · 규모 15 → 100점, 경쟁·영업은 상가정보가 없어 뺌 — site_report)
+//   interior · interiorclear  고른 건물의 몇 층에 인테리어 컨셉대로 가구를 놓는다(가상 — interior_layout) · 지운다
+//   sitepanel 오른쪽 "상권" 패널(위 일을 한 화면에서) 다시 열기
+//   대기업: around 가 건물 이름으로 그룹(삼성·SK·LG …)을 알아본다(bigcorp.h) — 고객 구분 "대기업", 후보지 bigCorps
 //   addrdata  자료 폴더(건물통합정보 .shp·.dbf·.shx 가 든 곳, 여러 개는 ;)를 정한다
 //             — ~/.lotcad/site_plugin.txt 에 남는다.
 //
@@ -17,6 +20,8 @@
 #include "plugin/lot_plugin_sdk.h"
 #include "api/LotCAD_API.h"
 
+#include "bigcorp.h"
+#include "interior_layout.h"
 #include "mini_json.h"
 #include "shp_search.h"
 #include "site_report.h"
@@ -32,6 +37,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -101,10 +107,16 @@ namespace {
 
     // ── 엔진 도우미 ─────────────────────────────────────────────────────────
     // 명령줄 기록 + 엔진 로그(표준 출력 — 명령줄 창이 300줄이라 긴 목록은 로그에서도 본다)
+    void refreshPanel();   // 아래 패널 — 알림 줄이 바뀔 때마다 다시 그린다
+    std::string g_status;  // 패널 맨 위 알림(마지막 출력의 첫 줄)
+
     void print(const std::string& s) {
         CAD_EdPrint(s.c_str());
         std::printf("[SitePlugin] %s\n", s.c_str());
         std::fflush(stdout);
+        if (s.rfind("  ", 0) == 0) return;   // 들여 쓴 덧붙임 줄은 알림으로 안 올린다
+        g_status = s.substr(0, s.find('\n'));
+        refreshPanel();
     }
 
     std::string lastError() {
@@ -396,7 +408,7 @@ namespace {
     }
 
     struct Customer {
-        std::string kind, name, usage, a1, where;
+        std::string kind, group, name, usage, a1, where;   // group = 대기업 그룹(건물 이름으로 — bigcorp.h)
         double area = 0, dist = 0;
         int floors = 0;
         long people = 0;
@@ -412,6 +424,9 @@ namespace {
         double officeArea = 0, centre[2] = {0, 0};
         std::size_t buildings = 0;
         std::vector<std::pair<std::string, std::pair<int, double>>> uses;   // 용도 · (동 수, 연면적) 상위
+        std::vector<std::pair<std::string, int>> bigCorps;                  // 반경 안 대기업 그룹 · 건물 수
+        bool fromPanel = false;   // 패널에서 불렀으면 번호를 묻지 않고 패널 체크로 고른다
+        std::vector<bool> picked; // 패널 체크
     } g_around;
 
     // 고른 객체 중 SHP 건물 — A1 들과 첫 객체
@@ -497,6 +512,7 @@ namespace {
 
     // 엔진 스레드 — 반경 안 건물 → 요약 + 고객 후보 목록 → 번호 묻기
     void gotCustomerNumbers(const CAD_EdInputResult* r, void*);
+    void saveCustomers(const std::vector<std::size_t>& pick);
 
     void onAroundDone(const std::vector<site::Building>& all, const std::string& err, double seconds) {
         if (!err.empty()) print("[주변] " + err);
@@ -524,17 +540,28 @@ namespace {
         std::vector<std::pair<std::string, std::pair<int, double>>> uses(byUse.begin(), byUse.end());
         std::sort(uses.begin(), uses.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
 
-        // 고객 후보 — 이름 있는 업무시설(중심 건물 빼고)
+        // 고객 후보 — 이름 있는 업무시설(중심 건물 빼고) + 이름에 대기업이 든 연구소·공장
+        // 구분 차례: 공공 → 오피스텔(주거 브랜드 — 오피스텔은 법상 업무시설이라 "롯데캐슬"이 롯데로 잡히지 않게) → 대기업 → 기업
         std::vector<Customer> cs;
+        std::map<std::string, int> bigCorps;   // 그룹 → 반경 안 사옥 수(이름 기준, 목록 20곳 밖도 센다)
+        std::set<std::string> corpNames;
         double officeArea = 0;
         for (const auto& b : bs) {
-            if (b.usage != "업무시설") continue;
-            officeArea += b.area;
+            const bool office = b.usage == "업무시설";
+            if (office) officeArea += b.area;
             if (b.name.empty()) continue;
+            const bool isPublic = contains(b.name, {"시청", "구청", "군청", "도청", "교육청", "청사", "지청", "공단", "공사", "진흥원", "법원", "검찰",
+                                                    "경찰서", "소방서", "세무서", "우체국", "행정복지센터", "주민센터", "정부"});
+            const bool homey = contains(b.name, {"오피스텔", "캐슬", "자이", "래미안", "힐스테이트", "푸르지오", "더샵", "아이파크", "e편한세상",
+                                                 "위브", "레지던스", "하우스"});   // 건설사 주거 브랜드("강남역두산위브센티움")
+            const bool notCorp = homey || contains(b.name, {"아파트", "빌라", "유치원", "어린이집", "학교", "기숙사"});   // "수지4차삼성아파트유치원동"
+            const std::string group = isPublic || notCorp ? std::string() : site::bigCorpOf(b.name);
+            if (!office && (group.empty() || (b.usage != "교육연구시설" && b.usage != "공장"))) continue;
             if (std::find(g_around.centreA1s.begin(), g_around.centreA1s.end(), b.a1) != g_around.centreA1s.end()) continue;
+            if (!group.empty() && corpNames.insert(b.name).second) bigCorps[group] += 1;   // 같은 이름 여러 동("신한은행 강남" 3동)은 한 곳
             Customer c;
-            c.kind = contains(b.name, {"오피스텔"}) ? "오피스텔" : contains(b.name, {"시청", "구청", "군청", "도청", "교육청", "청사", "지청", "공단", "공사", "진흥원", "법원", "검찰",
-                                       "경찰서", "소방서", "세무서", "우체국", "행정복지센터", "주민센터", "정부"}) ? "공공" : "기업";
+            c.kind = isPublic ? "공공" : homey ? "오피스텔" : !group.empty() ? "대기업" : "기업";
+            c.group = group;
             c.name = b.name;   // 동 이름(A25)은 건물명과 겹치거나("포스코타워 역삼") 뜻이 없어("주건축물제1동") 안 붙인다
             c.usage = b.usage;
             c.a1 = b.a1;
@@ -545,8 +572,21 @@ namespace {
             c.people = std::lround(b.area / kOfficeM2PerPerson / 10.0) * 10;
             cs.push_back(std::move(c));
         }
-        std::sort(cs.begin(), cs.end(), [](const Customer& a, const Customer& b) { return a.area > b.area; });
+        // 연면적 순 20곳 — 대기업은 작아도 남긴다(대기업이 20곳을 넘으면 그 안에서 연면적 순)
+        std::stable_sort(cs.begin(), cs.end(), [](const Customer& a, const Customer& b) {
+            if (a.group.empty() != b.group.empty()) return !a.group.empty();
+            return a.area > b.area;
+        });
         if (cs.size() > kMaxCustomers) cs.resize(kMaxCustomers);
+        std::sort(cs.begin(), cs.end(), [](const Customer& a, const Customer& b) { return a.area > b.area; });
+        std::vector<std::pair<std::string, int>> corpList(bigCorps.begin(), bigCorps.end());
+        std::sort(corpList.begin(), corpList.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        int corpCount = 0;
+        std::string corpText;
+        for (const auto& g : corpList) {
+            corpCount += g.second;
+            corpText += (corpText.empty() ? "" : " · ") + g.first + (g.second > 1 ? " " + std::to_string(g.second) : std::string());
+        }
 
         char t[32];
         std::snprintf(t, sizeof t, "%.1f초", seconds);
@@ -557,23 +597,29 @@ namespace {
             s += "\n    " + uses[i].first + " " + std::to_string(uses[i].second.first) + "동 · " + withCommas(uses[i].second.second) + " m²";
         s += "\n  업무시설 연면적 " + withCommas(officeArea) + " m² → 추정 근무 인원 약 " + withCommas(officeArea / kOfficeM2PerPerson) +
              "명 (가정: 15 m²에 1명)";
+        s += corpCount ? "\n  주변 대기업 " + std::to_string(corpCount) + "곳 (건물 이름 기준): " + corpText
+                       : std::string("\n  주변 대기업: 건물 이름으로는 못 찾았습니다(세 든 회사는 자료에 없음)");
         if (cs.empty()) {
+            g_around.list.clear();
             print(s + "\n  이름 있는 업무시설이 없습니다 — 반경을 넓혀 보세요");
             return;
         }
         s += "\n  고객 후보(이름 있는 업무시설, 연면적 순):";
         for (std::size_t i = 0; i < cs.size(); ++i) {
             const auto& c = cs[i];
-            s += "\n    " + std::to_string(i + 1) + ") [" + c.kind + "] " + c.name + " · " + withCommas(c.area) + " m² · " +
+            s += "\n    " + std::to_string(i + 1) + ") [" + c.kind + (c.group.empty() ? "" : " " + c.group) + "] " + c.name + " · " + withCommas(c.area) + " m² · " +
                  std::to_string(c.floors) + "층 · " + std::to_string(static_cast<int>(c.dist)) + " m · 약 " + withCommas(static_cast<double>(c.people)) + "명";
         }
         print(s);
         g_around.list = std::move(cs);
+        g_around.bigCorps = std::move(corpList);
         g_around.officeArea = officeArea;
         g_around.buildings = bs.size();
         g_around.uses.assign(uses.begin(), uses.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(6, uses.size())));
+        g_around.picked.assign(g_around.list.size(), true);
         const int lit = highlightCustomers(g_around.list);
         if (lit) print("  (장면에 보이는 " + std::to_string(lit) + "개를 강조했습니다)");
+        if (g_around.fromPanel) { refreshPanel(); return; }   // 패널 체크로 고른다
 
         CAD_EdInputOptions o = {};
         o.size = sizeof o;
@@ -616,6 +662,10 @@ namespace {
             print("[주변] 번호는 1~" + std::to_string(g_around.list.size()) + " (예: 1 3 5-7) — around 를 다시 하세요");
             return;
         }
+        saveCustomers(pick);
+    }
+
+    void saveCustomers(const std::vector<std::size_t>& pick) {
         if (pick.empty()) { CAD_ClearHighlight(); print("[주변] 고객을 고르지 않았습니다(저장 안 함)"); return; }
 
         bool exists = false;
@@ -646,6 +696,7 @@ namespace {
             people += static_cast<double>(c.people);
             mj::Value cu = mj::Value::object();
             cu.set("kind", mj::Value::of(c.kind));
+            if (!c.group.empty()) cu.set("group", mj::Value::of(c.group));
             cu.set("name", mj::Value::of(c.name));
             cu.set("a1", mj::Value::of(c.a1));
             cu.set("area", mj::Value::of(std::round(c.area)));
@@ -667,6 +718,14 @@ namespace {
             uses.a.push_back(std::move(e));
         }
         v.set("uses", std::move(uses));
+        mj::Value corps = mj::Value::array();
+        for (const auto& g : g_around.bigCorps) {
+            mj::Value e = mj::Value::object();
+            e.set("group", mj::Value::of(g.first));
+            e.set("count", mj::Value::of(static_cast<double>(g.second)));
+            corps.a.push_back(std::move(e));
+        }
+        v.set("bigCorps", std::move(corps));
         mj::Value centre = mj::Value::array();
         centre.a = {mj::Value::of(std::round(g_around.centre[0] * 100) / 100), mj::Value::of(std::round(g_around.centre[1] * 100) / 100)};
         v.set("centre", std::move(centre));
@@ -689,13 +748,14 @@ namespace {
         CAD_ShowMessage(msg.c_str(), 5.0);
     }
 
-    void gotRadius(const CAD_EdInputResult* r, void*) {
-        if (r->status == CAD_ED_RESULT_CANCEL) return;
-        g_around.radius = r->value > 0 ? r->value : 500.0;   // 빈 Enter = 기본 500
+    void startAround(double wantRadius, bool fromPanel) {
+        if (g_busy) { print("[주변] 앞의 일이 아직 끝나지 않았습니다"); return; }
+        g_around.radius = wantRadius > 0 ? wantRadius : 500.0;
+        g_around.fromPanel = fromPanel;
         std::vector<std::string> a1s;
         uint32_t anchor = 0;
         std::string label;
-        if (!selectedBuildings(a1s, anchor, label)) { print("[주변] 고른 건물이 없어졌습니다"); return; }
+        if (!selectedBuildings(a1s, anchor, label)) { print("[주변] 중심 건물을 먼저 고르세요 — addr 로 찾거나 SHP 건물을 클릭"); return; }
         g_around.anchor = anchor;
         g_around.label = label;
         g_around.centreA1s = a1s;
@@ -718,6 +778,11 @@ namespace {
                 onAroundDone(*bs, *err, secs);
             };
         });
+    }
+
+    void gotRadius(const CAD_EdInputResult* r, void*) {
+        if (r->status == CAD_ED_RESULT_CANCEL) return;
+        startAround(r->value, false);   // 빈 Enter = 기본 500
     }
 
     void onAround(void*) {
@@ -819,6 +884,7 @@ namespace {
     }
 
     std::string g_reportDefault;
+    void writeReportTo(const std::string& path);
 
     void gotReportPath(const CAD_EdInputResult* r, void*) {
         if (r->status == CAD_ED_RESULT_CANCEL) return;
@@ -830,6 +896,10 @@ namespace {
         std::string lower = path;
         for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (lower.size() < 4 || lower.compare(lower.size() - 4, 4, ".pdf") != 0) path += ".pdf";
+        writeReportTo(path);
+    }
+
+    void writeReportTo(const std::string& path) {
         std::vector<mj::Value> cands;
         if (!loadRegistry(cands, "[보고서]")) return;
         std::string err;
@@ -853,15 +923,303 @@ namespace {
         CAD_EdGetString(("보고서 PDF 경로 <" + g_reportDefault + ">:").c_str(), &o);
     }
 
-    // ── 명령 ────────────────────────────────────────────────────────────────
-    void gotAddress(const CAD_EdInputResult* r, void*) {
+    struct PanelUi {
+        uint32_t item = 0, listener = 0;
+        bool drawing = false;
+        std::string addr;
+        double radius = 500;
+        std::string floorText = "1";
+    } g_ui;
+
+    // ── 층 배치(interior) ───────────────────────────────────────────────────
+    // 고른 SHP 건물의 몇 층에 컨셉대로 가구를 놓는다(가상). 윤곽은 자료 .shp 에서 A1 로 읽고(interior_layout),
+    // 장면 좌표는 그 건물 객체의 범위 ↔ 레코드 상자로 맞춘다(엔진 열기의 원점 옮김이 저장되지 않으므로).
+    // 만든 객체: 도면층 "인테리어(가상)", 딱지(type interior, {"a1","floor"} — 바닥판에는 업종 설정표까지) → .lot 에 남음.
+    // 같은 건물·층에 다시 놓으면 앞의 것을 지우고 새로. 건물은 반투명(0.25)으로, 다 지우면 원래 불투명도로.
+    const char* kInteriorLayer = "인테리어(가상)";
+    constexpr double kDefaultFloorMm = 3500.0;   // 높이·층수를 모르면
+
+    struct InteriorState {
+        uint32_t building = 0;
+        std::string a1, label;
+        int floors = 1;
+        int floor = 1;
+        std::string concept = "필라테스 리포머 8대 + 피부관리 방 3개 + 휴식 라운지";
+        std::string summary;   // 마지막 배치
+    } g_int;
+
+    bool tagOf(uint32_t id, const char* type, std::string& data) {
+        bool has = false;
+        if (CAD_HasPluginTag(id, &has) != CAD_OK || !has) return false;
+        if (tagText(&CAD_GetPluginTagOwner, id) != kOwner || tagText(&CAD_GetPluginTagType, id) != type) return false;
+        data = tagText(&CAD_GetPluginTagData, id);
+        return true;
+    }
+
+    // 고른 것 → 대상 건물(SHP 건물이면 그것, 배치 객체면 그 딱지의 A1 건물)
+    bool interiorTarget(uint32_t& building, std::string& a1, std::string& label, int& floors) {
+        const int32_t n = CAD_GetSelection(nullptr, 0);
+        std::vector<uint32_t> ids(n > 0 ? static_cast<std::size_t>(n) : 0);
+        if (!ids.empty()) {
+            const int32_t got = CAD_GetSelection(ids.data(), static_cast<uint32_t>(ids.size()));
+            ids.resize(got > 0 ? std::min<std::size_t>(static_cast<std::size_t>(got), ids.size()) : 0);
+        }
+        std::map<std::string, std::string> a;
+        std::string buf, data;
+        auto take = [&](uint32_t id) {
+            building = id;
+            a1 = a["A1"];
+            std::string jibun = a["A5"];
+            if (a["A6"] == "2") jibun = "\xEC\x82\xB0" + jibun;
+            label = a["A4"] + " " + jibun + (a["A24"].empty() ? std::string() : " · " + a["A24"]);
+            floors = std::max(1, std::atoi(a["A26"].c_str()));
+            return true;
+        };
+        for (uint32_t id : ids)
+            if (readShpAttrs(id, a, buf) && !a["A1"].empty()) return take(id);
+        for (uint32_t id : ids) {
+            if (!tagOf(id, "interior", data)) continue;
+            mj::Value v;
+            if (!mj::parse(data, v)) continue;
+            const auto byA1 = sceneIdsByA1();
+            auto it = byA1.find(v.str("a1"));
+            if (it != byA1.end() && !it->second.empty() && readShpAttrs(it->second.front(), a, buf)) return take(it->second.front());
+        }
+        return false;
+    }
+
+    uint32_t interiorLayer() {
+        uint32_t id = 0;
+        if (CAD_FindLayer(kInteriorLayer, &id) == CAD_OK) return id;
+        if (CAD_CreateLayer(kInteriorLayer, &id) == CAD_OK) return id;
+        return 0;
+    }
+
+    // 그 건물(a1)의 배치 객체 지우기 — floor 0 = 모든 층. 지운 수, 바닥판에 적어 둔 건물의 원래 불투명도
+    int removeInterior(const std::string& a1, int floor, double* prevOpacity) {
+        int removed = 0;
+        std::string data;
+        for (uint32_t id : allObjectIds()) {
+            if (!tagOf(id, "interior", data)) continue;
+            mj::Value v;
+            if (!mj::parse(data, v) || v.str("a1") != a1) continue;
+            if (floor != 0 && static_cast<int>(v.num("floor")) != floor) continue;
+            if (prevOpacity && v.get("prevOpacity")) *prevOpacity = v.num("prevOpacity", 1.0);
+            if (CAD_DeleteObject(id) == CAD_OK) ++removed;
+        }
+        return removed;
+    }
+
+    bool interiorLeft(const std::string& a1) {
+        std::string data;
+        for (uint32_t id : allObjectIds()) {
+            mj::Value v;
+            if (tagOf(id, "interior", data) && mj::parse(data, v) && v.str("a1") == a1) return true;
+        }
+        return false;
+    }
+
+    // 엔진 스레드 — 배치 결과를 장면에
+    void placeInterior(uint32_t building, const std::string& a1, const std::string& label, int floor, int floors,
+                       const site::InteriorProgram& prog, const site::FloorPlan& fp, const site::BuildingShape& shape) {
+        bool exists = false;
+        if (CAD_ObjectExists(building, &exists) != CAD_OK || !exists) { print("[층 배치] 건물이 장면에 없습니다(탭을 바꿨나요?)"); return; }
+        CAD_GeVec3 mn{}, mx{};
+        if (CAD_EntityGetExtents(building, &mn, &mx) != CAD_OK) { print("[층 배치] 건물 범위를 못 읽었습니다: " + lastError()); return; }
+        // 파일 m → 장면 mm (레코드 상자 ↔ 건물 범위)
+        const double bw = shape.box[2] - shape.box[0], bh = shape.box[3] - shape.box[1];
+        const double sx = bw > 0.1 ? (mx.x - mn.x) / bw : 1000.0, sy = bh > 0.1 ? (mx.y - mn.y) / bh : 1000.0;
+        auto scene = [&](double u, double v, double z) {
+            const auto p = fp.toFile(u, v);
+            return CAD_GeVec3{mn.x + (p.first - shape.box[0]) * sx, mn.y + (p.second - shape.box[1]) * sy, z};
+        };
+        const double height = mx.z - mn.z;
+        const double floorH = height > 1000.0 ? height / floors : kDefaultFloorMm;
+        const double baseZ = mn.z + (floor - 1) * floorH + 15.0;   // 바닥판이 건물 면과 겹쳐 깜빡이지 않게 조금 띄움
+
+        double prevOpacity = -1;
+        removeInterior(a1, floor, &prevOpacity);   // 같은 층 다시
+        if (prevOpacity < 0) {
+            double now = 1.0;
+            prevOpacity = CAD_GetObjectOpacity(building, &now) == CAD_OK ? now : 1.0;
+            if (interiorLeft(a1)) prevOpacity = 1.0;   // 다른 층 배치가 이미 반투명으로 바꿔 놓았다
+        }
+        const uint32_t layer = interiorLayer();
+        mj::Value small = mj::Value::object();
+        small.set("a1", mj::Value::of(a1));
+        small.set("floor", mj::Value::of(static_cast<double>(floor)));
+        const std::string smallText = mj::dump(small);
+        std::vector<uint32_t> made;
+        auto finish = [&](uint32_t id, const site::Rgb3& c, const std::string& name, const std::string& tag) {
+            CAD_SetColor(id, CAD_Color{c.r, c.g, c.b});
+            if (layer) CAD_SetObjectLayer(id, layer);
+            if (!name.empty()) CAD_SetObjectName(id, name.c_str());   // 이름이 겹치면 엔진이 거절 — 이름 없이 둔다
+            CAD_SetPluginTag(id, kOwner, "interior", tag.c_str());
+            made.push_back(id);
+        };
+        // 상자 → 메시(돌아간 상자라 CAD_CreateBox 대신 꼭짓점 8 · 삼각형 12)
+        static const uint32_t kIdx[36] = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
+                                          1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7};
+        bool first = true;
+        int failed = 0;
+        for (const auto& b : fp.boxes) {
+            const double z0 = baseZ + b.z0 * 1000.0, z1 = z0 + std::max(b.h * 1000.0, 5.0);
+            const double us[4] = {b.u - b.w / 2, b.u + b.w / 2, b.u + b.w / 2, b.u - b.w / 2};
+            const double vs[4] = {b.v - b.d / 2, b.v - b.d / 2, b.v + b.d / 2, b.v + b.d / 2};
+            CAD_GeVec3 pts[8];
+            for (int k = 0; k < 4; ++k) { pts[k] = scene(us[k], vs[k], z0); pts[k + 4] = scene(us[k], vs[k], z1); }
+            uint32_t id = 0;
+            if (CAD_CreateMesh(pts, 8, kIdx, 36, nullptr, nullptr, &id) != CAD_OK) { ++failed; continue; }
+            std::string tag = smallText;
+            if (first) {   // 바닥판 — 업종 설정표와 결과를 남긴다
+                mj::Value full = small;
+                full.set("label", mj::Value::of(label));
+                full.set("program", site::programToJson(prog));
+                full.set("summary", mj::Value::of(fp.summary));
+                mj::Value notes = mj::Value::array();
+                for (const auto& n : fp.notes) notes.a.push_back(mj::Value::of(n));
+                full.set("notes", std::move(notes));
+                full.set("prevOpacity", mj::Value::of(prevOpacity));
+                full.set("note", mj::Value::of("가상 배치 — 실제 도면 아님"));
+                tag = mj::dump(full);
+                first = false;
+            }
+            finish(id, b.color, "", tag);
+        }
+        // 윤곽선(그 층 높이) · 글
+        for (const auto& ring : fp.ringsLocal) {
+            std::vector<CAD_GeVec3> pts;
+            for (const auto& p : ring) pts.push_back(scene(p.first, p.second, baseZ + 30.0));
+            uint32_t id = 0;
+            if (pts.size() >= 3 && CAD_CreatePolyline(pts.data(), static_cast<uint32_t>(pts.size()), true, nullptr, &id) == CAD_OK)
+                finish(id, {0.15, 0.35, 0.75}, "", smallText);
+        }
+        std::vector<site::PlanText> texts = fp.texts;
+        texts.push_back({std::to_string(floor) + "층 · " + prog.concept + " — 가상 배치(실제 도면 아님)", fp.u0, fp.v0 - 1.2, 0.6});
+        for (const auto& t : texts) {
+            uint32_t id = 0;
+            if (CAD_CreateText(scene(t.u, t.v, baseZ + 40.0), t.text.c_str(), t.size * 1000.0, nullptr, &id) == CAD_OK)
+                finish(id, {0.10, 0.12, 0.35}, "", smallText);
+        }
+        if (prevOpacity > 0.3) CAD_SetObjectOpacity(building, 0.25);
+        if (!made.empty()) {   // 바닥판 하나만 고른다(전부 고르면 손잡이가 가구를 덮는다) — 다시 interior 하면 이 딱지로 건물을 찾는다
+            CAD_SetSelection(made.data(), 1, CAD_SELECT_REPLACE);
+            CAD_SetView(CAD_VIEW_ISOMETRIC);
+            CAD_FocusSelected();
+        }
+        g_int.summary = std::to_string(floor) + "층 · " + fp.summary;
+        char fh[32];
+        std::snprintf(fh, sizeof fh, "%.1f m", floorH / 1000.0);
+        std::string s = "[층 배치] " + label + " · " + std::to_string(floor) + "/" + std::to_string(floors) + "층(층높이 " + fh + ")\n  " + fp.summary +
+            "\n  업종 설정표: " + mj::dump(site::programToJson(prog)) + "\n  객체 " + std::to_string(made.size()) + "개 · 도면층 " + kInteriorLayer +
+            (failed ? " · 못 만든 상자 " + std::to_string(failed) : std::string());
+        for (const auto& n : fp.notes) s += "\n  ※ " + n;
+        s += "\n  가상 배치입니다 — 실제 평면(기둥·코어·창·입구)은 모릅니다. 지우기: interiorclear";
+        print(s);
+        CAD_ShowMessage((std::to_string(floor) + "층 가상 배치 — " + fp.summary).c_str(), 6.0);
+        refreshPanel();
+    }
+
+    void startInterior(uint32_t building, const std::string& a1, const std::string& label, int floor, int floors, const std::string& concept) {
+        if (g_busy) { print("[층 배치] 앞의 일이 아직 끝나지 않았습니다"); return; }
+        auto files = dataFiles("[층 배치]");
+        if (files.empty()) return;
+        g_int.building = building;
+        g_int.a1 = a1;
+        g_int.label = label;
+        g_int.floors = floors;
+        g_int.floor = floor;
+        g_int.concept = concept;
+        g_ui.floorText = std::to_string(floor);
+        print("[층 배치] " + label + " " + std::to_string(floor) + "층 윤곽을 읽는 중…");
+        runInBackground([files = std::move(files), building, a1, label, floor, floors, concept]() -> Finish {
+            auto shape = std::make_shared<site::BuildingShape>();
+            auto err = std::make_shared<std::string>();
+            const bool ok = site::readBuildingShape(files, a1, *shape, &g_cancel, err.get());
+            auto prog = std::make_shared<site::InteriorProgram>(site::parseConcept(concept));
+            auto fp = std::make_shared<site::FloorPlan>();
+            if (ok) *fp = site::layoutFloor(shape->rings, *prog);
+            return [=] {
+                if (!ok) { print("[층 배치] " + *err); return; }
+                if (!fp->ok) { print("[층 배치] " + fp->error); return; }
+                placeInterior(building, a1, label, floor, floors, *prog, *fp, *shape);
+            };
+        });
+    }
+
+    void gotConcept(const CAD_EdInputResult* r, void*) {
         if (r->status == CAD_ED_RESULT_CANCEL) return;
-        const std::string text = inputText(r);
+        std::string text = inputText(r);
+        if (r->status == CAD_ED_RESULT_NONE || text.empty()) text = g_int.concept;
+        startInterior(g_int.building, g_int.a1, g_int.label, g_int.floor, g_int.floors, text);
+    }
+
+    void gotFloor(const CAD_EdInputResult* r, void*) {
+        if (r->status == CAD_ED_RESULT_CANCEL) return;
+        const int f = static_cast<int>(r->value);
+        if (f < 1 || f > g_int.floors) { print("[층 배치] 층은 1~" + std::to_string(g_int.floors) + " (지상 층수 A26)"); return; }
+        g_int.floor = f;
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.flags = CAD_ED_ALLOW_SPACES;
+        o.defaultText = g_int.concept.c_str();
+        o.onDone = &gotConcept;
+        print("[층 배치] 아는 업종: " + site::knownConceptWords() + " — 개수는 낱말 뒤에(리포머 8대, 방 3개)");
+        if (CAD_EdGetString(("인테리어 컨셉 <" + g_int.concept + ">:").c_str(), &o) != CAD_OK) print("[층 배치] 물을 수 없습니다: " + lastError());
+    }
+
+    void onInterior(void*) {
+        if (g_busy) { print("[층 배치] 앞의 일이 아직 끝나지 않았습니다"); return; }
+        uint32_t building = 0;
+        std::string a1, label;
+        int floors = 1;
+        if (!interiorTarget(building, a1, label, floors)) { print("[층 배치] 건물을 먼저 고르세요 — addr 로 찾거나 SHP 건물을 클릭"); return; }
+        if (a1 != g_int.a1) g_int.floor = 1;
+        g_int.building = building;
+        g_int.a1 = a1;
+        g_int.label = label;
+        g_int.floors = floors;
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.flags = CAD_ED_NO_ZERO | CAD_ED_NO_NEGATIVE;
+        o.hasDefault = true;
+        o.defaultValue = std::min(g_int.floor, floors);
+        o.onDone = &gotFloor;
+        const std::string prompt = "[" + label + "] 층 (1-" + std::to_string(floors) + ") <" + std::to_string(static_cast<int>(o.defaultValue)) + ">:";
+        if (CAD_EdGetInteger(prompt.c_str(), &o) != CAD_OK) print("[층 배치] 물을 수 없습니다: " + lastError());
+    }
+
+    void clearInteriorOf(uint32_t building, const std::string& a1, const std::string& label) {
+        double prev = -1;
+        const int n = removeInterior(a1, 0, &prev);
+        bool exists = false;
+        if (n > 0 && CAD_ObjectExists(building, &exists) == CAD_OK && exists) CAD_SetObjectOpacity(building, prev > 0 ? prev : 1.0);
+        print(n ? "[층 배치] " + label + " 배치 " + std::to_string(n) + "개를 지웠습니다" : "[층 배치] " + label + " 에 배치가 없습니다");
+        if (g_int.a1 == a1) g_int.summary.clear();
+        refreshPanel();
+    }
+
+    void onInteriorClear(void*) {
+        uint32_t building = 0;
+        std::string a1, label;
+        int floors = 1;
+        if (!interiorTarget(building, a1, label, floors)) { print("[층 배치] 지울 건물(또는 배치 객체)을 고르세요"); return; }
+        clearInteriorOf(building, a1, label);
+    }
+
+    // ── 명령 ────────────────────────────────────────────────────────────────
+    void startAddress(const std::string& text) {
+        if (g_busy) { print("[주소] 앞의 찾기가 아직 끝나지 않았습니다"); return; }
         const site::AddressQuery q = site::parseAddressQuery(text);
         if (q.names.empty()) { print("[주소] 법정동 이름을 함께 적으세요 (예: 풍덕천동 1234-5)"); return; }
         auto inScene = findInScene(q);
         if (!inScene.empty()) { offerChoices(std::move(inScene), false); return; }
         startFileSearch(q);
+    }
+
+    void gotAddress(const CAD_EdInputResult* r, void*) {
+        if (r->status == CAD_ED_RESULT_CANCEL) return;
+        startAddress(inputText(r));
     }
 
     void onAddr(void*) {
@@ -901,6 +1259,189 @@ namespace {
         if (CAD_EdGetString(prompt.c_str(), &o) != CAD_OK) print("[주소] 물을 수 없습니다: " + lastError());
     }
 
+    // ── 패널 "상권" (오른쪽) ────────────────────────────────────────────────
+    // 명령과 같은 일을 한 화면에서: 주소 찾기 → 반경·주변 고객(체크로 고름) → 후보지로 저장 → 층 배치 → 후보지 순위·보고서.
+    // 엔진 입력 칸은 Enter 로만 값을 보내므로 주소 칸 Enter = 찾기, 컨셉 칸 Enter = 배치.
+
+    mj::Value row(const char* t, const std::string& s = {}, const char* id = nullptr) {
+        mj::Value v = mj::Value::object();
+        v.set("t", mj::Value::of(t));
+        if (id) v.set("id", mj::Value::of(id));
+        if (!s.empty() || std::string(t) != "sep") v.set("s", mj::Value::of(s));
+        return v;
+    }
+    mj::Value textRow(const std::string& s, const char* c = nullptr) {
+        mj::Value v = row("text", s);
+        if (c) v.set("c", mj::Value::of(c));
+        return v;
+    }
+    mj::Value buttonRow(const char* id, const std::string& s, bool en = true, bool same = false) {
+        mj::Value v = row("button", s, id);
+        if (!en) v.set("en", mj::Value::flag(false));
+        if (same) v.set("same", mj::Value::flag(true));
+        return v;
+    }
+    mj::Value fieldRow(const char* id, const std::string& s, const std::string& value, double w = 0) {
+        mj::Value v = row("field", s, id);
+        v.set("v", mj::Value::of(value));
+        if (w > 0) v.set("w", mj::Value::of(w));
+        return v;
+    }
+
+    std::string customerLine(const Customer& c) {
+        return "[" + c.kind + (c.group.empty() ? "" : " " + c.group) + "] " + c.name + " · " + withCommas(c.area) + " m² · " +
+               std::to_string(static_cast<int>(c.dist)) + " m · 약 " + withCommas(static_cast<double>(c.people)) + "명";
+    }
+
+    void refreshPanel() {
+        if (!g_ui.item || g_ui.drawing) return;
+        g_ui.drawing = true;
+        const bool busy = g_busy;
+        mj::Value rows = mj::Value::array();
+        auto add = [&](mj::Value v) { rows.a.push_back(std::move(v)); };
+        add(textRow("주소 → 주변 고객 → 후보지 → 층 배치", "accent"));
+        if (!g_status.empty()) add(textRow(g_status, busy ? "warn" : "muted"));
+        add(row("sep"));
+
+        add(textRow("① 주소 (법정동 지번 — 예: 역삼동 737)"));
+        add(fieldRow("addr", "주소 (Enter = 찾기)", g_ui.addr));
+        add(buttonRow("find", "찾기", !busy && !g_ui.addr.empty()));
+        add(row("sep"));
+
+        add(textRow("② 주변 고객 — 고른 건물 둘레"));
+        {
+            mj::Value s = row("slider", "반경 m", "radius");
+            s.set("v", mj::Value::of(g_ui.radius));
+            s.set("min", mj::Value::of(100.0));
+            s.set("max", mj::Value::of(2000.0));
+            s.set("dec", mj::Value::of(0.0));
+            add(std::move(s));
+        }
+        add(buttonRow("around", "주변 고객 모으기", !busy));
+        if (!g_around.list.empty()) {
+            std::string corps;
+            int nCorp = 0;
+            for (const auto& g : g_around.bigCorps) {
+                nCorp += g.second;
+                corps += (corps.empty() ? "" : " · ") + g.first + (g.second > 1 ? " " + std::to_string(g.second) : std::string());
+            }
+            add(textRow(g_around.label + " · 반경 " + std::to_string(static_cast<int>(g_around.radius)) + " m · 고객 후보 " +
+                        std::to_string(g_around.list.size()) + "곳"));
+            add(textRow(nCorp ? "대기업 " + std::to_string(nCorp) + "곳: " + corps : std::string("대기업: 건물 이름으로는 없음"), nCorp ? "ok" : "muted"));
+            int picked = 0;
+            for (std::size_t i = 0; i < g_around.list.size(); ++i) {
+                const std::string id = "c" + std::to_string(i);
+                mj::Value c = row("check", customerLine(g_around.list[i]), id.c_str());
+                const bool on = i < g_around.picked.size() && g_around.picked[i];
+                picked += on;
+                c.set("v", mj::Value::flag(on));
+                add(std::move(c));
+            }
+            add(buttonRow("save", "고른 " + std::to_string(picked) + "곳 → 후보지로 저장", picked > 0));
+            add(buttonRow("all", "전부", true, true));
+            add(buttonRow("none", "없음", true, true));
+        }
+        add(row("sep"));
+
+        add(textRow("③ 층 배치 (가상 — 실제 도면 아님)"));
+        {
+            uint32_t b = 0;
+            std::string a1, label;
+            int floors = 1;
+            const bool has = interiorTarget(b, a1, label, floors);
+            add(has ? textRow("대상: " + label + " · 지상 " + std::to_string(floors) + "층")
+                    : textRow("건물을 고르세요 (배치 객체를 골라도 됩니다)", "muted"));
+            add(fieldRow("floor", "층 (Enter)", g_ui.floorText, 60));
+            add(fieldRow("concept", "컨셉 (Enter = 배치)", g_int.concept));
+            add(buttonRow("place", "배치", has && !busy));
+            add(buttonRow("clear", "지우기", has, true));
+            add(textRow("아는 업종: " + site::knownConceptWords(), "muted"));
+            if (!g_int.summary.empty()) add(textRow(g_int.summary, "ok"));
+        }
+        add(row("sep"));
+
+        add(textRow("④ 후보지 (점수 차례)"));
+        {
+            std::vector<mj::Value> cands;
+            std::string err;
+            if (!site::loadCandidates(cands, &err)) add(textRow(err, "danger"));
+            else if (cands.empty()) add(textRow("아직 없습니다 — ②에서 고객을 골라 저장하면 생깁니다", "muted"));
+            else {
+                int k = 0;
+                for (const auto& r : site::rankCandidates(cands)) {
+                    const auto& c = cands[r.index];
+                    int corp = 0;
+                    for (const auto& g : c.arr("bigCorps")) corp += static_cast<int>(g.num("count"));
+                    add(textRow(std::to_string(++k) + "위 " + c.str("letter") + " " + withCommas(r.score) + "점 · " + c.str("address") + " · 고객 " +
+                                std::to_string(c.arr("customers").size()) + "곳" + (corp ? " · 대기업 " + std::to_string(corp) : std::string())));
+                }
+            }
+            add(buttonRow("report", "비교 보고서 PDF", !cands.empty()));
+        }
+        if (CAD_SetPluginPanelForm(g_ui.item, mj::dump(rows).c_str()) != CAD_OK)
+            std::printf("[SitePlugin] 패널을 못 그렸습니다: %s\n", lastError().c_str());
+        g_ui.drawing = false;
+    }
+
+    void panelPlace() {
+        uint32_t b = 0;
+        std::string a1, label;
+        int floors = 1;
+        if (!interiorTarget(b, a1, label, floors)) {
+            if (g_int.a1.empty()) { print("[층 배치] 건물을 먼저 고르세요"); return; }
+            b = g_int.building; a1 = g_int.a1; label = g_int.label; floors = g_int.floors;   // 배치 뒤 선택이 바뀌었으면 마지막 건물
+        }
+        const int f = std::atoi(g_ui.floorText.c_str());
+        if (f < 1 || f > floors) { print("[층 배치] 층은 1~" + std::to_string(floors) + " (지상 층수 A26)"); return; }
+        startInterior(b, a1, label, f, floors, g_int.concept);
+    }
+
+    void onPanelEvent(int kind, uint32_t id, void*) {
+        if (kind == CAD_EVENT_SELECTION_CHANGED) { refreshPanel(); return; }   // 대상 건물 줄
+        if (kind != CAD_EVENT_PLUGIN_PANEL_INPUT || id != g_ui.item) return;
+        char buf[2048];
+        if (CAD_GetPluginPanelInput(buf, sizeof buf) < 0) return;
+        mj::Value in;
+        if (!mj::parse(buf, in)) return;
+        const std::string what = in.str("id");
+        const mj::Value* v = in.get("v");
+        const std::string text = v && v->kind == mj::Value::String ? v->s : std::string();
+        if (what == "addr") { g_ui.addr = text; startAddress(text); }
+        else if (what == "find") startAddress(g_ui.addr);
+        else if (what == "radius" && v) g_ui.radius = std::round(v->n / 50.0) * 50.0;
+        else if (what == "around") startAround(g_ui.radius, true);
+        else if (what.size() > 1 && what[0] == 'c' && std::isdigit(static_cast<unsigned char>(what[1]))) {
+            const std::size_t i = static_cast<std::size_t>(std::atoi(what.c_str() + 1));
+            if (i < g_around.picked.size() && v) g_around.picked[i] = v->b;
+            std::vector<Customer> on;
+            for (std::size_t k = 0; k < g_around.list.size(); ++k) if (g_around.picked[k]) on.push_back(g_around.list[k]);
+            highlightCustomers(on);
+        }
+        else if (what == "all" || what == "none") g_around.picked.assign(g_around.list.size(), what == "all");
+        else if (what == "save") {
+            std::vector<std::size_t> pick;
+            for (std::size_t k = 0; k < g_around.picked.size(); ++k) if (g_around.picked[k]) pick.push_back(k);
+            saveCustomers(pick);
+        }
+        else if (what == "floor") g_ui.floorText = text;
+        else if (what == "concept") { if (!text.empty()) g_int.concept = text; panelPlace(); }
+        else if (what == "place") panelPlace();
+        else if (what == "clear") {
+            uint32_t b = 0;
+            std::string a1, label;
+            int floors = 1;
+            if (interiorTarget(b, a1, label, floors)) clearInteriorOf(b, a1, label);
+            else if (!g_int.a1.empty()) clearInteriorOf(g_int.building, g_int.a1, g_int.label);
+        }
+        else if (what == "report") writeReportTo(defaultReportPath());
+        refreshPanel();
+    }
+
+    void onPanelOpen(void*) {
+        if (g_ui.item) CAD_SetEnginePanelState(("plugin:" + std::to_string(g_ui.item)).c_str(), "{\"open\":true}");
+        refreshPanel();
+    }
+
 }  // namespace
 
 extern "C" {
@@ -928,6 +1469,23 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     CAD_AddUiItem(0, "상권", "주변 고객",      "around",   "", g_id, nullptr);
     CAD_AddUiItem(3, "상권/찾기", "주소", "addr", "", g_id, nullptr);
     CAD_AddUiItem(3, "상권/분석", "주변 고객", "around", "", g_id, nullptr);
+    if (CAD_RegisterCommand("interior",      "층 배치",      &onInterior,      nullptr, g_id) != CAD_OK) return false;
+    if (CAD_RegisterCommand("interiorclear", "층 배치 지우기", &onInteriorClear, nullptr, g_id) != CAD_OK) return false;
+    if (CAD_RegisterCommand("sitepanel",     "상권 패널",    &onPanelOpen,     nullptr, g_id) != CAD_OK) return false;
+    CAD_AddUiItem(0, "상권", "층 배치",        "interior",      "", g_id, nullptr);
+    CAD_AddUiItem(0, "상권", "층 배치 지우기", "interiorclear", "", g_id, nullptr);
+    CAD_AddUiItem(0, "상권", "상권 패널",      "sitepanel",     "", g_id, nullptr);
+    CAD_AddUiItem(3, "상권/분석", "층 배치", "interior", "", g_id, nullptr);
+    CAD_AddUiItem(3, "상권/찾기", "패널", "sitepanel", "", g_id, nullptr);
+    // 패널 — 엔진이 그 줄 목록을 그린다. 입력·선택 바뀜을 듣는다(언로드 때 엔진이 같이 지운다)
+    if (CAD_AddUiItem(4, "right", "상권", nullptr, nullptr, g_id, &g_ui.item) != CAD_OK) {
+        g_ui.item = 0;
+        std::printf("[SitePlugin] 패널을 못 만들었습니다: %s\n", lastError().c_str());
+    } else if (CAD_AddEventListener(CAD_EVENT_PLUGIN_PANEL_INPUT | CAD_EVENT_SELECTION_CHANGED, &onPanelEvent, nullptr, g_id,
+                                    &g_ui.listener) != CAD_OK) {
+        std::printf("[SitePlugin] 패널 입력을 못 듣습니다: %s\n", lastError().c_str());
+    }
+    refreshPanel();
 
     std::printf("[SitePlugin] 로드됨 (id=%u) · 자료 폴더 %zu곳\n", g_id, loadDirs().size());
     return true;
