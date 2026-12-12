@@ -4,6 +4,9 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <unordered_set>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -311,6 +314,138 @@ bool fillBounds(const std::vector<ShpFile>& files, std::vector<BuildingHit>& hit
         }
     }
     return all;
+}
+
+// ── 반경 안 건물 ─────────────────────────────────────────────────────────────
+bool locateBuildings(const std::vector<ShpFile>& files, const std::vector<std::string>& a1s,
+                     double box[4], const std::atomic<bool>* cancel, std::string* err) {
+    std::unordered_set<std::string> want(a1s.begin(), a1s.end());
+    std::vector<BuildingHit> hits;
+    for (size_t fi = 0; fi < files.size() && hits.size() < want.size(); ++fi) {
+        std::ifstream in(fs::u8path(files[fi].dbf), std::ios::binary);
+        DbfLayout L;
+        std::string e;
+        if (!in || !readLayout(in, L, e)) continue;
+        const Field* fId = L.get("A1");
+        if (!fId) continue;
+        in.seekg(static_cast<std::streamoff>(L.headerLen));
+        const size_t perChunk = std::max<size_t>(1, (16u << 20) / L.recordLen);
+        std::vector<char> buf(perChunk * L.recordLen);
+        for (uint32_t rec = 0; rec < L.count;) {
+            if (cancel && cancel->load(std::memory_order_relaxed)) { if (err) *err = "취소됨"; return false; }
+            const size_t want_n = std::min<size_t>(perChunk, L.count - rec);
+            in.read(buf.data(), static_cast<std::streamsize>(want_n * L.recordLen));
+            const size_t got = static_cast<size_t>(in.gcount()) / L.recordLen;
+            if (got == 0) break;
+            for (size_t k = 0; k < got; ++k, ++rec) {
+                const char* r = buf.data() + k * L.recordLen;
+                if (r[0] == '*') continue;
+                if (want.count(std::string(fieldOf(r, fId)))) {
+                    BuildingHit h;
+                    h.file = fi;
+                    h.record = rec;
+                    hits.push_back(h);
+                }
+            }
+        }
+    }
+    if (hits.empty()) { if (err) *err = "고른 건물을 자료 파일에서 못 찾았습니다(다른 날짜의 자료?)"; return false; }
+    fillBounds(files, hits, err);
+    box[0] = box[1] = 1e300;
+    box[2] = box[3] = -1e300;
+    for (const auto& h : hits) {
+        if (h.maxX < h.minX) continue;
+        box[0] = std::min(box[0], h.minX); box[1] = std::min(box[1], h.minY);
+        box[2] = std::max(box[2], h.maxX); box[3] = std::max(box[3], h.maxY);
+    }
+    return box[2] >= box[0];
+}
+
+std::vector<Building> buildingsWithin(const std::vector<ShpFile>& files, double cx, double cy, double r,
+                                      const std::atomic<bool>* cancel, std::string* err) {
+    std::vector<Building> out;
+    const double r2 = r * r;
+    for (size_t fi = 0; fi < files.size(); ++fi) {
+        // 1) .shp 를 큰 덩어리로 차례로 읽으며 레코드 머리 + 상자만 본다
+        //    (레코드마다 seekg 로 건너뛰면 스트림 버퍼가 매번 비워져 300만 동에 1분이 넘었다)
+        std::ifstream shp(fs::u8path(files[fi].shp), std::ios::binary);
+        if (!shp) { if (err) *err = "못 엶: " + files[fi].shp; continue; }
+        double fileBox[4];
+        shp.seekg(36);
+        if (!shp.read(reinterpret_cast<char*>(fileBox), sizeof fileBox)) continue;
+        // 파일 상자가 원과 안 겹치면 통째로 건너뛴다
+        const double nx = std::clamp(cx, fileBox[0], fileBox[2]), ny = std::clamp(cy, fileBox[1], fileBox[3]);
+        if ((nx - cx) * (nx - cx) + (ny - cy) * (ny - cy) > r2) continue;
+        shp.seekg(100);
+        std::vector<std::pair<uint32_t, std::pair<double, double>>> inside;   // 레코드 · 가운데
+        std::vector<char> buf;
+        size_t pos = 0;
+        bool eof = false;
+        auto need = [&](size_t n) {   // buf[pos..] 에 n 바이트가 있게(모자라면 더 읽는다)
+            if (buf.size() - pos >= n) return true;
+            if (eof) return false;
+            buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(pos));
+            pos = 0;
+            const size_t keep = buf.size(), chunk = std::max<size_t>(n, 16u << 20);
+            buf.resize(keep + chunk);
+            shp.read(buf.data() + keep, static_cast<std::streamsize>(chunk));
+            const size_t got = static_cast<size_t>(shp.gcount());
+            buf.resize(keep + got);
+            if (got < chunk) eof = true;
+            return buf.size() >= n;
+        };
+        for (uint32_t rec = 0; need(8); ++rec) {
+            if ((rec & 0xFFFF) == 0 && cancel && cancel->load(std::memory_order_relaxed)) { if (err) *err = "취소됨"; return out; }
+            const unsigned char* h = reinterpret_cast<const unsigned char*>(buf.data() + pos);
+            const size_t len = static_cast<size_t>((static_cast<uint32_t>(h[4]) << 24) | (h[5] << 16) | (h[6] << 8) | h[7]) * 2;
+            if (!need(8 + len)) break;
+            const char* c = buf.data() + pos + 8;
+            pos += 8 + len;
+            int32_t type = 0;
+            if (len >= 4) std::memcpy(&type, c, 4);
+            if (type == 0 || len < 36) continue;
+            double b[4];
+            std::memcpy(b, c + 4, sizeof b);   // 리틀 엔디언
+            const double mx = 0.5 * (b[0] + b[2]), my = 0.5 * (b[1] + b[3]);
+            if ((mx - cx) * (mx - cx) + (my - cy) * (my - cy) <= r2) inside.push_back({rec, {mx, my}});
+        }
+        if (inside.empty()) continue;
+        // 2) 그 레코드만 .dbf 에서
+        std::ifstream in(fs::u8path(files[fi].dbf), std::ios::binary);
+        DbfLayout L;
+        std::string e;
+        if (!in || !readLayout(in, L, e)) { if (err) *err = files[fi].dbf + ": " + e; continue; }
+        const Field *fId = L.get("A1"), *fPnu = L.get("A2"), *fDong = L.get("A4"), *fJibun = L.get("A5"), *fSan = L.get("A6"),
+                    *fUse = L.get("A9"), *fFoot = L.get("A12"), *fArea = L.get("A14"), *fName = L.get("A24"),
+                    *fBlock = L.get("A25"), *fFloors = L.get("A26");
+        std::vector<char> rbuf(L.recordLen);
+        for (const auto& [rec, c] : inside) {
+            if (rec >= L.count) continue;
+            in.seekg(static_cast<std::streamoff>(L.headerLen) + static_cast<std::streamoff>(rec) * static_cast<std::streamoff>(L.recordLen));
+            if (!in.read(rbuf.data(), static_cast<std::streamsize>(L.recordLen))) break;
+            const char* rr = rbuf.data();
+            if (rr[0] == '*') continue;
+            auto u = [&](const Field* f) { return cp949ToUtf8(std::string(fieldOf(rr, f))); };
+            auto num = [&](const Field* f) { return std::atof(std::string(fieldOf(rr, f)).c_str()); };
+            Building b;
+            b.a1 = std::string(fieldOf(rr, fId));
+            b.pnu = std::string(fieldOf(rr, fPnu));
+            b.dong = u(fDong);
+            b.jibun = std::string(fieldOf(rr, fJibun));
+            if (fieldOf(rr, fSan) == "2") b.jibun = "\xEC\x82\xB0" + b.jibun;   // 산
+            b.usage = u(fUse);
+            b.name = u(fName);
+            b.block = u(fBlock);
+            b.area = num(fArea);
+            b.footprint = num(fFoot);
+            b.floors = static_cast<int>(num(fFloors));
+            b.cx = c.first;
+            b.cy = c.second;
+            b.dist = std::hypot(c.first - cx, c.second - cy);
+            out.push_back(std::move(b));
+        }
+    }
+    return out;
 }
 
 std::vector<Parcel> groupByParcel(const std::vector<BuildingHit>& hits) {

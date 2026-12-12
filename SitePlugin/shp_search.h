@@ -58,6 +58,24 @@ struct Parcel {
 };
 std::vector<Parcel> groupByParcel(const std::vector<BuildingHit>& hits);
 
+// ── 반경 안 건물(주변 고객) ──────────────────────────────────────────────
+// 건물통합정보 A1 = 건물 하나의 식별 번호(엔진이 붙인 확장 데이터 SHP 에도 있다).
+// A1 들 → 파일 좌표 상자(합집합). 못 찾으면 false.
+bool locateBuildings(const std::vector<ShpFile>& files, const std::vector<std::string>& a1s,
+                     double box[4], const std::atomic<bool>* cancel, std::string* err);
+
+struct Building {
+    std::string a1, pnu, dong, jibun, usage, name, block;   // UTF-8
+    double area = 0;        // A14 연면적 m²
+    double footprint = 0;   // A12 건축면적 m²
+    int floors = 0;         // A26 지상 층수
+    double cx = 0, cy = 0;  // 상자 가운데(파일 좌표 m)
+    double dist = 0;        // 중심에서 m
+};
+// 상자 가운데가 (cx,cy) 반경 r 안인 건물 — 모든 파일(서울·경기 모두 EPSG:5186 이라 경계를 넘어도 된다)
+std::vector<Building> buildingsWithin(const std::vector<ShpFile>& files, double cx, double cy, double r,
+                                      const std::atomic<bool>* cancel, std::string* err);
+
 // UTF-8 ↔ CP949 (macOS·Linux = iconv, Windows = 코드페이지 949)
 std::string utf8ToCp949(const std::string& s);
 std::string cp949ToUtf8(const std::string& s);
