@@ -12,6 +12,9 @@ include(LotCADPlugin)
 
 add_subdirectory(HelloPlugin)
 
+# 상권 분석 — 주소로 건물 찾기(건물통합정보 SHP). 소스 셋, iconv(맥·리눅스).
+add_subdirectory(SitePlugin)
+
 # QtPlugin 은 Qt 가 있을 때만 지어진다(하위 CMakeLists 가 스스로 판단해 빠진다).
 # Qt 는 CMake 를 1급으로 지원하고 Qt Creator 도 CMakeLists.txt 를 그대로 연다 —
 # MFC/Swift 와 달리 예제를 따로 뺄 이유가 없다. (qmake 로 열고 싶으면 QtPlugin/QtPlugin.pro)

@@ -1,0 +1,336 @@
+#include "shp_search.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string_view>
+
+#ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  define NOMINMAX
+#  include <windows.h>
+#else
+#  include <iconv.h>
+#endif
+
+namespace site {
+
+namespace fs = std::filesystem;
+
+// ── 글자 ────────────────────────────────────────────────────────────────────
+namespace {
+#ifdef _WIN32
+    std::string convert(const std::string& s, UINT from, UINT to) {
+        if (s.empty()) return {};
+        const int nw = MultiByteToWideChar(from, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (nw <= 0) return {};
+        std::wstring w(static_cast<size_t>(nw), L'\0');
+        MultiByteToWideChar(from, 0, s.data(), static_cast<int>(s.size()), w.data(), nw);
+        const int nb = WideCharToMultiByte(to, 0, w.data(), nw, nullptr, 0, nullptr, nullptr);
+        if (nb <= 0) return {};
+        std::string out(static_cast<size_t>(nb), '\0');
+        WideCharToMultiByte(to, 0, w.data(), nw, out.data(), nb, nullptr, nullptr);
+        return out;
+    }
+#else
+    std::string convert(const std::string& s, const char* from, const char* to) {
+        if (s.empty()) return {};
+        iconv_t cd = iconv_open(to, from);
+        if (cd == reinterpret_cast<iconv_t>(-1)) return {};
+        std::string out(s.size() * 2 + 8, '\0');
+        char* in = const_cast<char*>(s.data());
+        size_t inLeft = s.size();
+        char* o = out.data();
+        size_t oLeft = out.size();
+        while (inLeft > 0) {
+            if (iconv(cd, &in, &inLeft, &o, &oLeft) != static_cast<size_t>(-1)) break;
+            if (errno == E2BIG) {   // 칸 늘리기
+                const size_t used = static_cast<size_t>(o - out.data());
+                out.resize(out.size() * 2);
+                o = out.data() + used;
+                oLeft = out.size() - used;
+            } else {                // 못 바꾸는 바이트 — 건너뛴다
+                ++in; --inLeft;
+            }
+        }
+        out.resize(static_cast<size_t>(o - out.data()));
+        iconv_close(cd);
+        return out;
+    }
+#endif
+
+    std::string_view trim(std::string_view v) {
+        while (!v.empty() && (v.front() == ' ' || v.front() == '\0')) v.remove_prefix(1);
+        while (!v.empty() && (v.back() == ' ' || v.back() == '\0')) v.remove_suffix(1);
+        return v;
+    }
+
+    bool isJibun(const std::string& t) {   // 123 · 123-4
+        if (t.empty() || !std::isdigit(static_cast<unsigned char>(t.front())) || !std::isdigit(static_cast<unsigned char>(t.back())))
+            return false;
+        int dash = 0;
+        for (char c : t) {
+            if (c == '-') { if (++dash > 1) return false; }
+            else if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+        }
+        return true;
+    }
+
+    bool startsWith(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }
+    bool endsWith(const std::string& s, const char* p) {
+        const size_t n = std::strlen(p);
+        return s.size() >= n && s.compare(s.size() - n, n, p) == 0;
+    }
+}  // namespace
+
+#ifdef _WIN32
+std::string utf8ToCp949(const std::string& s) { return convert(s, CP_UTF8, 949); }
+std::string cp949ToUtf8(const std::string& s) { return convert(s, 949, CP_UTF8); }
+#else
+std::string utf8ToCp949(const std::string& s) { return convert(s, "UTF-8", "CP949"); }
+std::string cp949ToUtf8(const std::string& s) { return convert(s, "CP949", "UTF-8"); }
+#endif
+
+// ── 묻는 말 ──────────────────────────────────────────────────────────────────
+AddressQuery parseAddressQuery(const std::string& utf8) {
+    AddressQuery q;
+    std::string s = utf8;
+    for (char& c : s) if (c == ',' || c == '\t') c = ' ';
+    std::vector<std::string> tok;
+    {
+        std::string t;
+        for (char c : s) {
+            if (c == ' ') { if (!t.empty()) tok.push_back(t), t.clear(); }
+            else t += c;
+        }
+        if (!t.empty()) tok.push_back(t);
+    }
+    static const char* kSan = "\xEC\x82\xB0";           // 산
+    static const char* kBeonji = "\xEB\xB2\x88\xEC\xA7\x80";   // 번지
+    for (std::string t : tok) {
+        if (t == kSan) { q.san = true; continue; }
+        if (endsWith(t, kBeonji)) t.resize(t.size() - std::strlen(kBeonji));
+        std::string num = t;
+        bool san = false;
+        if (startsWith(num, kSan)) { num = num.substr(std::strlen(kSan)); san = true; }
+        if (q.jibun.empty() && isJibun(num)) {
+            q.jibun = num;
+            if (san) q.san = true;
+            continue;
+        }
+        if (!t.empty()) q.names.push_back(t);
+    }
+    return q;
+}
+
+// ── 파일 찾기 ────────────────────────────────────────────────────────────────
+std::vector<ShpFile> findShpFiles(const std::vector<std::string>& folders) {
+    std::vector<ShpFile> out;
+    auto sibling = [](const fs::path& shp, const char* ext) -> std::string {
+        std::error_code ec;
+        for (const char* e : {ext}) {
+            fs::path p = shp;
+            p.replace_extension(e);
+            if (fs::exists(p, ec)) return p.u8string();
+            std::string up = e;
+            for (char& c : up) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            p.replace_extension(up);
+            if (fs::exists(p, ec)) return p.u8string();
+        }
+        return {};
+    };
+    for (const auto& folder : folders) {
+        std::error_code ec;
+        const fs::path root = fs::u8path(folder);
+        if (!fs::is_directory(root, ec)) continue;
+        for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; it != end; it.increment(ec)) {
+            if (ec) break;
+            if (it.depth() > 1) { it.disable_recursion_pending(); continue; }
+            if (!it->is_regular_file(ec)) continue;
+            std::string ext = it->path().extension().u8string();
+            for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ext != ".shp") continue;
+            ShpFile f;
+            f.shp = it->path().u8string();
+            f.dbf = sibling(it->path(), ".dbf");
+            f.shx = sibling(it->path(), ".shx");
+            if (!f.dbf.empty() && !f.shx.empty()) out.push_back(std::move(f));
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const ShpFile& a, const ShpFile& b) { return a.shp < b.shp; });
+    return out;
+}
+
+// ── .dbf 훑기 ────────────────────────────────────────────────────────────────
+namespace {
+    struct Field { std::string name; size_t off = 0, len = 0; };
+
+    struct DbfLayout {
+        uint32_t count = 0;
+        size_t headerLen = 0, recordLen = 0;
+        std::map<std::string, Field> fields;
+        const Field* get(const char* n) const {
+            auto it = fields.find(n);
+            return it == fields.end() ? nullptr : &it->second;
+        }
+    };
+
+    bool readLayout(std::ifstream& in, DbfLayout& L, std::string& err) {
+        unsigned char h[32];
+        if (!in.read(reinterpret_cast<char*>(h), 32)) { err = "dbf 머리를 못 읽음"; return false; }
+        L.count = h[4] | (h[5] << 8) | (h[6] << 16) | (static_cast<uint32_t>(h[7]) << 24);
+        L.headerLen = h[8] | (h[9] << 8);
+        L.recordLen = h[10] | (h[11] << 8);
+        if (L.headerLen < 33 || L.recordLen < 2) { err = "dbf 머리가 이상함"; return false; }
+        std::vector<unsigned char> d(L.headerLen - 32);
+        if (!in.read(reinterpret_cast<char*>(d.data()), static_cast<std::streamsize>(d.size()))) { err = "dbf 칸 정의를 못 읽음"; return false; }
+        size_t off = 1;   // 0 = 지움 표시
+        for (size_t k = 0; k + 32 <= d.size() && d[k] != 0x0D; k += 32) {
+            Field f;
+            f.name.assign(reinterpret_cast<const char*>(&d[k]), strnlen(reinterpret_cast<const char*>(&d[k]), 11));
+            f.len = d[k + 16];
+            f.off = off;
+            off += f.len;
+            L.fields[f.name] = f;
+        }
+        if (off > L.recordLen) { err = "dbf 칸 폭이 레코드보다 김"; return false; }
+        return true;
+    }
+
+    std::string_view fieldOf(const char* rec, const Field* f) {
+        return f ? trim(std::string_view(rec + f->off, f->len)) : std::string_view();
+    }
+}  // namespace
+
+SearchResult searchBuildings(const std::vector<ShpFile>& files, const AddressQuery& q,
+                             std::size_t maxHits, const std::atomic<bool>* cancel) {
+    SearchResult res;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (q.names.empty() && q.jibun.empty()) { res.error = "찾을 말이 없습니다"; return res; }
+
+    std::vector<std::string> names;   // CP949 바이트
+    for (const auto& n : q.names) {
+        std::string c = utf8ToCp949(n);
+        if (c.empty()) { res.error = "CP949 로 못 바꾸는 글자: " + n; return res; }
+        names.push_back(std::move(c));
+    }
+
+    for (size_t fi = 0; fi < files.size() && !res.truncated; ++fi) {
+        std::ifstream in(fs::u8path(files[fi].dbf), std::ios::binary);
+        if (!in) { res.error = "못 엶: " + files[fi].dbf; continue; }
+        DbfLayout L;
+        std::string err;
+        if (!readLayout(in, L, err)) { res.error = files[fi].dbf + ": " + err; continue; }
+        const Field *fPnu = L.get("A2"), *fDong = L.get("A4"), *fJibun = L.get("A5"), *fSan = L.get("A6"),
+                    *fUse = L.get("A9"), *fName = L.get("A24"), *fBlock = L.get("A25"), *fFloors = L.get("A26");
+        if (!fDong || !fJibun) { res.error = files[fi].dbf + ": 건물통합정보 칸(A4·A5)이 없음"; continue; }
+
+        in.seekg(static_cast<std::streamoff>(L.headerLen));
+        const size_t perChunk = std::max<size_t>(1, (16u << 20) / L.recordLen);
+        std::vector<char> buf(perChunk * L.recordLen);
+        uint32_t rec = 0;
+        while (rec < L.count) {
+            if (cancel && cancel->load(std::memory_order_relaxed)) { res.error = "취소됨"; break; }
+            const size_t want = std::min<size_t>(perChunk, L.count - rec);
+            in.read(buf.data(), static_cast<std::streamsize>(want * L.recordLen));
+            const size_t got = static_cast<size_t>(in.gcount()) / L.recordLen;
+            if (got == 0) break;
+            for (size_t k = 0; k < got; ++k, ++rec) {
+                const char* r = buf.data() + k * L.recordLen;
+                if (r[0] == '*') continue;   // 지운 레코드
+                if (!q.jibun.empty()) {
+                    if (fieldOf(r, fJibun) != q.jibun) continue;
+                    const bool san = fieldOf(r, fSan) == "2";
+                    if (san != q.san) continue;
+                    const std::string_view dong = fieldOf(r, fDong);
+                    bool ok = true;
+                    for (const auto& n : names) if (dong.find(n) == std::string_view::npos) { ok = false; break; }
+                    if (!ok) continue;
+                } else {
+                    const std::string_view a = fieldOf(r, fDong), b = fieldOf(r, fName), c = fieldOf(r, fBlock);
+                    bool ok = true;
+                    for (const auto& n : names)
+                        if (a.find(n) == std::string_view::npos && b.find(n) == std::string_view::npos &&
+                            c.find(n) == std::string_view::npos) { ok = false; break; }
+                    if (!ok) continue;
+                }
+                BuildingHit h;
+                h.file = fi;
+                h.record = rec;
+                auto u = [&](const Field* f) { return cp949ToUtf8(std::string(fieldOf(r, f))); };
+                h.pnu = std::string(fieldOf(r, fPnu));
+                h.dong = u(fDong);
+                h.jibun = std::string(fieldOf(r, fJibun));
+                if (fieldOf(r, fSan) == "2") h.jibun = "\xEC\x82\xB0" + h.jibun;   // 산
+                h.name = u(fName);
+                h.block = u(fBlock);
+                h.usage = u(fUse);
+                h.floors = std::string(fieldOf(r, fFloors));
+                // CP949 바이트 비교는 두 글자에 걸친 우연한 일치가 날 수 있다 — UTF-8 로 다시 본다
+                bool ok = true;
+                for (const auto& n : q.names) {
+                    const bool in = h.dong.find(n) != std::string::npos ||
+                                    (q.jibun.empty() && (h.name.find(n) != std::string::npos || h.block.find(n) != std::string::npos));
+                    if (!in) { ok = false; break; }
+                }
+                if (!ok) continue;
+                res.hits.push_back(std::move(h));
+                if (res.hits.size() >= maxHits) { res.truncated = true; break; }
+            }
+            if (res.truncated) break;
+        }
+    }
+    res.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return res;
+}
+
+// ── .shx → .shp 상자 ─────────────────────────────────────────────────────────
+bool fillBounds(const std::vector<ShpFile>& files, std::vector<BuildingHit>& hits, std::string* err) {
+    std::map<size_t, std::vector<BuildingHit*>> byFile;
+    for (auto& h : hits) byFile[h.file].push_back(&h);
+    bool all = true;
+    for (auto& [fi, list] : byFile) {
+        std::ifstream shx(fs::u8path(files[fi].shx), std::ios::binary), shp(fs::u8path(files[fi].shp), std::ios::binary);
+        if (!shx || !shp) { if (err) *err = "못 엶: " + files[fi].shp; all = false; continue; }
+        for (BuildingHit* h : list) {
+            unsigned char e[8];
+            shx.seekg(100 + 8 * static_cast<std::streamoff>(h->record));
+            if (!shx.read(reinterpret_cast<char*>(e), 8)) { all = false; continue; }
+            const uint64_t words = (static_cast<uint32_t>(e[0]) << 24) | (e[1] << 16) | (e[2] << 8) | e[3];
+            shp.seekg(static_cast<std::streamoff>(words * 2 + 8));
+            int32_t type = 0;
+            double box[4];
+            if (!shp.read(reinterpret_cast<char*>(&type), 4) || type == 0 ||
+                !shp.read(reinterpret_cast<char*>(box), sizeof box)) { all = false; continue; }   // 둘 다 리틀 엔디언(맥·윈도·x86 리눅스)
+            h->minX = box[0]; h->minY = box[1]; h->maxX = box[2]; h->maxY = box[3];
+        }
+    }
+    return all;
+}
+
+std::vector<Parcel> groupByParcel(const std::vector<BuildingHit>& hits) {
+    std::vector<Parcel> out;
+    std::map<std::pair<size_t, std::string>, size_t> at;
+    for (size_t i = 0; i < hits.size(); ++i) {
+        const auto key = std::make_pair(hits[i].file, hits[i].pnu);
+        auto it = at.find(key);
+        if (it == at.end()) {
+            it = at.emplace(key, out.size()).first;
+            Parcel p;
+            p.file = hits[i].file;
+            p.pnu = hits[i].pnu;
+            p.dong = hits[i].dong;
+            p.jibun = hits[i].jibun;
+            out.push_back(std::move(p));
+        }
+        out[it->second].hits.push_back(i);
+    }
+    return out;
+}
+
+}  // namespace site

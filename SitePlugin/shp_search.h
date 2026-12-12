@@ -1,0 +1,65 @@
+// 건물통합정보 SHP 에서 주소(법정동 + 지번)로 건물 찾기 — 엔진과 무관한 부분.
+//
+// 엔진의 SHP 열기는 반경 안 도형만 올린다(한 번에 5만 동). 서울 70만·경기 230만 동은 통째로 못 여니,
+// 먼저 여기서 .dbf 를 훑어 주소에 맞는 레코드를 찾고 → .shx/.shp 로 그 건물 자리를 얻은 뒤 →
+// 엔진에 그 자리를 중심으로 열라고 한다(site_plugin.cpp).
+//
+// 칸(건물통합정보 AL_D010): A2 = PNU, A4 = 법정동 전체 이름("경기도 용인시 수지구 풍덕천동"),
+//   A5 = 지번("335-6"), A6 = 1 일반 · 2 산, A9 = 용도, A24 = 건물명, A25 = 동 이름, A26 = 지상 층수.
+// .dbf 글은 CP949(EUC-KR) — 묻는 말을 CP949 로 바꿔 바이트로 비교하고, 맞은 것만 UTF-8 로 바꾼다.
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace site {
+
+// "용인시 풍덕천동 1234-5", "역삼동 산12", "청운동 1번지" → 이름 낱말들 + 지번
+struct AddressQuery {
+    std::vector<std::string> names;   // UTF-8 — 전부 A4 안에 있어야 한다(지번이 없으면 A4·A24·A25 어디든)
+    std::string jibun;                // "1234-5" — 비면 지번 없이 이름만
+    bool san = false;                 // 산 지번
+};
+AddressQuery parseAddressQuery(const std::string& utf8);
+
+struct BuildingHit {
+    std::size_t file = 0;     // ShpSet::files 의 몇 번째
+    uint32_t record = 0;      // 0부터
+    std::string pnu, dong, jibun, name, block, usage, floors;   // UTF-8
+    double minX = 0, minY = 0, maxX = 0, maxY = 0;               // 파일 좌표(투영이면 m)
+};
+
+struct ShpFile { std::string shp, dbf, shx; };
+
+// 폴더들 아래(두 단계까지)의 .shp — 옆에 .dbf·.shx 가 있는 것만
+std::vector<ShpFile> findShpFiles(const std::vector<std::string>& folders);
+
+struct SearchResult {
+    std::vector<BuildingHit> hits;
+    bool truncated = false;   // maxHits 에서 멈춤
+    std::string error;        // 파일을 못 읽음 등(그래도 읽은 데까지의 hits 는 있다)
+    double seconds = 0;
+};
+
+// .dbf 를 훑는다(작업 스레드에서 불러도 된다). cancel 이 true 가 되면 멈춘다.
+SearchResult searchBuildings(const std::vector<ShpFile>& files, const AddressQuery& q,
+                             std::size_t maxHits, const std::atomic<bool>* cancel);
+
+// 맞은 레코드들의 바깥 상자를 .shx → .shp 로 채운다
+bool fillBounds(const std::vector<ShpFile>& files, std::vector<BuildingHit>& hits, std::string* err);
+
+// 같은 필지(파일 + PNU)끼리 묶음 — 고르는 단위
+struct Parcel {
+    std::size_t file = 0;
+    std::string pnu, dong, jibun;
+    std::vector<std::size_t> hits;   // SearchResult::hits 의 몇 번째
+};
+std::vector<Parcel> groupByParcel(const std::vector<BuildingHit>& hits);
+
+// UTF-8 ↔ CP949 (macOS·Linux = iconv, Windows = 코드페이지 949)
+std::string utf8ToCp949(const std::string& s);
+std::string cp949ToUtf8(const std::string& s);
+
+}  // namespace site
