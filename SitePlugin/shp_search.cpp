@@ -154,6 +154,11 @@ std::vector<ShpFile> findShpFiles(const std::vector<std::string>& folders) {
         for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; it != end; it.increment(ec)) {
             if (ec) break;
             if (it.depth() > 1) { it.disable_recursion_pending(); continue; }
+            if (it->is_directory(ec)) {   // 푸는 중인 자료(regions.cpp — …part)는 건너뛴다
+                const std::string n = it->path().filename().u8string();
+                if (n.size() > 5 && n.compare(n.size() - 5, 5, ".part") == 0) it.disable_recursion_pending();
+                continue;
+            }
             if (!it->is_regular_file(ec)) continue;
             std::string ext = it->path().extension().u8string();
             for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -209,6 +214,24 @@ namespace {
         return f ? trim(std::string_view(rec + f->off, f->len)) : std::string_view();
     }
 }  // namespace
+
+std::string firstRecordField(const ShpFile& file, const char* field) {
+    std::ifstream in(fs::u8path(file.dbf), std::ios::binary);
+    if (!in) return {};
+    DbfLayout L;
+    std::string err;
+    if (!readLayout(in, L, err) || L.count == 0) return {};
+    const Field* f = L.get(field);
+    if (!f) return {};
+    std::vector<char> rec(L.recordLen);
+    in.seekg(static_cast<std::streamoff>(L.headerLen));
+    for (uint32_t i = 0; i < std::min<uint32_t>(L.count, 50); ++i) {   // 지운 레코드는 건너뛴다
+        if (!in.read(rec.data(), static_cast<std::streamsize>(rec.size()))) return {};
+        if (rec[0] == '*') continue;
+        return cp949ToUtf8(std::string(fieldOf(rec.data(), f)));
+    }
+    return {};
+}
 
 SearchResult searchBuildings(const std::vector<ShpFile>& files, const AddressQuery& q,
                              std::size_t maxHits, const std::atomic<bool>* cancel) {

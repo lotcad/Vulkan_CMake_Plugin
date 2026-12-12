@@ -36,6 +36,9 @@ struct ShpFile { std::string shp, dbf, shx; };
 // 폴더들 아래(두 단계까지)의 .shp — 옆에 .dbf·.shx 가 있는 것만
 std::vector<ShpFile> findShpFiles(const std::vector<std::string>& folders);
 
+// .dbf 첫(지우지 않은) 레코드의 칸 하나(UTF-8) — 파일 이름이 바뀌었을 때 어느 시도인지(A4) 알아보는 데 쓴다
+std::string firstRecordField(const ShpFile& file, const char* field);
+
 struct SearchResult {
     std::vector<BuildingHit> hits;
     bool truncated = false;   // maxHits 에서 멈춤

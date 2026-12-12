@@ -14,7 +14,9 @@
 //   sitepanel 오른쪽 "상권" 패널(위 일을 한 화면에서) 다시 열기
 //   대기업: around 가 건물 이름으로 그룹(삼성·SK·LG …)을 알아본다(bigcorp.h) — 고객 구분 "대기업", 후보지 bigCorps
 //   addrdata  자료 폴더(건물통합정보 .shp·.dbf·.shx 가 든 곳, 여러 개는 ;)를 정한다
-//             — ~/.lotcad/site_plugin.txt 에 남는다.
+//             — ~/.lotcad/site_plugin.txt 에 남는다(안 정하면 ~/LotCAD_GIS). 있는 시도도 알린다.
+//   어느 지역이든(regions): 다운로드 폴더의 AL_D010_<시도>_<날짜>.zip 을 로드 때·못 찾았을 때 자료 폴더에 풀고,
+//             주소의 시도·시군 이름으로 그 시도 파일만 훑으며, 없는 시도면 어느 파일이 필요한지 알린다.
 //
 // 엔진은 자리 찾기·열기·선택·확대를 이미 갖고 있고, 플러그인은 "주소 → 자리" 만 더한다.
 #include "plugin/lot_plugin_sdk.h"
@@ -23,6 +25,7 @@
 #include "customers.h"
 #include "interior_layout.h"
 #include "mini_json.h"
+#include "regions.h"
 #include "shp_search.h"
 #include "site_report.h"
 
@@ -88,7 +91,16 @@ namespace {
         while (std::getline(in, line)) all += line + "\n";
         if (all.empty())
             if (const char* env = std::getenv("LOTCAD_SHP_DIRS")) all = env;
-        return splitDirs(all);
+        auto dirs = splitDirs(all);
+        if (dirs.empty()) {   // 안 정했으면 ~/LotCAD_GIS (zip 을 풀 자리이기도)
+#ifdef _WIN32
+            const char* home = std::getenv("USERPROFILE");
+#else
+            const char* home = std::getenv("HOME");
+#endif
+            if (home) dirs.push_back((std::filesystem::u8path(home) / "LotCAD_GIS").u8string());
+        }
+        return dirs;
     }
 
     bool saveDirs(const std::vector<std::string>& dirs) {
@@ -334,23 +346,70 @@ namespace {
         });
     }
 
+    // ── 시도별 자료(regions) ────────────────────────────────────────────────
+    std::string g_dataSummary;     // 패널에 보이는 "서울 · 경기"
+    bool g_importing = false;      // zip 푸는 중
+
+    site::DataIndex dataIndex() {
+        auto idx = site::indexData(site::findShpFiles(loadDirs()));
+        g_dataSummary = idx.summary();
+        return idx;
+    }
+
+    std::string busyText() { return g_importing ? "새 지역 자료를 푸는 중입니다 — 끝나면 다시 하세요" : "앞의 일이 아직 끝나지 않았습니다"; }
+
+    std::string needFileText(const std::string& code) {
+        return site::sidoShort(code) + " 자료가 없습니다 — 국가공간정보포털의 GIS건물통합정보 '" + site::sidoFull(code) +
+               "' (AL_D010_" + code + "_날짜.zip)를 받아 다운로드 폴더에 두면 다음 찾기 때 자동으로 풉니다";
+    }
+
+    // zip 들을 자료 폴더(첫 폴더)에 풀고 then 을 부른다(엔진 스레드)
+    void startImport(std::vector<site::ZipFound> zips, std::function<void()> then) {
+        if (zips.empty()) { if (then) then(); return; }
+        const std::string root = loadDirs().front();
+        std::string names;
+        for (const auto& z : zips) names += (names.empty() ? "" : " · ") + site::sidoShort(z.code) + "(" + z.date + ")";
+        print("[자료] 새 지역 자료를 푸는 중: " + names + " → " + root);
+        CAD_ShowMessage(("새 지역 자료 푸는 중: " + names).c_str(), 4.0);
+        g_importing = true;
+        runInBackground([zips = std::move(zips), root, then = std::move(then)]() -> Finish {
+            auto lines = std::make_shared<std::vector<std::string>>();
+            for (const auto& z : zips) {
+                if (g_cancel) break;
+                std::string dir, err;
+                if (site::extractZip(z, root, &dir, &err)) lines->push_back("  " + site::sidoShort(z.code) + " → " + dir);
+                else lines->push_back("  " + site::sidoShort(z.code) + " 못 풂: " + err + " (" + z.path + ")");
+            }
+            return [lines, then] {
+                g_importing = false;
+                const auto idx = dataIndex();
+                print("[자료] 다 풀었습니다 — 있는 시도: " + g_dataSummary);
+                for (const auto& l : *lines) print(l);
+                if (then) then();
+                else refreshPanel();
+            };
+        });
+    }
+
     // 자료 파일 — 없으면 안내하고 빈 목록
     std::vector<site::ShpFile> dataFiles(const char* tag) {
-        const auto dirs = loadDirs();
-        auto files = site::findShpFiles(dirs);
+        auto files = dataIndex().all();
         if (files.empty())
-            print(std::string(tag) + (dirs.empty() ? " 자료 폴더가 없습니다 — addrdata 로 건물통합정보(AL_D010) 폴더를 정하세요"
-                                                   : " 자료 폴더에 .shp·.dbf·.shx 묶음이 없습니다: " + joinDirs(dirs)));
+            print(std::string(tag) + " 자료 폴더에 건물통합정보(.shp·.dbf·.shx)가 없습니다: " + joinDirs(loadDirs()) +
+                  " — AL_D010_<시도>_날짜.zip 을 다운로드 폴더에 두거나 addrdata 로 폴더를 정하세요");
         return files;
     }
 
     // 엔진 스레드 — 훑은 결과를 고를 것으로
-    void onSearchDone(const std::vector<site::ShpFile>& files, const site::SearchResult& r, const std::string& boundsError) {
+    void onSearchDone(const std::vector<site::ShpFile>& files, const site::SearchResult& r, const std::string& boundsError,
+                      const std::string& where) {
         char t[64];
         std::snprintf(t, sizeof t, "%.1f초", r.seconds);
         if (!r.error.empty()) print("[주소] " + r.error);
         if (r.hits.empty()) {
-            print(std::string("[주소] 못 찾았습니다 (") + t + ") — 법정동 이름과 지번을 확인하세요. 도로명 주소는 아직 못 씁니다");
+            print(std::string("[주소] 못 찾았습니다 (") + t + ", " + where + ") — 법정동 이름과 지번을 확인하세요. 도로명 주소는 아직 못 씁니다");
+            if (where.find("전체") != std::string::npos)
+                print("  다른 시도라면 시·군 이름을 앞에 붙이세요(예: 해운대구 우동 1234) — 그 시도 자료가 없으면 어느 파일이 필요한지 알려 줍니다");
             CAD_ShowMessage("주소: 못 찾았습니다", 4.0);
             return;
         }
@@ -380,16 +439,47 @@ namespace {
         offerChoices(std::move(choices), r.truncated);
     }
 
-    void startFileSearch(const site::AddressQuery& q) {
-        auto files = dataFiles("[주소]");
-        if (files.empty()) return;
-        print("[주소] 파일 " + std::to_string(files.size()) + "개에서 찾는 중…");
+    // 주소의 시도·시군 이름으로 훑을 파일을 고른다. 없는 시도면 다운로드 폴더의 zip 을 풀고 다시, 그래도 없으면 필요한 파일을 알린다.
+    void startFileSearch(site::AddressQuery q, bool triedImport = false) {
+        const auto idx = dataIndex();
+        const auto regions = site::regionsOfWords(q.names);
+        // 시도 이름 낱말은 뺀다 — 자료(A4)는 "강원특별자치도"인데 "강원도"·"부산시"로 적어도 찾게(시도는 파일로 가린다)
+        std::vector<std::string> rest;
+        for (const auto& n : q.names) if (site::sidoOfWord(n).empty()) rest.push_back(n);
+        if (rest.empty() && q.jibun.empty()) { print("[주소] 시도 말고 동 이름이나 건물 이름도 적으세요 (예: 부산 우동 1234)"); return; }
+        if (!rest.empty()) q.names = rest;
+        else q.names.clear();
+        std::vector<std::string> have, missing;
+        for (const auto& c : regions) (idx.has(c) ? have : missing).push_back(c);
+        if (!missing.empty() && !triedImport) {
+            auto zips = site::findNewZips(idx, loadDirs());
+            std::vector<site::ZipFound> want;
+            for (const auto& z : zips) if (std::find(missing.begin(), missing.end(), z.code) != missing.end()) want.push_back(z);
+            if (!want.empty()) {
+                startImport(std::move(want), [q] { startFileSearch(q, true); });
+                return;
+            }
+        }
+        if (!regions.empty() && have.empty()) {
+            for (const auto& c : missing) print("[주소] " + needFileText(c));
+            print("  있는 시도: " + g_dataSummary);
+            CAD_ShowMessage(("주소: " + site::sidoShort(missing.front()) + " 자료가 없습니다").c_str(), 5.0);
+            return;
+        }
+        for (const auto& c : missing) print("  (" + needFileText(c) + ")");
+        if (q.names.empty()) { print("[주소] 동 이름을 함께 적으세요 (예: 우동 1234)"); return; }
+        auto files = idx.forRegions(have);
+        if (files.empty()) { dataFiles("[주소]"); return; }
+        std::string where;
+        if (have.empty()) where = "전체 " + g_dataSummary;
+        else for (const auto& c : have) where += (where.empty() ? "" : " · ") + site::sidoShort(c);
+        print("[주소] " + where + " · 파일 " + std::to_string(files.size()) + "개에서 찾는 중…");
         CAD_ShowMessage("주소 찾는 중…", 2.0);
-        runInBackground([q, files = std::move(files)]() -> Finish {
+        runInBackground([q, files = std::move(files), where]() -> Finish {
             auto r = std::make_shared<site::SearchResult>(site::searchBuildings(files, q, kMaxHits, &g_cancel));
             auto boundsError = std::make_shared<std::string>();
             if (!g_cancel) site::fillBounds(files, r->hits, boundsError.get());
-            return [files, r, boundsError] { onSearchDone(files, *r, *boundsError); };
+            return [files, r, boundsError, where] { onSearchDone(files, *r, *boundsError, where); };
         });
     }
 
@@ -694,7 +784,7 @@ namespace {
     }
 
     void startAround(double wantRadius, bool fromPanel) {
-        if (g_busy) { print("[주변] 앞의 일이 아직 끝나지 않았습니다"); return; }
+        if (g_busy) { print("[주변] " + busyText()); return; }
         g_around.radius = wantRadius > 0 ? wantRadius : 500.0;
         g_ui.radius = g_around.radius;   // 명령으로 바꾼 반경도 패널 슬라이더에
         g_around.fromPanel = fromPanel;
@@ -705,17 +795,22 @@ namespace {
         g_around.anchor = anchor;
         g_around.label = label;
         g_around.centreA1s = a1s;
-        auto files = dataFiles("[주변]");
-        if (files.empty()) return;
+        // 좌표계가 같은 파일끼리만 — 중심 건물이 든 묶음에서 반경을 잰다(시도 경계를 넘는 반경도 같은 좌표계면 이어진다)
+        auto groups = site::filesByProjection(dataIndex());
+        if (groups.empty()) { dataFiles("[주변]"); return; }
         print("[주변] 반경 " + std::to_string(static_cast<int>(g_around.radius)) + " m 안 건물을 모으는 중…");
         const double radius = g_around.radius;
-        runInBackground([files = std::move(files), a1s, radius]() -> Finish {
+        runInBackground([groups = std::move(groups), a1s, radius]() -> Finish {
             const auto t0 = std::chrono::steady_clock::now();
             auto err = std::make_shared<std::string>();
             auto bs = std::make_shared<std::vector<site::Building>>();
             double box[4] = {0, 0, 0, 0};
-            if (site::locateBuildings(files, a1s, box, &g_cancel, err.get()))
+            for (const auto& files : groups) {
+                std::string e;
+                if (!site::locateBuildings(files, a1s, box, &g_cancel, &e)) { if (groups.size() == 1) *err = e; continue; }
                 *bs = site::buildingsWithin(files, 0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3]), radius, &g_cancel, err.get());
+                break;
+            }
             const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             const double cx = 0.5 * (box[0] + box[2]), cy = 0.5 * (box[1] + box[3]);
             return [bs, err, secs, cx, cy] {
@@ -732,7 +827,7 @@ namespace {
     }
 
     void onAround(void*) {
-        if (g_busy) { print("[주변] 앞의 일이 아직 끝나지 않았습니다"); return; }
+        if (g_busy) { print("[주변] " + busyText()); return; }
         std::vector<std::string> a1s;
         uint32_t anchor = 0;
         std::string label;
@@ -1069,7 +1164,7 @@ namespace {
     }
 
     void startInterior(uint32_t building, const std::string& a1, const std::string& label, int floor, int floors, const std::string& concept) {
-        if (g_busy) { print("[층 배치] 앞의 일이 아직 끝나지 않았습니다"); return; }
+        if (g_busy) { print("[층 배치] " + busyText()); return; }
         auto files = dataFiles("[층 배치]");
         if (files.empty()) return;
         g_int.building = building;
@@ -1117,7 +1212,7 @@ namespace {
     }
 
     void onInterior(void*) {
-        if (g_busy) { print("[층 배치] 앞의 일이 아직 끝나지 않았습니다"); return; }
+        if (g_busy) { print("[층 배치] " + busyText()); return; }
         uint32_t building = 0;
         std::string a1, label;
         int floors = 1;
@@ -1157,7 +1252,7 @@ namespace {
 
     // ── 명령 ────────────────────────────────────────────────────────────────
     void startAddress(const std::string& text) {
-        if (g_busy) { print("[주소] 앞의 찾기가 아직 끝나지 않았습니다"); return; }
+        if (g_busy) { print("[주소] " + busyText()); return; }
         const site::AddressQuery q = site::parseAddressQuery(text);
         if (q.names.empty()) { print("[주소] 법정동 이름을 함께 적으세요 (예: 풍덕천동 1234-5)"); return; }
         auto inScene = findInScene(q);
@@ -1171,7 +1266,7 @@ namespace {
     }
 
     void onAddr(void*) {
-        if (g_busy) { print("[주소] 앞의 찾기가 아직 끝나지 않았습니다"); return; }
+        if (g_busy) { print("[주소] " + busyText()); return; }
         CAD_EdInputOptions o = {};
         o.size = sizeof o;
         o.flags = CAD_ED_ALLOW_SPACES;
@@ -1197,6 +1292,13 @@ namespace {
     }
 
     void onAddrData(void*) {
+        const auto idx = dataIndex();
+        print("[자료] 있는 시도: " + g_dataSummary);
+        for (const auto& set : idx.sets)
+            print("  " + site::sidoShort(set.code) + (set.date.empty() ? "" : " " + set.date) + " · .shp " + std::to_string(set.files.size()) + "개");
+        for (const auto& old : idx.superseded) print("  (더 새 날짜가 있어 안 씀) " + old);
+        const auto zips = site::findNewZips(idx, loadDirs());
+        if (!zips.empty()) startImport(zips, nullptr);
         g_dirsDefault = joinDirs(loadDirs());
         CAD_EdInputOptions o = {};
         o.size = sizeof o;
@@ -1252,7 +1354,8 @@ namespace {
         if (!g_status.empty()) add(textRow(g_status, busy ? "warn" : "muted"));
         add(row("sep"));
 
-        add(textRow("① 주소 (법정동 지번 — 예: 역삼동 737)"));
+        add(textRow("① 주소 (법정동 지번 — 예: 역삼동 737, 다른 시도는 시·군부터)"));
+        add(textRow("자료: " + (g_importing ? std::string("새 지역 푸는 중…") : g_dataSummary), g_importing ? "warn" : "muted"));
         add(fieldRow("addr", "주소 (Enter = 찾기)", g_ui.addr));
         add(buttonRow("find", "찾기", !busy && !g_ui.addr.empty()));
         add(row("sep"));
@@ -1472,9 +1575,14 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
         std::printf("[SitePlugin] 패널 입력을 못 듣습니다: %s\n", lastError().c_str());
     }
     g_ui.settings = site::loadSettings();
+    {   // 다운로드 폴더에 새 지역 zip 이 있으면 바로 푼다
+        const auto idx = dataIndex();
+        auto zips = site::findNewZips(idx, loadDirs());
+        if (!zips.empty()) startImport(std::move(zips), nullptr);
+    }
     refreshPanel();
 
-    std::printf("[SitePlugin] 로드됨 (id=%u) · 자료 폴더 %zu곳\n", g_id, loadDirs().size());
+    std::printf("[SitePlugin] 로드됨 (id=%u) · 자료 폴더 %zu곳 · 시도 %s\n", g_id, loadDirs().size(), g_dataSummary.c_str());
     return true;
 }
 
