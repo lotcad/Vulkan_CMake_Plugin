@@ -78,6 +78,7 @@ Settings loadSettings() {
     s.targetRate = std::clamp(v.num("targetRate", s.targetRate), 0.0, 1.0);
     s.joinRate = std::clamp(v.num("joinRate", s.joinRate), 0.0, 1.0);
     if (v.get("concept") && !v.str("concept").empty()) s.concept = v.str("concept");
+    if (const mj::Value* u = v.get("useClaude"); u && u->kind == mj::Value::Bool) s.useClaude = u->b;
     s.audience.sex = std::clamp(static_cast<int>(v.num("audienceSex", s.audience.sex)), 0, 2);
     s.audience.ageMin = std::clamp(static_cast<int>(v.num("audienceAgeMin", s.audience.ageMin)), 0, 100);
     s.audience.ageMax = std::clamp(static_cast<int>(v.num("audienceAgeMax", s.audience.ageMax)), s.audience.ageMin, 110);
@@ -95,6 +96,7 @@ bool saveSettings(const Settings& s, std::string* err) {
     v.set("targetRate", mj::Value::of(s.targetRate));
     v.set("joinRate", mj::Value::of(s.joinRate));
     v.set("concept", mj::Value::of(s.concept));
+    v.set("useClaude", mj::Value::flag(s.useClaude));
     v.set("audienceSex", mj::Value::of(static_cast<double>(s.audience.sex)));
     v.set("audienceAgeMin", mj::Value::of(static_cast<double>(s.audience.ageMin)));
     v.set("audienceAgeMax", mj::Value::of(static_cast<double>(s.audience.ageMax)));
@@ -470,7 +472,8 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         w.para(addressWithFloor(c), 11, kInk);
         w.y += 2;
         if (const mj::Value* store = c.get("store")) {
-            w.para("가게 배치(가상, " + std::to_string(static_cast<int>(store->num("floor"))) + "층): " + store->str("summary"), 9, kInk);
+            w.para("가게 배치(가상, " + std::to_string(static_cast<int>(store->num("floor"))) + "층" +
+                       (store->str("reader") == "claude" ? ", 설정표: Claude 가 읽음" : "") + "): " + store->str("summary"), 9, kInk);
             w.y += 2;
         } else if (!c.str("concept").empty() || !c.str("interior").empty()) {
             w.para("층 배치(가상): " + c.str("concept") + (c.str("interior").empty() ? std::string() : " → " + c.str("interior")), 9, kSub);

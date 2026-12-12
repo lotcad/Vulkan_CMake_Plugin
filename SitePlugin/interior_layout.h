@@ -48,14 +48,22 @@ struct InteriorProgram {
     bool lounge = false;
     Furn counter;           // 리셉션 카운터(카페는 바)
     std::vector<std::string> notes;   // 못 알아들은 것 등
+    std::string source = "keywords"; // 누가 읽었나: keywords(낱말 표) · claude
 };
 
-// 컨셉 글 → 업종 설정표
+// 컨셉 글 → 업종 설정표(낱말 표)
 InteriorProgram parseConcept(const std::string& conceptUtf8);
-// 설정표 ↔ JSON(딱지·패널에 남김)
+// 설정표 → JSON(딱지·패널에 남김)
 mj::Value programToJson(const InteriorProgram& p);
+// JSON(programToJson 꼴, 또는 Claude 가 돌려준 꼴 — hasHall 이 있음) → 설정표. 크기·개수는 쓸 만한 범위로 자른다.
+// 색은 낱말 표의 같은 이름 가구에서(없으면 기본색)
+InteriorProgram programFromJson(const mj::Value& v, const std::string& concept);
 // 알아듣는 낱말 목록(안내용)
 std::string knownConceptWords();
+// 업종 대표 낱말(경쟁 가게 분류·Claude 에게 줄 고르기 목록) — 필라테스 · 요가 · 헬스 · 카페 · … · 마사지
+std::vector<std::string> conceptIndustryWords();
+// 낱말 표 요약(Claude 에게 기본 가구 크기로 알려 줌) — 줄마다 "필라테스: 홀 리포머 2.4×0.7 m, 띄움 0.9 m, 탈의실"
+std::string conceptRulesText();
 
 struct PlanBox {
     std::string cat;     // floor · wall · furn

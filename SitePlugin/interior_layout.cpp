@@ -247,7 +247,105 @@ mj::Value programToJson(const InteriorProgram& p) {
     v.set("rooms", std::move(rooms));
     v.set("lounge", mj::Value::flag(p.lounge));
     v.set("counter", furn(p.counter));
+    v.set("source", mj::Value::of(p.source));
+    if (!p.notes.empty()) {
+        mj::Value notes = mj::Value::array();
+        for (const auto& n : p.notes) notes.a.push_back(mj::Value::of(n));
+        v.set("notes", std::move(notes));
+    }
     return v;
+}
+
+std::vector<std::string> conceptIndustryWords() {
+    std::vector<std::string> out;
+    for (const auto& r : rules()) out.push_back(r.words.front());
+    out.push_back("마사지");   // 피부관리 규칙 안의 낱말이지만 경쟁 분류(마사지/안마)가 따로
+    return out;
+}
+
+std::string conceptRulesText() {
+    char b[256];
+    std::string s;
+    for (const auto& r : rules()) {
+        s += r.words.front();
+        if (r.words.size() > 1) {
+            s += "(";
+            for (std::size_t i = 1; i < r.words.size(); ++i) s += (i > 1 ? "·" : "") + std::string(r.words[i]);
+            s += ")";
+        }
+        switch (r.kind) {
+            case RuleKind::Hall:
+                std::snprintf(b, sizeof b, ": 홀 가구 %s %.1f×%.1f m 높이 %.2f m, 가구 사이 %.1f m", r.unit.name.c_str(), r.unit.w, r.unit.d, r.unit.h, r.clear);
+                s += b;
+                if (r.lockers) s += ", 탈의실 2";
+                if (r.bar) s += ", 카운터 대신 바 3.0×0.7 m";
+                break;
+            case RuleKind::Room:
+                std::snprintf(b, sizeof b, ": 방 '%s' style=%s %.1f×%.1f m, 기본 %d개", r.room.label.c_str(), r.room.style.c_str(), r.room.w, r.room.d, r.room.count);
+                s += b;
+                break;
+            case RuleKind::Lounge: s += ": 라운지(소파·티 테이블)"; break;
+            case RuleKind::Locker: s += ": 탈의실 style=locker 2.2×3.6 m"; break;
+        }
+        s += "\n";
+    }
+    return s;
+}
+
+InteriorProgram programFromJson(const mj::Value& v, const std::string& concept) {
+    auto clampN = [](double x, double lo, double hi, double def) { return std::isfinite(x) && x > 0 ? std::clamp(x, lo, hi) : def; };
+    InteriorProgram p;
+    p.concept = concept.empty() ? v.str("concept") : concept;
+    p.source = v.str("source", "claude");
+    p.counter = {"카운터", 1.8, 0.6, 1.05, {0.96, 0.96, 0.96}};
+    for (const auto& w : v.arr("recognized"))
+        if (w.kind == mj::Value::String && !w.s.empty() && std::find(p.recognized.begin(), p.recognized.end(), w.s) == p.recognized.end())
+            p.recognized.push_back(w.s);
+    const mj::Value* h = v.get("hall");
+    const mj::Value* hasHall = v.get("hasHall");
+    p.hasHall = h && h->kind == mj::Value::Object && (!hasHall || (hasHall->kind == mj::Value::Bool && hasHall->b)) && !h->str("name").empty();
+    if (p.hasHall) {
+        Furn f;
+        f.name = h->str("name");
+        f.w = clampN(h->num("w"), 0.3, 6.0, 1.0);
+        f.d = clampN(h->num("d"), 0.3, 6.0, 1.0);
+        f.h = clampN(h->num("h"), 0.02, 3.0, 0.75);
+        if (f.d > f.w) std::swap(f.w, f.d);   // 긴 변이 w
+        f.color = {0.75, 0.72, 0.66};
+        for (const auto& r : rules())
+            if (r.kind == RuleKind::Hall && (r.unit.name == f.name || f.name.find(r.unit.name) != std::string::npos)) { f.color = r.unit.color; break; }
+        p.hallUnit = f;
+        p.hallClear = clampN(h->num("clear"), 0.3, 3.0, 1.0);
+        const double want = h->num("want");
+        p.hallWant = std::isfinite(want) ? std::clamp(static_cast<int>(std::lround(want)), 0, 200) : 0;
+    }
+    for (const auto& r : v.arr("rooms")) {
+        if (r.kind != mj::Value::Object || r.str("label").empty()) continue;
+        RoomSpec rs;
+        rs.label = r.str("label");
+        rs.style = r.str("style", "empty");
+        if (rs.style != "bed" && rs.style != "table" && rs.style != "locker") rs.style = "empty";
+        rs.w = clampN(r.num("w"), 1.5, 10.0, 3.0);
+        rs.d = clampN(r.num("d"), 1.5, 10.0, 3.6);
+        const double n = r.num("count", 1);
+        rs.count = std::isfinite(n) ? std::clamp(static_cast<int>(std::lround(n)), 0, 12) : 1;
+        if (rs.count == 0) continue;
+        // 같은 이름은 하나로(배치가 이름으로 센다)
+        auto same = std::find_if(p.rooms.begin(), p.rooms.end(), [&](const RoomSpec& e) { return e.label == rs.label; });
+        if (same != p.rooms.end()) { same->count = std::min(12, same->count + rs.count); continue; }
+        if (p.rooms.size() < 8) p.rooms.push_back(rs);
+    }
+    if (const mj::Value* l = v.get("lounge")) p.lounge = l->kind == mj::Value::Bool && l->b;
+    if (const mj::Value* c = v.get("counter"); c && c->kind == mj::Value::Object && !c->str("name").empty()) {
+        p.counter.name = c->str("name");
+        p.counter.w = clampN(c->num("w"), 0.6, 6.0, 1.8);
+        p.counter.d = clampN(c->num("d"), 0.3, 1.5, 0.6);
+        p.counter.h = clampN(c->num("h"), 0.4, 1.4, 1.05);
+        if (p.counter.name.find("바") != std::string::npos) p.counter.color = {0.55, 0.42, 0.32};
+    }
+    for (const auto& n : v.arr("notes"))
+        if (n.kind == mj::Value::String && !n.s.empty() && p.notes.size() < 8) p.notes.push_back(n.s);
+    return p;
 }
 
 // ── 사용 가능 영역 ───────────────────────────────────────────────────────────

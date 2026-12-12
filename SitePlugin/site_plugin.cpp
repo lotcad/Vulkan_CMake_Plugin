@@ -12,6 +12,8 @@
 //   sites · siterm · sitereport  후보지 목록(모든 탭 공통 ~/.lotcad/site_candidates.json) · 빼기 · 비교 보고서 PDF
 //             (점수 = 표적 고객 35 · 가까움 20 · 규모 15 → 100점, 경쟁·영업은 상가정보가 없어 뺌 — site_report)
 //   interior · interiorclear  고른 건물의 몇 층에 인테리어 컨셉대로 가구를 놓는다(가상 — interior_layout) · 지운다
+//   siteai    Claude 연동 — 할 가게 글을 Claude API(claude-opus-5-5)로 업종 설정표로 읽는다(claude_ai). 키: 클립보드에서 · 지우기 · 끄기·켜기.
+//             키가 없거나 꺼졌거나 실패하면 낱말 표(interior_layout)로. 보내는 것은 가게 글 한 줄뿐.
 //   sitepanel 오른쪽 "상권" 패널(위 일을 한 화면에서) 다시 열기
 //   대기업: around 가 건물 이름으로 그룹(삼성·SK·LG …)을 알아본다(bigcorp.h) — 고객 구분 "대기업", 후보지 bigCorps
 //   addrdata  자료 폴더(건물통합정보 .shp·.dbf·.shx 가 든 곳, 여러 개는 ;)를 정한다
@@ -23,6 +25,7 @@
 #include "plugin/lot_plugin_sdk.h"
 #include "api/LotCAD_API.h"
 
+#include "claude_ai.h"
 #include "customers.h"
 #include "interior_layout.h"
 #include "mini_json.h"
@@ -42,6 +45,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -1232,10 +1236,71 @@ namespace {
         refreshPanel();
     }
 
+    // ── Claude 로 가게 글 읽기(claude_ai) ────────────────────────────────────
+    // 키가 있고 켜져 있으면 글을 Claude 에 보내 설정표로 받는다(작업 스레드). 받는 동안은 nullopt 를 돌려주고,
+    // 다 받으면 again() 으로 부른 쪽을 처음부터 다시 돌린다. 키가 없거나 꺼졌거나 실패하면 낱말 표(parseConcept).
+    std::map<std::string, site::InteriorProgram> g_aiProg;   // 받은 설정표(~/.lotcad/site_ai_programs.json 에도)
+    std::set<std::string> g_aiFailed;                          // 방금 실패한 글 — 다음 한 번은 낱말 표로
+    bool g_aiLoaded = false;
+    std::string g_aiLast;   // 패널 한 줄: 마지막 설정표를 누가 읽었나
+
+    std::string programLine(const site::InteriorProgram& p) {
+        std::string s;
+        auto add = [&](const std::string& x) { s += (s.empty() ? "" : " · ") + x; };
+        if (p.hasHall) add("홀 " + p.hallUnit.name + (p.hallWant > 0 ? " " + std::to_string(p.hallWant) : std::string(" 들어가는 만큼")));
+        for (const auto& r : p.rooms) add(r.label + " " + std::to_string(r.count));
+        if (p.lounge) add("라운지");
+        add(p.counter.name);
+        return s;
+    }
+
+    std::optional<site::InteriorProgram> conceptProgram(const std::string& concept, const std::string& tag, std::function<void()> again) {
+        if (!g_aiLoaded) {
+            g_aiLoaded = true;
+            std::vector<std::pair<std::string, site::InteriorProgram>> saved;
+            site::loadAiPrograms(saved);
+            for (auto& e : saved) g_aiProg[e.first] = std::move(e.second);
+        }
+        const bool want = g_ui.settings.useClaude && !site::aiCredentialSource().empty();
+        if (want) {
+            const auto it = g_aiProg.find(concept);
+            if (it != g_aiProg.end()) { g_aiLast = "Claude 가 읽은 설정표(보관)"; return it->second; }
+        }
+        if (!want || g_aiFailed.erase(concept)) {
+            g_aiLast = want ? "낱말 표로 읽음(Claude 실패)" : g_ui.settings.useClaude ? "낱말 표로 읽음(Claude 키 없음)" : "낱말 표로 읽음(Claude 꺼짐)";
+            return site::parseConcept(concept);
+        }
+        if (g_busy) { print(tag + " " + busyText()); return std::nullopt; }
+        print(tag + " Claude(" + site::aiCredentialSource() + ")에게 가게 글을 보내 설정표로 받는 중… (보내는 것: 가게 글 한 줄)");
+        CAD_ShowMessage("Claude 가 가게 글을 읽는 중…", 3.0);
+        runInBackground([concept, tag, again]() -> Finish {
+            auto prog = std::make_shared<site::InteriorProgram>();
+            auto err = std::make_shared<std::string>();
+            const bool ok = site::aiReadConcept(concept, *prog, err.get(), &g_cancel);
+            return [=] {
+                if (ok) {
+                    g_aiProg[concept] = *prog;
+                    std::string e;
+                    if (!site::saveAiProgram(concept, *prog, &e)) print(tag + " 설정표를 못 남김: " + e);
+                    std::string s = tag + " Claude 가 읽은 설정표: " + programLine(*prog);
+                    for (const auto& n : prog->notes) s += "\n  ※ " + n;
+                    print(s);
+                } else {
+                    g_aiFailed.insert(concept);
+                    print(tag + " Claude 를 못 썼습니다 — " + *err + " → 낱말 표로 읽습니다");
+                }
+                if (again) again();
+            };
+        });
+        return std::nullopt;
+    }
+
     void startInterior(uint32_t building, const std::string& a1, const std::string& label, int floor, int floors, const std::string& concept) {
         if (g_busy) { print("[층 배치] " + busyText()); return; }
         auto files = dataFiles("[층 배치]");
         if (files.empty()) return;
+        const auto read = conceptProgram(concept, "[층 배치]", [=] { startInterior(building, a1, label, floor, floors, concept); });
+        if (!read) return;
         g_int.building = building;
         g_int.a1 = a1;
         g_int.label = label;
@@ -1244,11 +1309,11 @@ namespace {
         g_int.concept = concept;
         g_ui.floorText = std::to_string(floor);
         print("[층 배치] " + label + " " + std::to_string(floor) + "층 윤곽을 읽는 중…");
-        runInBackground([files = std::move(files), building, a1, label, floor, floors, concept]() -> Finish {
+        runInBackground([files = std::move(files), building, a1, label, floor, floors, p = *read]() -> Finish {
             auto shape = std::make_shared<site::BuildingShape>();
             auto err = std::make_shared<std::string>();
             const bool ok = site::readBuildingShape(files, a1, *shape, &g_cancel, err.get());
-            auto prog = std::make_shared<site::InteriorProgram>(site::parseConcept(concept));
+            auto prog = std::make_shared<site::InteriorProgram>(p);
             auto fp = std::make_shared<site::FloorPlan>();
             if (ok) *fp = site::layoutFloor(shape->rings, *prog);
             return [=] {
@@ -1455,6 +1520,7 @@ namespace {
                 if (o.shapeOk && o.fp.ok) {
                     mj::Value st = mj::Value::object();
                     st.set("concept", mj::Value::of(prog.concept));
+                    st.set("reader", mj::Value::of(prog.source));
                     st.set("floor", mj::Value::of(static_cast<double>(it.floor)));
                     if (prog.hasHall) {
                         mj::Value h = mj::Value::object();
@@ -1564,7 +1630,9 @@ namespace {
                 return;
             }
         }
-        const site::InteriorProgram prog = site::parseConcept(g_ui.settings.concept);
+        const auto read = conceptProgram(g_ui.settings.concept, "[가게]", [quiet] { startAnalysis(quiet); });
+        if (!read) return;   // Claude 가 읽는 중 — 끝나면 다시 들어온다
+        const site::InteriorProgram prog = *read;
         const auto classes = site::competitorClasses(prog);
         const auto files = dataIndex().all();
         std::vector<AnalysisItem> items;
@@ -1581,7 +1649,8 @@ namespace {
             it.sido = site::sidoOfWord(it.label.substr(0, it.label.find(' ')));
             if (!it.a1.empty()) items.push_back(std::move(it));
         }
-        if (!quiet || items.size() > 0) print("[가게] " + prog.concept + " → 후보지 " + std::to_string(items.size()) + "곳에 배치하고 경쟁 가게를 세는 중…");
+        if (!quiet || items.size() > 0)
+            print("[가게] " + prog.concept + " → 후보지 " + std::to_string(items.size()) + "곳에 배치하고 경쟁 가게를 세는 중… (설정표: " + g_aiLast + ")");
         const bool hadShops = !shops.empty();
         runInBackground([items, prog, classes, files, shops, hadShops, quiet]() -> Finish {
             auto outs = std::make_shared<std::vector<AnalysisOut>>(items.size());
@@ -1662,6 +1731,60 @@ namespace {
         o.onDone = &gotStoreConcept;
         print("[가게] 할 가게를 한 줄로 — 모든 후보지에 같이 배치하고 경쟁 가게를 셉니다. 아는 업종: " + site::knownConceptWords());
         if (CAD_EdGetString(("할 가게 <" + g_ui.settings.concept + ">:").c_str(), &o) != CAD_OK) print("[가게] 물을 수 없습니다: " + lastError());
+    }
+
+    // ── siteai — Claude 연동 ────────────────────────────────────────────────
+    std::string aiStatus() {
+        const std::string src = site::aiCredentialSource();
+        return std::string("Claude ") + (g_ui.settings.useClaude ? "켜짐" : "꺼짐") + " · " +
+               (src.empty() ? std::string("키 없음") : src + (site::aiKeyHint().empty() ? std::string() : " " + site::aiKeyHint()));
+    }
+
+    void saveSettingsOrSay(const char* tag) {
+        std::string e;
+        if (!site::saveSettings(g_ui.settings, &e)) print(std::string(tag) + " 설정을 못 썼습니다: " + e);
+    }
+
+    void aiKeyFromClipboard() {
+        std::string clip, e;
+        if (!site::readClipboard(clip, &e)) { print("[Claude] " + e); return; }
+        if (!site::saveAiKey(clip, &e)) { print("[Claude] 클립보드의 글을 키로 못 씀 — " + e + ". Console 에서 키를 복사한 뒤 다시"); return; }
+        g_ui.settings.useClaude = true;
+        saveSettingsOrSay("[Claude]");
+        print("[Claude] 키를 " + site::aiKeyPath() + " (본인만 읽기)에 저장했습니다 " + site::aiKeyHint() +
+              " — 클립보드에는 아직 남아 있으니 다른 글을 복사해 덮어 두세요");
+    }
+
+    void gotAi(const CAD_EdInputResult* r, void*) {
+        if (r->status == CAD_ED_RESULT_CANCEL) return;
+        std::string t = inputText(r);
+        while (!t.empty() && t.back() == ' ') t.pop_back();
+        while (!t.empty() && t.front() == ' ') t.erase(t.begin());
+        if (t.rfind("sk-", 0) == 0 || t.size() > 24) {
+            print("[Claude] 명령줄에 친 키는 기록에 남을 수 있어 받지 않았습니다 — 키를 복사한 뒤 siteai → 키");
+            return;
+        }
+        std::string e;
+        if (t == "키" || t == "붙여넣기") aiKeyFromClipboard();
+        else if (t == "지우기") print(site::clearAiKey(&e) ? "[Claude] 키 파일을 지웠습니다" : "[Claude] " + e);
+        else if (t == "끄기") { g_ui.settings.useClaude = false; saveSettingsOrSay("[Claude]"); }
+        else if (t == "켜기") { g_ui.settings.useClaude = true; saveSettingsOrSay("[Claude]"); }
+        else if (t == "다시") {
+            g_aiProg.clear();
+            g_aiFailed.clear();
+            print(site::clearAiPrograms(&e) ? "[Claude] 보관한 설정표를 지웠습니다 — 다음 분석 때 다시 읽습니다" : "[Claude] " + e);
+        } else if (!t.empty()) print("[Claude] 모르는 말: " + t + " (키 · 지우기 · 끄기 · 켜기 · 다시)");
+        print("[Claude] " + aiStatus() + (site::aiCredentialSource().empty() ? " — Console(platform.claude.com)에서 API 키를 만들어 복사한 뒤 siteai → 키" : ""));
+        refreshPanel();
+    }
+
+    void onSiteAi(void*) {
+        print("[Claude] " + aiStatus() + "\n  할 가게 글을 Claude(claude-opus-5-5)가 업종 설정표로 읽습니다 — 보내는 것은 가게 글 한 줄뿐(주소·후보지는 안 보냄)."
+              "\n  키 = 클립보드의 API 키 저장 · 지우기 = 키 파일 지움 · 끄기/켜기 · 다시 = 보관한 설정표를 지우고 다시 읽기");
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.onDone = &gotAi;
+        if (CAD_EdGetString("Claude [키/지우기/끄기/켜기/다시] <상태만>:", &o) != CAD_OK) print("[Claude] 물을 수 없습니다: " + lastError());
     }
 
     // ── 명령 ────────────────────────────────────────────────────────────────
@@ -1846,6 +1969,9 @@ namespace {
         add(textRow("④ 할 가게 — 모든 후보지에 같이 배치 · 경쟁 가게"));
         add(fieldRow("store", "가게 (Enter = 분석)", g_ui.settings.concept));
         add(buttonRow("analyze", "모든 후보지에 배치·분석", !busy));
+        add(textRow("설정표: " + (g_aiLast.empty() ? aiStatus() : g_aiLast + " · " + aiStatus()), site::aiCredentialSource().empty() ? "muted" : "accent"));
+        add(buttonRow("aiKey", "Claude 키 넣기(클립보드)", true));
+        add(buttonRow("aiToggle", g_ui.settings.useClaude ? "Claude 끄기" : "Claude 켜기", true, true));
         {
             const site::Audience& au = g_ui.settings.audience;
             std::string region;
@@ -1975,6 +2101,8 @@ namespace {
             startAnalysis(false);
         }
         else if (what == "analyze") startAnalysis(false);
+        else if (what == "aiKey") aiKeyFromClipboard();
+        else if (what == "aiToggle") { g_ui.settings.useClaude = !g_ui.settings.useClaude; saveSettingsOrSay("[Claude]"); print("[Claude] " + aiStatus()); }
         else if (what == "sexF" || what == "sexM" || what == "sexA") {
             g_ui.settings.audience.sex = what == "sexF" ? 2 : what == "sexM" ? 1 : 0;
             std::string err;
@@ -2043,6 +2171,8 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     if (CAD_RegisterCommand("sitepanel",     "상권 패널",    &onPanelOpen,     nullptr, g_id) != CAD_OK) return false;
     if (CAD_RegisterCommand("siteanalyze",   "가게 분석",    &onSiteAnalyze,   nullptr, g_id) != CAD_OK) return false;
     if (CAD_RegisterCommand("siteaudience",  "고객 성별·연령", &onSiteAudience, nullptr, g_id) != CAD_OK) return false;
+    if (CAD_RegisterCommand("siteai",        "Claude 연동",   &onSiteAi,       nullptr, g_id) != CAD_OK) return false;
+    CAD_AddUiItem(0, "상권", "Claude 연동(키·끄기)", "siteai", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "고객 성별·연령대", "siteaudience", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "가게 분석(모든 후보지)", "siteanalyze", "", g_id, nullptr);
     CAD_AddUiItem(3, "상권/후보지", "가게 분석", "siteanalyze", "", g_id, nullptr);
