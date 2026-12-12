@@ -27,6 +27,7 @@
 #include "interior_layout.h"
 #include "mini_json.h"
 #include "regions.h"
+#include "shops.h"
 #include "shp_search.h"
 #include "site_report.h"
 
@@ -755,6 +756,8 @@ namespace {
         saveCustomers(pick);
     }
 
+    void startAnalysis(bool quiet);   // 아래 가게 분석
+
     void saveCustomers(const std::vector<std::size_t>& pick) {
         if (pick.empty()) { CAD_ClearHighlight(); print("[주변] 고객을 고르지 않았습니다(저장 안 함)"); return; }
 
@@ -842,6 +845,7 @@ namespace {
                                 withCommas(static_cast<double>(people)) + "명";
         print("[주변] " + msg + " — 후보지 목록에 " + (replaced ? "고침" : "더함") + "(sites · sitereport), 딱지는 저장하면 .lot 에 남습니다");
         CAD_ShowMessage(msg.c_str(), 5.0);
+        startAnalysis(true);   // 할 가게를 이 후보지에도 배치하고 경쟁 가게를 센다
     }
 
     void startAround(double wantRadius, bool fromPanel) {
@@ -919,12 +923,14 @@ namespace {
     void onSites(void*) {
         std::vector<mj::Value> cands;
         if (!loadRegistry(cands, "[후보지]")) return;
-        std::string s = "[후보지] " + std::to_string(cands.size()) + "곳 (점수 차례, 키 없이 되는 항목만 — 표적 고객·가까움·규모):";
+        const auto ri = site::rankInfo(cands);
+        std::string s = "[후보지] " + std::to_string(cands.size()) + "곳 · 할 가게: " + g_ui.settings.concept + " (점수 차례 — 표적 고객" +
+                        (ri.comp ? "·경쟁 적음" : "") + "·가까움·" + (ri.capacity ? "규모(들어가는 기구)" : "규모(업무시설 밀도)") + "):";
         int k = 0;
-        for (const auto& r : site::rankCandidates(cands)) {
+        for (const auto& r : site::rankCandidates(cands, g_ui.settings)) {
             const auto& c = cands[r.index];
             s += "\n  " + std::to_string(++k) + "위 " + c.str("letter") + " " + withCommas(r.score) + "점 · " + site::addressWithFloor(c) +
-                 " · 고객 " + std::to_string(c.arr("customers").size()) + "곳 · 추정 " + withCommas(c.num("people")) + "명";
+                 " · 고객 " + std::to_string(c.arr("customers").size()) + "곳 · 표적 " + withCommas(r.targetPeople) + "명";
             s += "\n      " + r.reason;
         }
         print(s);
@@ -1422,6 +1428,196 @@ namespace {
         clearInteriorOf(building, a1, label);
     }
 
+    // ── 가게 분석 — 모든 후보지에 같은 가게(예시 HTML 의 접근) ───────────────
+    // 설정의 가게 컨셉(g_ui.settings.concept)을 후보지마다 그 층(안 정했으면 1층)에 가상 배치해 홀 가구 대수를 세고(규모),
+    // 상가정보로 반경 안 같은 업종 가게를 센다(경쟁) → 후보지 store · competition. 장면에 열린 후보지 건물에는 실제로 배치한다.
+    struct AnalysisItem { std::string letter, a1, sido, label; int floor = 1, floors = 0; double cx = 0, cy = 0, radius = 500; };
+    struct AnalysisOut { bool shapeOk = false; site::BuildingShape shape; site::FloorPlan fp; site::Competition comp; std::string err; };
+    bool g_shopImportTried = false;
+
+    std::string shopNeedText() {
+        return "경쟁 가게 자료가 없습니다 — 공공데이터포털 '소상공인시장진흥공단_상가(상권)정보'(data.go.kr 15083033, 로그인 없이 받음) zip 을 "
+               "다운로드 폴더에 두면 자동으로 풉니다";
+    }
+
+    void finishAnalysis(const std::vector<AnalysisItem>& items, const std::vector<AnalysisOut>& outs, const site::InteriorProgram& prog,
+                        const std::vector<site::CompetitorClass>& classes, bool hadShops, bool quiet) {
+        std::vector<mj::Value> registry;
+        std::string err;
+        if (!site::loadCandidates(registry, &err)) { print("[가게] " + err); return; }
+        std::string lines;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const auto& it = items[i];
+            const auto& o = outs[i];
+            for (auto& c : registry) {
+                if (c.str("letter") != it.letter || c.str("a1") != it.a1) continue;
+                std::string line = "  " + it.letter + " " + std::to_string(it.floor) + "층: ";
+                if (o.shapeOk && o.fp.ok) {
+                    mj::Value st = mj::Value::object();
+                    st.set("concept", mj::Value::of(prog.concept));
+                    st.set("floor", mj::Value::of(static_cast<double>(it.floor)));
+                    if (prog.hasHall) {
+                        mj::Value h = mj::Value::object();
+                        h.set("name", mj::Value::of(prog.hallUnit.name));
+                        h.set("count", mj::Value::of(static_cast<double>(o.fp.hallPlaced)));
+                        st.set("hall", std::move(h));
+                    }
+                    mj::Value rooms = mj::Value::array();
+                    for (const auto& rp : o.fp.roomsPlaced) {
+                        mj::Value e = mj::Value::object();
+                        e.set("label", mj::Value::of(rp.first));
+                        e.set("count", mj::Value::of(static_cast<double>(rp.second)));
+                        rooms.a.push_back(std::move(e));
+                    }
+                    st.set("rooms", std::move(rooms));
+                    st.set("area", mj::Value::of(std::round(o.fp.usableArea)));
+                    st.set("zoned", mj::Value::flag(o.fp.zoned));
+                    st.set("summary", mj::Value::of(o.fp.summary));
+                    c.set("store", std::move(st));
+                    line += o.fp.summary;
+                } else {
+                    c.erase("store");
+                    line += "배치 못 함 — " + (o.shapeOk ? o.fp.error : o.err);
+                }
+                if (o.comp.ok) {
+                    mj::Value cp = mj::Value::object();
+                    cp.set("month", mj::Value::of(o.comp.month));
+                    cp.set("radius", mj::Value::of(it.radius));
+                    mj::Value counts = mj::Value::object(), labels = mj::Value::object();
+                    std::string ct;
+                    for (const auto& cc : classes) {
+                        const auto f = o.comp.counts.find(cc.cls);
+                        const int n = f == o.comp.counts.end() ? 0 : f->second;
+                        counts.set(cc.cls, mj::Value::of(static_cast<double>(n)));
+                        labels.set(cc.cls, mj::Value::of(cc.label));
+                        ct += (ct.empty() ? "" : " · ") + cc.label + " " + std::to_string(n);
+                    }
+                    cp.set("counts", std::move(counts));
+                    cp.set("labels", std::move(labels));
+                    mj::Value list = mj::Value::array();
+                    for (const auto& n : o.comp.nearest) {
+                        mj::Value e = mj::Value::object();
+                        e.set("cls", mj::Value::of(n.cls));
+                        e.set("name", mj::Value::of(n.name));
+                        e.set("floor", mj::Value::of(n.floor));
+                        e.set("where", mj::Value::of(n.where));
+                        e.set("dist", mj::Value::of(std::round(n.dist)));
+                        list.a.push_back(std::move(e));
+                    }
+                    cp.set("nearest", std::move(list));
+                    c.set("competition", std::move(cp));
+                    line += " · 경쟁 " + ct;
+                } else {
+                    c.erase("competition");
+                }
+                lines += "\n" + line;
+            }
+        }
+        if (!site::saveCandidates(registry, &err)) { print("[가게] " + err); return; }
+        print("[가게] " + prog.concept + " — 후보지 " + std::to_string(items.size()) + "곳에 배치·경쟁 가게를 셌습니다" + lines);
+        if (classes.empty()) print("  (컨셉에 경쟁으로 셀 업종이 없습니다 — 필라테스·요가·헬스·카페·네일·미용실·피부관리·마사지)");
+        else if (!hadShops) print("  " + shopNeedText());
+        // 장면에 열린 후보지 건물에는 실제로 놓는다
+        const auto byA1 = sceneIdsByA1();
+        int placed = 0;
+        std::map<std::string, std::string> a;
+        std::string buf;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const auto& o = outs[i];
+            auto f = byA1.find(items[i].a1);
+            if (!o.shapeOk || !o.fp.ok || f == byA1.end() || f->second.empty()) continue;
+            int floors = items[i].floors;
+            if (floors <= 0 && readShpAttrs(f->second.front(), a, buf)) floors = std::max(1, std::atoi(a["A26"].c_str()));
+            if (items[i].floor > std::max(1, floors)) continue;
+            placeInterior(f->second.front(), items[i].a1, items[i].label, items[i].floor, std::max(1, floors), prog, o.fp, o.shape);
+            ++placed;
+        }
+        if (placed) print("  장면에 열린 후보지 " + std::to_string(placed) + "곳에는 가구를 놓았습니다(인테리어(가상) 도면층)");
+        if (!quiet || placed) CAD_ShowMessage(("가게 분석: 후보지 " + std::to_string(items.size()) + "곳").c_str(), 4.0);
+        refreshPanel();
+    }
+
+    void startAnalysis(bool quiet) {
+        if (g_busy) { if (!quiet) print("[가게] " + busyText()); return; }
+        std::vector<mj::Value> cands;
+        std::string err;
+        if (!site::loadCandidates(cands, &err)) { print("[가게] " + err); return; }
+        if (cands.empty()) { if (!quiet) print("[가게] 후보지가 없습니다 — 주소로 찾고 주변 고객을 골라 저장하면 생깁니다"); return; }
+        auto shops = site::findShopFiles(loadDirs());
+        if (!g_shopImportTried) {   // 다운로드 폴더의 새 상가정보 zip — 한 번 풀고 다시
+            const std::string zip = site::findNewShopZip(shops, loadDirs());
+            if (!zip.empty()) {
+                g_shopImportTried = true;
+                const std::string root = loadDirs().front();
+                print("[가게] 상가정보를 푸는 중: " + std::filesystem::u8path(zip).filename().u8string());
+                g_importing = true;
+                runInBackground([zip, root, quiet]() -> Finish {
+                    auto dir = std::make_shared<std::string>();
+                    auto e = std::make_shared<std::string>();
+                    const bool ok = site::extractShopZip(zip, root, dir.get(), e.get());
+                    return [ok, dir, e, quiet] {
+                        g_importing = false;
+                        print(ok ? "[가게] 상가정보 → " + *dir : "[가게] 상가정보를 못 풀었습니다: " + *e);
+                        startAnalysis(quiet);
+                    };
+                });
+                return;
+            }
+        }
+        const site::InteriorProgram prog = site::parseConcept(g_ui.settings.concept);
+        const auto classes = site::competitorClasses(prog);
+        const auto files = dataIndex().all();
+        std::vector<AnalysisItem> items;
+        for (const auto& c : cands) {
+            AnalysisItem it;
+            it.letter = c.str("letter");
+            it.a1 = c.str("a1");
+            it.label = c.str("address");
+            it.floor = std::max(1, static_cast<int>(c.num("floor", 1)));
+            it.floors = static_cast<int>(c.num("floors"));
+            const auto& ce = c.arr("centre");
+            if (ce.size() >= 2) { it.cx = ce[0].n; it.cy = ce[1].n; }
+            it.radius = c.num("radius", 500);
+            it.sido = site::sidoOfWord(it.label.substr(0, it.label.find(' ')));
+            if (!it.a1.empty()) items.push_back(std::move(it));
+        }
+        if (!quiet || items.size() > 0) print("[가게] " + prog.concept + " → 후보지 " + std::to_string(items.size()) + "곳에 배치하고 경쟁 가게를 세는 중…");
+        const bool hadShops = !shops.empty();
+        runInBackground([items, prog, classes, files, shops, hadShops, quiet]() -> Finish {
+            auto outs = std::make_shared<std::vector<AnalysisOut>>(items.size());
+            for (std::size_t i = 0; i < items.size() && !g_cancel; ++i) {
+                auto& o = (*outs)[i];
+                o.shapeOk = site::readBuildingShape(files, items[i].a1, o.shape, &g_cancel, &o.err);
+                if (o.shapeOk) o.fp = site::layoutFloor(o.shape.rings, prog);
+                if (!classes.empty() && !shops.empty() && items[i].cx != 0)
+                    o.comp = site::countCompetitors(site::shopFilesFor(shops, items[i].sido.empty() ? "11" : items[i].sido), classes, items[i].cx,
+                                                    items[i].cy, items[i].radius, 10, &g_cancel);
+            }
+            return [items, outs, prog, classes, hadShops, quiet] { finishAnalysis(items, *outs, prog, classes, hadShops, quiet); };
+        });
+    }
+
+    void gotStoreConcept(const CAD_EdInputResult* r, void*) {
+        if (r->status == CAD_ED_RESULT_CANCEL) return;
+        const std::string text = inputText(r);
+        if (r->status != CAD_ED_RESULT_NONE && !text.empty() && text != g_ui.settings.concept) {
+            g_ui.settings.concept = text;
+            std::string err;
+            if (!site::saveSettings(g_ui.settings, &err)) print("[가게] 설정을 못 썼습니다: " + err);
+        }
+        startAnalysis(false);
+    }
+
+    void onSiteAnalyze(void*) {
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.flags = CAD_ED_ALLOW_SPACES;
+        o.defaultText = g_ui.settings.concept.c_str();
+        o.onDone = &gotStoreConcept;
+        print("[가게] 할 가게를 한 줄로 — 모든 후보지에 같이 배치하고 경쟁 가게를 셉니다. 아는 업종: " + site::knownConceptWords());
+        if (CAD_EdGetString(("할 가게 <" + g_ui.settings.concept + ">:").c_str(), &o) != CAD_OK) print("[가게] 물을 수 없습니다: " + lastError());
+    }
+
     // ── 명령 ────────────────────────────────────────────────────────────────
     void startAddress(const std::string& text) {
         if (g_busy) { print("[주소] " + busyText()); return; }
@@ -1569,8 +1765,11 @@ namespace {
                 add(std::move(c));
             }
             const site::Settings& st = g_ui.settings;
-            add(textRow("고른 " + std::to_string(picked) + "곳 · 근무 약 " + withCommas(people) + "명 → 표적 " + withCommas(people * st.targetRate) +
-                        "명 · 예상 회원 " + withCommas(people * st.targetRate * st.joinRate) + "명 (가정)", "accent"));
+            double target = 0;
+            for (std::size_t i = 0; i < g_around.list.size() && i < g_around.picked.size(); ++i)
+                if (g_around.picked[i]) target += static_cast<double>(g_around.list[i].people) * st.rateFor(g_around.list[i].kind);
+            add(textRow("고른 " + std::to_string(picked) + "곳 · 근무 약 " + withCommas(people) + "명 → 표적 " + withCommas(target) +
+                        "명 · 예상 회원 " + withCommas(target * st.joinRate) + "명 (가정)", "accent"));
             add(buttonRow("save", "고른 " + std::to_string(picked) + "곳 → 후보지로 저장", picked > 0));
             add(buttonRow("all", "전부", true, true));
             add(buttonRow("none", "없음", true, true));
@@ -1594,7 +1793,11 @@ namespace {
         }
         add(row("sep"));
 
-        add(textRow("④ 후보지 (점수 차례)"));
+        add(textRow("④ 할 가게 — 모든 후보지에 같이 배치 · 경쟁 가게"));
+        add(fieldRow("store", "가게 (Enter = 분석)", g_ui.settings.concept));
+        add(buttonRow("analyze", "모든 후보지에 배치·분석", !busy));
+        add(row("sep"));
+        add(textRow("⑤ 후보지 (점수 차례)"));
         {
             std::vector<mj::Value> cands;
             std::string err;
@@ -1622,10 +1825,13 @@ namespace {
                 add(std::move(sl));
             };
             slider("wTarget", "표적 고객", st.wTarget, 0, 50, 0);
+            slider("wComp", "경쟁 적음", st.wComp, 0, 50, 0);
             slider("wNear", "가까움", st.wNear, 0, 50, 0);
-            slider("wScale", "규모", st.wScale, 0, 50, 0);
-            add(textRow("가정 — 실제 값이 생기면 바꾸세요", "muted"));
-            slider("targetRate", "표적 비율 %", st.targetRate * 100, 5, 60, 0);
+            slider("wScale", "규모(들어가는 기구)", st.wScale, 0, 50, 0);
+            add(textRow("가정 — 표적 비율(업종 표적, 예: 25~49세 여성) · 가입률. 실제 값이 생기면 바꾸세요", "muted"));
+            slider("ratePublic", "표적 비율 공공 %", st.ratePublic * 100, 5, 60, 0);
+            slider("rateCorp", "표적 비율 대기업 %", st.rateCorp * 100, 5, 60, 0);
+            slider("targetRate", "표적 비율 그 밖 %", st.targetRate * 100, 5, 60, 0);
             slider("joinRate", "가입률 %", st.joinRate * 100, 0.5, 5, 1);
             add(buttonRow("report", "비교 보고서 PDF", !cands.empty()));
         }
@@ -1685,10 +1891,23 @@ namespace {
             else if (!g_int.a1.empty()) clearInteriorOf(g_int.building, g_int.a1, g_int.label);
         }
         else if (what == "report") writeReportTo(defaultReportPath());
+        else if (what == "store") {
+            if (!text.empty() && text != g_ui.settings.concept) {
+                g_ui.settings.concept = text;
+                std::string err;
+                if (!site::saveSettings(g_ui.settings, &err)) print("[가게] 설정을 못 썼습니다: " + err);
+            }
+            startAnalysis(false);
+        }
+        else if (what == "analyze") startAnalysis(false);
         else if (v && v->kind == mj::Value::Number &&
-                 (what == "wTarget" || what == "wNear" || what == "wScale" || what == "targetRate" || what == "joinRate")) {
+                 (what == "wTarget" || what == "wComp" || what == "wNear" || what == "wScale" || what == "ratePublic" || what == "rateCorp" ||
+                  what == "targetRate" || what == "joinRate")) {
             site::Settings& st = g_ui.settings;
             if (what == "wTarget") st.wTarget = std::round(v->n);
+            else if (what == "wComp") st.wComp = std::round(v->n);
+            else if (what == "ratePublic") st.ratePublic = std::round(v->n) / 100.0;
+            else if (what == "rateCorp") st.rateCorp = std::round(v->n) / 100.0;
             else if (what == "wNear") st.wNear = std::round(v->n);
             else if (what == "wScale") st.wScale = std::round(v->n);
             else if (what == "targetRate") st.targetRate = std::round(v->n) / 100.0;
@@ -1734,6 +1953,9 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     if (CAD_RegisterCommand("interior",      "층 배치",      &onInterior,      nullptr, g_id) != CAD_OK) return false;
     if (CAD_RegisterCommand("interiorclear", "층 배치 지우기", &onInteriorClear, nullptr, g_id) != CAD_OK) return false;
     if (CAD_RegisterCommand("sitepanel",     "상권 패널",    &onPanelOpen,     nullptr, g_id) != CAD_OK) return false;
+    if (CAD_RegisterCommand("siteanalyze",   "가게 분석",    &onSiteAnalyze,   nullptr, g_id) != CAD_OK) return false;
+    CAD_AddUiItem(0, "상권", "가게 분석(모든 후보지)", "siteanalyze", "", g_id, nullptr);
+    CAD_AddUiItem(3, "상권/후보지", "가게 분석", "siteanalyze", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "층 배치",        "interior",      "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "층 배치 지우기", "interiorclear", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "상권 패널",      "sitepanel",     "", g_id, nullptr);

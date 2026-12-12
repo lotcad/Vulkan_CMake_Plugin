@@ -64,10 +64,10 @@ const std::vector<Rule>& rules() {
         hall({"공유오피스", "사무실", "오피스", "스타트업"}, {"책상", 1.4, 0.7, 0.73, {0.86, 0.86, 0.80}}, 0.9),
         hall({"네일"}, {"네일 테이블", 1.2, 0.5, 0.75, {0.92, 0.70, 0.76}}, 1.0),
         hall({"미용실", "헤어", "살롱"}, {"미용 의자", 0.7, 0.7, 1.0, {0.30, 0.30, 0.32}}, 1.0),
-        room({"피부관리", "에스테틱", "마사지", "관리실", "스파"}, {"관리실", "bed", 3.0, 3.6, 3}),
+        room({"피부관리", "피부", "에스테틱", "마사지", "관리실", "기기실", "스파"}, {"관리실", "bed", 3.0, 3.6, 3}),
         room({"상담"}, {"상담실", "table", 3.0, 3.0, 1}),
         room({"회의실", "미팅룸"}, {"회의실", "table", 4.0, 3.6, 1}),
-        plain({"휴식", "라운지", "대기"}, RuleKind::Lounge),
+        plain({"휴식", "라운지", "대기", "쉬는", "쉼", "휴게"}, RuleKind::Lounge),
         plain({"탈의실", "샤워", "락커", "라커"}, RuleKind::Locker),
     };
     return r;
@@ -132,9 +132,31 @@ InteriorProgram parseConcept(const std::string& text) {
         const int n = std::atoi(text.substr(i, j - i).c_str());
         // "3층" 은 개수가 아니다
         if (text.compare(j, 3, "\xEC\xB8\xB5") == 0 || text.compare(j, 4, " \xEC\xB8\xB5") == 0) { i = j; continue; }
+        // "방 2개" · "2개의 방" · "룸 3" · "2실" — 방 개수는 방 업종(피부관리 …)에, 없으면 개인룸으로
+        auto before = [&](const char* w) {   // 숫자 바로 앞(빈칸 하나 허용)이 w
+            const std::size_t L = std::strlen(w);
+            std::size_t e = i;
+            if (e > 0 && text[e - 1] == ' ') --e;
+            return e >= L && text.compare(e - L, L, w) == 0;
+        };
+        auto after = [&](const char* w) {    // 숫자 뒤(빈칸 허용) "개"·"개의"·"개 " 다음이 w
+            std::size_t k = j;
+            while (k < text.size() && text[k] == ' ') ++k;
+            if (text.compare(k, 3, "\xEA\xB0\x9C") == 0) k += 3;            // 개
+            if (text.compare(k, 3, "\xEC\x9D\x98") == 0) k += 3;            // 의
+            while (k < text.size() && text[k] == ' ') ++k;
+            return text.compare(k, std::strlen(w), w) == 0;
+        };
+        const bool roomNumber = before("\xEB\xB0\xA9") || before("\xEB\xA3\xB8") || after("\xEB\xB0\xA9") || after("\xEB\xA3\xB8") ||
+                                after("\xEC\x8B\xA4");   // 방 · 룸 · 실
         const Hit* best = nullptr;
-        for (const auto& h : hits) if (h.pos < i && seg[h.pos] == seg[i]) best = &h;
-        if (!best) for (const auto& h : hits) if (h.pos > i && seg[h.pos] == seg[i]) { best = &h; break; }
+        if (roomNumber) {
+            for (const auto& h : hits) if (rules()[h.rule].kind == RuleKind::Room && seg[h.pos] == seg[i] && (!best || h.pos > i)) { best = &h; if (h.pos > i) break; }
+            if (!best) for (const auto& h : hits) if (rules()[h.rule].kind == RuleKind::Room) { best = &h; break; }
+        } else {
+            for (const auto& h : hits) if (h.pos < i && seg[h.pos] == seg[i]) best = &h;
+            if (!best) for (const auto& h : hits) if (h.pos > i && seg[h.pos] == seg[i]) { best = &h; break; }
+        }
         if (best) count[best->rule] = n;
         else {
             orphanCount = n;   // "방 3개" 만 — 아래에서 방 업종에 붙이거나 개인룸으로
@@ -166,6 +188,7 @@ InteriorProgram parseConcept(const std::string& text) {
             case RuleKind::Room: {
                 RoomSpec rs = r.room;
                 if (count[h.rule] > 0) rs.count = std::min(count[h.rule], 12);
+                if (rs.style == "bed" && text.find("\xEA\xB8\xB0\xEA\xB8\xB0") != std::string::npos) rs.label = "기기실";   // "기기를 두고" → 기기실
                 p.rooms.push_back(rs);
                 roomsSeen = true;
                 break;
@@ -584,8 +607,14 @@ FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& pro
     std::string s = std::string(fp.zoned ? "구획 " : "사용 가능 ") + fmt1(W) + " × " + fmt1(D) + " m (" + std::to_string(static_cast<int>(std::lround(W * D))) + " m²) · 리셉션";
     if (prog.lounge && Lr > 4.5) s += " · 라운지";
     if (!hallText.empty()) s += " · " + hallText;
-    for (const auto& [label, n] : roomPlaced) s += " · " + label + " " + std::to_string(n);
+    for (const auto& [label, n] : roomPlaced) if (n > 0) s += " · " + label + " " + std::to_string(n);
     fp.summary = s;
+    fp.usableArea = W * D;
+    for (const auto& r : prog.rooms) {
+        const auto it = roomPlaced.find(r.label);
+        if (std::none_of(fp.roomsPlaced.begin(), fp.roomsPlaced.end(), [&](const auto& e) { return e.first == r.label; }))
+            fp.roomsPlaced.push_back({r.label, it == roomPlaced.end() ? 0 : it->second});
+    }
     for (const auto& n : prog.notes) fp.notes.push_back(n);
     fp.ok = true;
     return fp;

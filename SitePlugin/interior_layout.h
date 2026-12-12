@@ -78,6 +78,8 @@ struct FloorPlan {
     std::vector<std::string> notes;
     std::string summary;
     int hallPlaced = 0;
+    std::vector<std::pair<std::string, int>> roomsPlaced;   // 방 이름 · 놓은 수(설정표 차례)
+    double usableArea = 0;   // 쓴 직사각형(구획) 넓이 m²
     bool zoned = false;   // 층이 넓어 일부만 임대 구획으로 잡음
 
     std::pair<double, double> toFile(double u, double v) const { return {ox + u * ax - v * ay, oy + u * ay + v * ax}; }
