@@ -14,6 +14,8 @@
 //                배치 객체 더블클릭 = 외곽선 고치기 · 우클릭 메뉴 = 고치기·점 넣기(siteptadd)·점 빼기(siteptdel)·원래대로(엔진 요청 #5 뒤)
 //   sitego    후보지로 가기 — "A" = 그 건물로 가서 그 층 배치를 보이고 패널 ⑤ 에 자세히, "A 3" = 3층으로 바꿔 다시 배치·분석
 //             (패널 ⑤: 순위 줄을 누르면 같은 일 + 보고서 한 장처럼 자세히 · 층 단추 · 고객 체크(끄면 셈에서 뺌) · 목록에서 빼기)
+//             (패널 위 탭 ①찾기·④할 가게·⑤후보지 비교 — ⑤ 줄마다 '비교' 체크: 체크한 곳끼리 요인별로 나란히(★ 가장 좋음),
+//              보고서도 그곳만 · 체크는 목록 파일 compare 에 남음 · 장면에서 후보지 건물·배치를 누르면 ⑤ 가 그 후보지를 고름)
 //   건물 자료에 없는 주소(새 건물): 상가정보에서 그 주소 가게들의 자리를 찾아 가상 상자(전용면적 크기, 주소 뒤 "85㎡"·"30평")를 세우고 후보지로 쓴다
 //             (점수 = 표적 고객 35 · 가까움 20 · 규모 15 → 100점, 경쟁·영업은 상가정보가 없어 뺌 — site_report)
 //   interior · interiorclear  고른 건물의 몇 층에 인테리어 컨셉대로 가구를 놓는다(가상 — interior_layout) · 지운다
@@ -142,6 +144,9 @@ namespace {
     // ── 엔진 도우미 ─────────────────────────────────────────────────────────
     // 명령줄 기록 + 엔진 로그(표준 출력 — 명령줄 창이 300줄이라 긴 목록은 로그에서도 본다)
     void refreshPanel();   // 아래 패널 — 알림 줄이 바뀔 때마다 다시 그린다
+    void syncCompare(const std::vector<mj::Value>& cands, const std::vector<site::Ranked>& ranked);
+    void setCompareFlags(const std::function<bool(const std::string&, bool, bool)>& want);
+    std::vector<std::size_t> comparedIndices(const std::vector<mj::Value>& cands, const std::vector<site::Ranked>& ranked);
     std::string g_status;  // 패널 맨 위 알림(마지막 출력의 첫 줄)
 
     void print(const std::string& s) {
@@ -542,6 +547,8 @@ namespace {
         double radius = 500;
         std::string floorText = "1";
         std::string sel, confirmRm;   // ⑤ 고른 후보지 글자 · 빼기를 한 번 누른 후보지(두 번 눌러야 뺀다)
+        std::string tab;              // 위 탭: "find"(①②③) · "store"(④) · "sites"(⑤) — 빈 글이면 후보지가 있으면 sites
+        std::set<std::string> cmp;    // ⑤ 비교에 체크한 후보지 글자 — 목록 파일 "compare" 를 syncCompare 가 읽어 둔 것
         site::Settings settings;   // 가중치 · 표적 비율 · 가입률(~/.lotcad/site_settings.json)
     } g_ui;
 
@@ -1023,6 +1030,7 @@ namespace {
         highlightCustomers(chosen);
         const std::string msg = "후보지 " + letter + " — " + site::addressWithFloor(v) + " · 고객 " + std::to_string(chosen.size()) + "곳 · 추정 " +
                                 withCommas(static_cast<double>(people)) + "명";
+        g_ui.tab = "sites";   // 패널을 후보지 비교로
         print("[주변] " + msg + " — 후보지 목록에 " + (replaced ? "고침" : "더함") + "(sites · sitereport), 딱지는 저장하면 .lot 에 남습니다");
         CAD_ShowMessage(msg.c_str(), 5.0);
         startAnalysis(true);   // 할 가게를 이 후보지에도 배치하고 경쟁 가게를 센다
@@ -1220,6 +1228,18 @@ namespace {
     void writeReportTo(const std::string& path) {
         std::vector<mj::Value> cands;
         if (!loadRegistry(cands, "[보고서]")) return;
+        // 패널 ⑤ 에서 2곳 이상 비교에 체크했으면 그곳들만(점수도 그곳들끼리)
+        {
+            const auto ranked = site::rankCandidates(cands, g_ui.settings);
+            syncCompare(cands, ranked);
+            const auto pick = comparedIndices(cands, ranked);
+            if (pick.size() >= 2 && pick.size() < cands.size()) {
+                std::vector<mj::Value> sub;
+                for (std::size_t i : pick) sub.push_back(cands[i]);
+                print("[보고서] 비교에 체크한 " + std::to_string(sub.size()) + "곳만 (전체 " + std::to_string(cands.size()) + "곳)");
+                cands.swap(sub);
+            }
+        }
         std::string err;
         if (!site::writeReport(cands, reportFont(), path, "상권 비교 보고서", &err)) { print("[보고서] 못 만들었습니다: " + err); return; }
         const auto rs = site::rankCandidates(cands);
@@ -2711,6 +2731,7 @@ namespace {
         if (letter.empty()) letter = g_ui.sel;
         if (letter.empty()) { print("[후보지] 글자를 적으세요 (예: A · A 3)"); return; }
         g_ui.sel = letter;
+        g_ui.tab = "sites";
         g_ui.confirmRm.clear();
         if (floor > 0) setCandidateFloor(letter, floor);
         else focusCandidate(letter);
@@ -2751,6 +2772,7 @@ namespace {
 
     void startAddress(std::string text) {
         if (g_busy) { print("[주소] " + busyText()); return; }
+        g_ui.tab = "find";   // 패널을 찾기로
         g_pendingArea = takeArea(text);
         const site::AddressQuery q = site::parseAddressQuery(text);
         if (q.names.empty()) { print("[주소] 법정동 이름을 함께 적으세요 (예: 풍덕천동 1234-5 3층)"); return; }
@@ -2845,6 +2867,137 @@ namespace {
                withCommas(static_cast<double>(c.people)) + "명";
     }
 
+    // ⑤ 비교 체크 — 없어진 후보지는 빼고, 처음 보는 후보지는 체크가 3곳보다 적으면 넣는다(점수 차례로)
+    // 체크는 후보지 목록 파일에 "compare" 로 남긴다(다시 켜도 그대로). 아직 정하지 않은 후보지(새로 저장한 곳)는 점수 차례로 3곳까지 체크
+    void syncCompare(const std::vector<mj::Value>& cands, const std::vector<site::Ranked>& ranked) {
+        g_ui.cmp.clear();
+        std::vector<std::string> undecided;
+        for (const auto& r : ranked) {
+            const auto& c = cands[r.index];
+            if (const mj::Value* f = c.get("compare")) { if (f->b) g_ui.cmp.insert(c.str("letter")); }
+            else undecided.push_back(c.str("letter"));
+        }
+        if (undecided.empty()) return;
+        std::map<std::string, bool> decide;
+        for (const auto& L : undecided) {
+            decide[L] = g_ui.cmp.size() < 3;
+            if (decide[L]) g_ui.cmp.insert(L);
+        }
+        setCompareFlags([&](const std::string& L, bool cur, bool has) { auto it = decide.find(L); return it != decide.end() ? it->second : (has && cur); });
+    }
+
+    // 목록 파일의 비교 체크를 바꿔 저장 — want(글자, 지금 값, 정해져 있나) → 새 값
+    void setCompareFlags(const std::function<bool(const std::string&, bool, bool)>& want) {
+        std::vector<mj::Value> reg;
+        std::string e;
+        if (!site::loadCandidates(reg, &e)) return;
+        for (auto& c : reg) {
+            const mj::Value* f = c.get("compare");
+            c.set("compare", mj::Value::flag(want(c.str("letter"), f && f->b, f != nullptr)));
+        }
+        if (!site::saveCandidates(reg, &e)) print("[후보지] " + e);
+    }
+
+    // 순위 단추용 짧은 주소 — 앞의 시·도 · 시·군·구 낱말을 뺀다("경기도 화성시 동탄구 능동 1080-2 · 1/3층" → "능동 1080-2 · 1/3층")
+    std::string shortAddress(const mj::Value& c) {
+        const std::string full = site::addressWithFloor(c);
+        const std::size_t cut = full.find(" · ");
+        std::string head = full.substr(0, cut), tail = cut == std::string::npos ? std::string() : full.substr(cut);
+        auto endsWith = [](const std::string& w, const char* suf) {
+            const std::size_t n = std::strlen(suf);
+            return w.size() > n && w.compare(w.size() - n, n, suf) == 0;
+        };
+        std::size_t pos = 0;
+        while (true) {
+            const std::size_t sp = head.find(' ', pos);
+            if (sp == std::string::npos) break;
+            const std::string w = head.substr(pos, sp - pos);
+            if (!(endsWith(w, "도") || endsWith(w, "시") || endsWith(w, "구") || endsWith(w, "군"))) break;
+            pos = sp + 1;
+        }
+        return head.substr(pos) + tail;
+    }
+
+    // 체크한 후보지 — 점수 차례 (보고서도 이 차례)
+    std::vector<std::size_t> comparedIndices(const std::vector<mj::Value>& cands, const std::vector<site::Ranked>& ranked) {
+        std::vector<std::size_t> out;
+        for (const auto& r : ranked)
+            if (g_ui.cmp.count(cands[r.index].str("letter"))) out.push_back(r.index);
+        return out;
+    }
+
+    // ⑤ 비교 — 체크한 후보지를 요인마다 한 줄에 나란히(★ = 그 요인에서 가장 좋은 곳, ● = 지금 고른 곳)
+    // 점수는 체크한 곳끼리 다시 매긴다(요인 점수가 '후보 중 최대'에 맞춘 값이라) — 보고서도 체크한 곳만, 같은 점수
+    void addCompare(mj::Value& rows, const std::vector<mj::Value>& all, const std::vector<site::Ranked>& ranked) {
+        std::vector<mj::Value> sub;
+        for (std::size_t i : comparedIndices(all, ranked)) sub.push_back(all[i]);
+        if (sub.size() < 2) {
+            rows.a.push_back(textRow("비교: 2곳 이상 체크하면 여기에 나란히 보입니다", "muted"));
+            return;
+        }
+        const std::vector<mj::Value>& cands = sub;
+        const auto rk = site::rankCandidates(sub, g_ui.settings);
+        std::vector<const site::Ranked*> rs;
+        for (const auto& r : rk) rs.push_back(&r);
+        rows.a.push_back(textRow("비교 " + std::to_string(rs.size()) + "곳 — 점수는 체크한 곳끼리 매김 (★ 가장 좋음 · ● 지금 고른 곳)", "accent"));
+        // 값(없으면 NaN) · 큰 값이 좋은가 · 글로 쓰기
+        auto line = [&](const std::string& name, auto valueOf, bool higherBetter, auto textOf) {
+            std::vector<double> v;
+            bool any = false;
+            for (const auto* r : rs) { v.push_back(valueOf(*r)); any |= !std::isnan(v.back()); }
+            if (!any) return;
+            double best = higherBetter ? -1e300 : 1e300;
+            for (double x : v) if (!std::isnan(x)) best = higherBetter ? std::max(best, x) : std::min(best, x);
+            int nBest = 0;
+            for (double x : v) nBest += !std::isnan(x) && std::abs(x - best) < 1e-9;
+            std::string s = name + "  ";
+            for (std::size_t i = 0; i < rs.size(); ++i) {
+                const std::string L = cands[rs[i]->index].str("letter");
+                s += (i ? " · " : "") + std::string(L == g_ui.sel ? "●" : "") + L + " " + (std::isnan(v[i]) ? std::string("-") : textOf(*rs[i], v[i])) +
+                     (!std::isnan(v[i]) && nBest < static_cast<int>(rs.size()) && std::abs(v[i] - best) < 1e-9 ? "★" : "");
+            }
+            rows.a.push_back(textRow(s));
+        };
+        const double nan = std::nan("");
+        auto num = [](const site::Ranked&, double x) { return withCommas(x); };
+        line("점수", [](const site::Ranked& r) { return r.score; }, true, [](const site::Ranked&, double x) { return withCommas(x) + "점"; });
+        line("표적 고객", [](const site::Ranked& r) { return r.targetPeople; }, true, [](const site::Ranked&, double x) { return withCommas(x) + "명"; });
+        line("경쟁(표적 1천 명당)", [&](const site::Ranked& r) { return r.compCount >= 0 ? r.compPer : nan; }, false,
+             [](const site::Ranked& r, double x) {
+                 char b[32];
+                 std::snprintf(b, sizeof b, "%.1f", x);
+                 return std::string(b) + "(" + withCommas(r.compCount) + "곳)";
+             });
+        line("고객까지 걸어서", [&](const site::Ranked& r) { return r.walk > 0 ? r.walk : nan; }, false,
+             [](const site::Ranked&, double x) { return std::to_string(static_cast<int>(x + 0.5)) + "분"; });
+        line("들어가는 기구", [&](const site::Ranked& r) { return r.hall >= 0 ? static_cast<double>(r.hall) : nan; }, true,
+             [&](const site::Ranked& r, double x) {
+                 const mj::Value* st = cands[r.index].get("store");
+                 const mj::Value* h = st ? st->get("hall") : nullptr;
+                 return (h ? h->str("name") + " " : std::string()) + withCommas(x) + "대";
+             });
+        line("쓸 수 있는 넓이", [&](const site::Ranked& r) {
+                 const mj::Value* st = cands[r.index].get("store");
+                 return st && st->num("area") > 0 ? st->num("area") : nan;
+             }, true, [](const site::Ranked&, double x) { return withCommas(x) + " m²"; });
+        line("근무 인원", [&](const site::Ranked& r) { return static_cast<double>(site::peopleOf(cands[r.index])); }, true, num);
+        // 층 · 대기업은 좋고 나쁨이 없어 ★ 없이
+        std::string fl = "층  ", corp = "대기업  ";
+        bool anyCorp = false;
+        for (std::size_t i = 0; i < rs.size(); ++i) {
+            const auto& c = cands[rs[i]->index];
+            const std::string L = c.str("letter");
+            const std::string ft = site::floorTextOf(c);
+            fl += (i ? " · " : "") + L + " " + (ft.empty() ? std::string("-") : ft) + (c.get("virtual") ? "(가상 상자)" : "");
+            std::string g;
+            for (const auto& b : c.arr("bigCorps")) g += (g.empty() ? "" : "·") + b.str("group");
+            anyCorp |= !g.empty();
+            corp += (i ? " · " : "") + L + " " + (g.empty() ? std::string("없음") : g);
+        }
+        rows.a.push_back(textRow(fl, "muted"));
+        if (anyCorp) rows.a.push_back(textRow(corp, "muted"));
+    }
+
     void refreshPanel() {
         if (!g_ui.item || g_ui.drawing) return;
         g_ui.drawing = true;
@@ -2853,8 +3006,23 @@ namespace {
         auto add = [&](mj::Value v) { rows.a.push_back(std::move(v)); };
         add(textRow("주소 → 주변 고객 → 후보지 → 층 배치", "accent"));
         if (!g_status.empty()) add(textRow(g_status, busy ? "warn" : "muted"));
+        {
+            std::vector<mj::Value> reg0;
+            std::string e0;
+            const std::size_t nCand = site::loadCandidates(reg0, &e0) ? reg0.size() : 0;
+            if (g_ui.tab.empty()) g_ui.tab = nCand ? "sites" : "find";
+            auto tabBtn = [&](const char* id, const std::string& s, const char* key, bool same) {
+                mj::Value b = buttonRow(id, s, true, same);
+                if (g_ui.tab == key) b.set("on", mj::Value::flag(true));
+                add(std::move(b));
+            };
+            tabBtn("tab:find", "① 찾기·고객·배치", "find", false);
+            tabBtn("tab:store", "④ 할 가게", "store", true);
+            tabBtn("tab:sites", "⑤ 후보지 비교" + (nCand ? " (" + std::to_string(nCand) + ")" : std::string()), "sites", true);
+        }
         add(row("sep"));
 
+        if (g_ui.tab == "find") {
         add(textRow("① 주소 + 층 (예: 역삼동 737 3층, 해운대구 우동 1234 2/15층 카페)"));
         add(textRow("자료: " + (g_importing ? std::string("새 지역 푸는 중…") : g_dataSummary), g_importing ? "warn" : "muted"));
         add(fieldRow("addr", "주소 (Enter = 찾기)", g_ui.addr));
@@ -2926,8 +3094,9 @@ namespace {
             add(textRow("아는 업종: " + site::knownConceptWords(), "muted"));
             if (!g_int.summary.empty()) add(textRow(g_int.summary, "ok"));
         }
-        add(row("sep"));
+        }   // find
 
+        if (g_ui.tab == "store") {
         add(textRow("④ 할 가게 — 모든 후보지에 같이 배치 · 경쟁 가게"));
         add(fieldRow("store", "가게 (Enter = 분석)", g_ui.settings.concept));
         add(buttonRow("analyze", "모든 후보지에 배치·분석", !busy));
@@ -2957,8 +3126,9 @@ namespace {
                                                 : "주민등록 인구 자료가 없어 아래 가정 비율을 씁니다 — 공공데이터포털 15099158 csv 를 자료 폴더나 다운로드 폴더에",
                         "muted"));
         }
-        add(row("sep"));
-        add(textRow("⑤ 후보지 (점수 차례 — 누르면 그 후보지로 가서 자세히)"));
+        }   // store
+        if (g_ui.tab == "sites") {
+        add(textRow("⑤ 후보지 (점수 차례) — 체크 = 비교에 넣기 · 이름 = 그 후보지로 가서 자세히 · 장면에서 건물·배치를 눌러도 됩니다"));
         {
             std::vector<mj::Value> cands;
             std::string err;
@@ -2969,21 +3139,38 @@ namespace {
                 bool selOk = false;
                 for (const auto& r : ranked) selOk |= cands[r.index].str("letter") == g_ui.sel;
                 if (!selOk) g_ui.sel = cands[ranked.front().index].str("letter");   // 처음엔 1위
+                syncCompare(cands, ranked);
+                // 순위 — 줄마다 [비교 체크] [이름 단추]
                 int k = 0;
                 for (const auto& r : ranked) {
                     const auto& c = cands[r.index];
                     const std::string L = c.str("letter");
                     const bool on = L == g_ui.sel;
                     ++k;
-                    add(buttonRow(("pick:" + L).c_str(), std::string(on ? "● " : "") + std::to_string(k) + "위 " + L + " " + withCommas(r.score) + "점 · " +
-                                                         site::addressWithFloor(c)));
-                    if (!on) {
-                        add(textRow("   표적 " + withCommas(r.targetPeople) + "명" + (r.compCount >= 0 ? " · 경쟁 " + withCommas(r.compCount) + "곳" : std::string()) +
-                                        (r.hall >= 0 ? " · 홀 " + withCommas(r.hall) + "대" : std::string()) +
-                                        (r.walk > 0 ? " · 걸어서 " + std::to_string(static_cast<int>(r.walk + 0.5)) + "분" : std::string()),
-                                    "muted"));
-                        continue;
-                    }
+                    mj::Value ck = row("check", "비교", ("cmp:" + L).c_str());
+                    ck.set("v", mj::Value::flag(g_ui.cmp.count(L) > 0));
+                    add(std::move(ck));
+                    mj::Value b = buttonRow(("pick:" + L).c_str(), std::string(on ? "● " : "") + std::to_string(k) + "위 " + L + " " + withCommas(r.score) + "점 · " +
+                                                                    shortAddress(c), true, true);
+                    if (on) b.set("on", mj::Value::flag(true));
+                    add(std::move(b));
+                }
+                add(buttonRow("cmpAll", "전부 비교", cands.size() > 1));
+                add(buttonRow("cmpNone", "비교 비우기", !g_ui.cmp.empty(), true));
+                addCompare(rows, cands, ranked);
+                {
+                    const std::size_t nCmp = g_ui.cmp.size();   // 위에서 syncCompare 로 맞춤
+                    const bool part = nCmp >= 2 && nCmp < cands.size();
+                    add(buttonRow("report", "보고서 출력 — " + std::string(part ? "비교에 체크한 " + std::to_string(nCmp) : "전부 " + std::to_string(cands.size())) +
+                                                "곳 (PDF 로 저장하고 열기)"));
+                }
+                add(row("sep"));
+                k = 0;
+                for (const auto& r : ranked) {
+                    const auto& c = cands[r.index];
+                    const std::string L = c.str("letter");
+                    ++k;
+                    if (L != g_ui.sel) continue;
                     // 고른 후보지 — 보고서 한 장처럼
                     const site::Settings& st = g_ui.settings;
                     add(textRow("후보지 " + L + " — " + std::to_string(k) + "위 · " + withCommas(r.score) + "점", "accent"));
@@ -3071,8 +3258,8 @@ namespace {
                 slider("targetRate", "표적 비율 그 밖 %", st.targetRate * 100, 5, 60, 0);
             }
             slider("joinRate", "가입률 %", st.joinRate * 100, 0.5, 5, 1);
-            add(buttonRow("report", "보고서 출력 (PDF 로 저장하고 열기)", !cands.empty()));
         }
+        }   // sites
         if (CAD_SetPluginPanelForm(g_ui.item, mj::dump(rows).c_str()) != CAD_OK)
             std::printf("[SitePlugin] 패널을 못 그렸습니다: %s\n", lastError().c_str());
         g_ui.drawing = false;
@@ -3091,10 +3278,45 @@ namespace {
         startInterior(b, a1, label, f, floors, g_int.concept);
     }
 
+    // 장면에서 후보지 건물·가상 상자·층 배치를 누르면 패널 ⑤ 가 그 후보지를 고른다(시점은 그대로 — 패널에서 이름을 누르면 간다)
+    void selectCandidateFromScene() {
+        const int32_t n = CAD_GetSelection(nullptr, 0);
+        if (n <= 0 || n > 64) return;   // 많이 고른 건 후보지 하나를 누른 게 아니다
+        std::vector<uint32_t> sel(static_cast<std::size_t>(n));
+        CAD_GetSelection(sel.data(), static_cast<uint32_t>(n));
+        std::vector<mj::Value> reg;
+        std::string e;
+        if (!site::loadCandidates(reg, &e) || reg.empty()) return;
+        auto letterOfKey = [&](const std::string& a1) -> std::string {
+            for (const auto& c : reg) if (!a1.empty() && c.str("a1") == a1) return c.str("letter");
+            return {};
+        };
+        std::string L, data;
+        for (uint32_t id : sel) {   // 배치(바닥판·외곽선·가구)
+            mj::Value t;
+            if (tagOf(id, "interior", data) && mj::parse(data, t) && !(L = letterOfKey(t.str("a1"))).empty()) break;
+        }
+        if (L.empty()) {   // 건물 · 가상 상자
+            std::set<uint32_t> want(sel.begin(), sel.end());
+            const auto byA1 = sceneIdsByA1();   // 장면을 한 번만 훑는다
+            for (const auto& c : reg) {
+                const std::string a1 = c.str("a1");
+                std::vector<uint32_t> ids;
+                if (isVirtualKey(a1)) { if (const uint32_t m = vsiteMarker(a1)) ids.push_back(m); }
+                else if (auto it = byA1.find(a1); it != byA1.end()) ids = it->second;
+                for (uint32_t id : ids) if (want.count(id)) { L = c.str("letter"); break; }
+                if (!L.empty()) break;
+            }
+        }
+        if (L.empty() || L == g_ui.sel) return;
+        g_ui.sel = L;
+        g_ui.confirmRm.clear();
+    }
+
     void onPanelEvent(int kind, uint32_t id, void*) {
         if (kind == CAD_EVENT_SELECTION_CHANGED || kind == CAD_EVENT_COMMAND_ENDED) {
             checkOutlineEdits();   // 외곽선을 그립·pinsert·pdelete 로 고쳤으면 저장하고 다시 배치
-            if (kind == CAD_EVENT_SELECTION_CHANGED) refreshPanel();   // 대상 건물 줄
+            if (kind == CAD_EVENT_SELECTION_CHANGED) { selectCandidateFromScene(); refreshPanel(); }   // 대상 건물 줄 · 장면에서 누른 후보지
             return;
         }
         if (kind != CAD_EVENT_PLUGIN_PANEL_INPUT || id != g_ui.item) return;
@@ -3133,8 +3355,19 @@ namespace {
             else if (!g_int.a1.empty()) clearInteriorOf(g_int.building, g_int.a1, g_int.label);
         }
         else if (what == "report") writeReportTo(defaultReportPath());
+        else if (what.rfind("tab:", 0) == 0) g_ui.tab = what.substr(4);
+        else if (what.rfind("cmp:", 0) == 0) {
+            const std::string L = what.substr(4);
+            const bool on = v && v->b;
+            setCompareFlags([&](const std::string& x, bool cur, bool) { return x == L ? on : cur; });
+        }
+        else if (what == "cmpAll" || what == "cmpNone") {
+            const bool on = what == "cmpAll";
+            setCompareFlags([&](const std::string&, bool, bool) { return on; });
+        }
         else if (what.rfind("pick:", 0) == 0) {
             g_ui.sel = what.substr(5);
+            g_ui.tab = "sites";
             g_ui.confirmRm.clear();
             focusCandidate(g_ui.sel);
         }
