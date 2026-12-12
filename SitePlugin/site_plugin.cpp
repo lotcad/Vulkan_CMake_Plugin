@@ -1,6 +1,7 @@
 // SitePlugin — 상권 분석 플러그인의 첫 조각: 주소로 건물 찾기.
 //
-//   addr      주소(법정동 + 지번, 예: "풍덕천동 1234-5", "역삼동 산12")를 묻고
+//   addr      주소(법정동 + 지번, 예: "풍덕천동 1234-5", "역삼동 산12")를 묻고 — 층·컨셉도 함께 적을 수 있다
+//             ("역삼동 737 3층", 매물식 "2/15층"·"중/15층", 층 뒤의 말 = 컨셉 → 그 층 표시 또는 바로 배치)
 //             ① 지금 장면에 SHP 건물이 있으면 그 속성(확장 데이터 "SHP")에서 찾는다
 //             ② 없으면 자료 폴더의 건물통합정보 .dbf 를 작업 스레드에서 훑고(shp_search),
 //                그 건물 자리를 중심으로 엔진 열기(open "x.shp" x,y 반경)를 부른 뒤 다시 ① 로 찾는다
@@ -255,6 +256,10 @@ namespace {
     }
 
     // 고르고 비스듬히 다가가기. 열기가 걸어 둔 "전체 보기" 뒤에 들어가므로 이쪽이 이긴다(엔진 명령 큐는 차례대로).
+    // 주소와 함께 적은 층(·컨셉) — 건물을 고른 뒤 그 층으로(아래 층 배치 쪽 goToFloor)
+    struct PendingFloor { int floor = 0; bool basement = false; int total = 0; std::string word, concept; } g_pendingFloor;
+    void goToFloor(const PendingFloor& pf);
+
     void selectAndFocus(const std::vector<uint32_t>& ids, const std::string& label) {
         if (CAD_SetSelection(ids.data(), static_cast<uint32_t>(ids.size()), CAD_SELECT_REPLACE) != CAD_OK) {
             print("[주소] 고르기 실패: " + lastError());
@@ -264,6 +269,9 @@ namespace {
         CAD_FocusSelected();
         print("[주소] " + label);
         CAD_ShowMessage(label.c_str(), 5.0);
+        const PendingFloor pf = g_pendingFloor;
+        g_pendingFloor = PendingFloor{};
+        if (pf.floor > 0 || !pf.word.empty()) goToFloor(pf);
     }
 
     // 파일에서 찾은 필지 — 그 둘레를 열고 장면에서 다시 찾는다
@@ -289,7 +297,7 @@ namespace {
     }
 
     void gotChoiceNumber(const CAD_EdInputResult* r, void*) {
-        if (r->status == CAD_ED_RESULT_CANCEL) { g_choices.clear(); return; }
+        if (r->status == CAD_ED_RESULT_CANCEL) { g_choices.clear(); g_pendingFloor = PendingFloor{}; return; }
         const int k = static_cast<int>(r->value);   // 빈 Enter = 기본 1
         if (k < 1 || k > static_cast<int>(g_choices.size())) {
             print("[주소] 1~" + std::to_string(g_choices.size()) + " 중에서 고르세요");
@@ -1232,6 +1240,112 @@ namespace {
         if (CAD_EdGetInteger(prompt.c_str(), &o) != CAD_OK) print("[층 배치] 물을 수 없습니다: " + lastError());
     }
 
+    // 층 표시 — 그 층 바닥·천장 높이에 건물 윤곽선 + "N층" 글(도면층 인테리어(가상), 딱지 interior → interiorclear 로 지워진다)
+    void markFloor(uint32_t building, const std::string& a1, const std::string& label, int floor, int floors,
+                   const site::BuildingShape& shape) {
+        bool exists = false;
+        if (CAD_ObjectExists(building, &exists) != CAD_OK || !exists) return;
+        CAD_GeVec3 mn{}, mx{};
+        if (CAD_EntityGetExtents(building, &mn, &mx) != CAD_OK) return;
+        const double bw = shape.box[2] - shape.box[0], bh = shape.box[3] - shape.box[1];
+        const double sx = bw > 0.1 ? (mx.x - mn.x) / bw : 1000.0, sy = bh > 0.1 ? (mx.y - mn.y) / bh : 1000.0;
+        auto scene = [&](double x, double y, double z) { return CAD_GeVec3{mn.x + (x - shape.box[0]) * sx, mn.y + (y - shape.box[1]) * sy, z}; };
+        const double height = mx.z - mn.z;
+        const double floorH = height > 1000.0 ? height / floors : kDefaultFloorMm;
+        const double z0 = mn.z + (floor - 1) * floorH, z1 = z0 + floorH;
+        double prevOpacity = -1;
+        removeInterior(a1, floor, &prevOpacity);
+        if (prevOpacity < 0) {
+            double now = 1.0;
+            prevOpacity = CAD_GetObjectOpacity(building, &now) == CAD_OK ? now : 1.0;
+            if (interiorLeft(a1)) prevOpacity = 1.0;
+        }
+        const uint32_t layer = interiorLayer();
+        std::vector<uint32_t> made;
+        auto tagged = [&](uint32_t id, bool first) {
+            CAD_SetColor(id, CAD_Color{0.95, 0.35, 0.10});
+            if (layer) CAD_SetObjectLayer(id, layer);
+            mj::Value t = mj::Value::object();
+            t.set("a1", mj::Value::of(a1));
+            t.set("floor", mj::Value::of(static_cast<double>(floor)));
+            t.set("marker", mj::Value::flag(true));
+            if (first) { t.set("label", mj::Value::of(label)); t.set("prevOpacity", mj::Value::of(prevOpacity)); }
+            CAD_SetPluginTag(id, kOwner, "interior", mj::dump(t).c_str());
+            made.push_back(id);
+        };
+        for (double z : {z0 + 30.0, z1 - 30.0}) {
+            for (const auto& ring : shape.rings) {
+                std::vector<CAD_GeVec3> pts;
+                for (const auto& p : ring) pts.push_back(scene(p.first, p.second, z));
+                uint32_t id = 0;
+                if (pts.size() >= 3 && CAD_CreatePolyline(pts.data(), static_cast<uint32_t>(pts.size()), true, nullptr, &id) == CAD_OK)
+                    tagged(id, made.empty());
+            }
+        }
+        const double textH = std::clamp(std::min(mx.x - mn.x, mx.y - mn.y) * 0.08, 800.0, 4000.0);
+        uint32_t tid = 0;
+        if (CAD_CreateText(CAD_GeVec3{mn.x, mn.y - textH * 1.6, z0 + 30.0}, (std::to_string(floor) + "층").c_str(), textH, nullptr, &tid) == CAD_OK)
+            tagged(tid, made.empty());
+        if (prevOpacity > 0.3) CAD_SetObjectOpacity(building, 0.25);
+        if (!made.empty()) {
+            CAD_SetSelection(made.data(), 1, CAD_SELECT_REPLACE);
+            CAD_SetView(CAD_VIEW_ISOMETRIC);
+            CAD_FocusSelected();
+        }
+        char fh[96];
+        std::snprintf(fh, sizeof fh, "바닥 높이 %.1f m · 층높이 %.1f m", (z0 - mn.z) / 1000.0, floorH / 1000.0);
+        print("[층] " + label + " · " + std::to_string(floor) + "/" + std::to_string(floors) + "층 표시(" + fh + ")\n  컨셉을 적으면(패널 ③ 또는 interior) 이 층에 가구를 놓습니다");
+        CAD_ShowMessage((std::to_string(floor) + "층").c_str(), 4.0);
+        refreshPanel();
+    }
+
+    void goToFloor(const PendingFloor& pf) {
+        uint32_t building = 0;
+        std::string a1, label;
+        int floors = 1;
+        if (!interiorTarget(building, a1, label, floors)) { print("[층] 고른 건물의 속성(A1)을 못 읽었습니다"); return; }
+        if (!pf.word.empty()) {
+            const int f = pf.word == "\xEC\xA0\x80" ? 1 : pf.word == "\xEA\xB3\xA0" ? floors : std::max(1, (floors + 1) / 2);
+            print("[층] 매물이 층을 '" + pf.word + "'으로만 적었습니다 — 건물 " + std::to_string(floors) + "층 중 " + std::to_string(f) +
+                  "층으로 가정합니다. 정확한 층을 알면 \"… " + std::to_string(f) + "층\"처럼 적으세요");
+            PendingFloor exact = pf;
+            exact.word.clear();
+            exact.floor = f;
+            goToFloor(exact);
+            return;
+        }
+        if (pf.basement) {
+            print("[층] 지하 " + std::to_string(pf.floor) + "층 — 건물 자료에 지하 윤곽·높이가 없어 아직 표시·배치를 못 합니다(지상층만)");
+            return;
+        }
+        if (pf.total > 0 && pf.total != floors)
+            print("  (적은 총층 " + std::to_string(pf.total) + "층 ≠ 건물 자료 지상 " + std::to_string(floors) + "층 — 매물 표기나 같은 필지의 다른 동일 수 있습니다)");
+        if (pf.floor > floors) {
+            print("[층] " + std::to_string(pf.floor) + "층은 없습니다 — " + label + " · 지상 " + std::to_string(floors) + "층까지(건물 자료 A26)");
+            return;
+        }
+        if (g_busy) { print("[층] " + busyText()); return; }
+        g_ui.floorText = std::to_string(pf.floor);
+        g_int.building = building;
+        g_int.a1 = a1;
+        g_int.label = label;
+        g_int.floors = floors;
+        g_int.floor = pf.floor;
+        if (!pf.concept.empty()) { startInterior(building, a1, label, pf.floor, floors, pf.concept); return; }
+        auto files = dataFiles("[층]");
+        if (files.empty()) return;
+        const int floor = pf.floor;
+        runInBackground([files = std::move(files), building, a1, label, floor, floors]() -> Finish {
+            auto shape = std::make_shared<site::BuildingShape>();
+            auto err = std::make_shared<std::string>();
+            const bool ok = site::readBuildingShape(files, a1, *shape, &g_cancel, err.get());
+            return [=] {
+                if (!ok) { print("[층] 윤곽을 못 읽었습니다: " + *err); return; }
+                markFloor(building, a1, label, floor, floors, *shape);
+            };
+        });
+    }
+
     void clearInteriorOf(uint32_t building, const std::string& a1, const std::string& label) {
         double prev = -1;
         const int n = removeInterior(a1, 0, &prev);
@@ -1254,7 +1368,8 @@ namespace {
     void startAddress(const std::string& text) {
         if (g_busy) { print("[주소] " + busyText()); return; }
         const site::AddressQuery q = site::parseAddressQuery(text);
-        if (q.names.empty()) { print("[주소] 법정동 이름을 함께 적으세요 (예: 풍덕천동 1234-5)"); return; }
+        if (q.names.empty()) { print("[주소] 법정동 이름을 함께 적으세요 (예: 풍덕천동 1234-5 3층)"); return; }
+        g_pendingFloor = PendingFloor{q.floor, q.basement, q.totalFloors, q.floorWord, q.concept};
         auto inScene = findInScene(q);
         if (!inScene.empty()) { offerChoices(std::move(inScene), false); return; }
         startFileSearch(q);
@@ -1271,7 +1386,7 @@ namespace {
         o.size = sizeof o;
         o.flags = CAD_ED_ALLOW_SPACES;
         o.onDone = &gotAddress;
-        if (CAD_EdGetString("주소 (법정동 지번 — 예: 풍덕천동 1234-5):", &o) != CAD_OK)
+        if (CAD_EdGetString("주소 [층] [컨셉] (예: 풍덕천동 1234-5 3층 · 역삼동 737 2/20층 필라테스):", &o) != CAD_OK)
             print("[주소] 물을 수 없습니다: " + lastError());
     }
 
@@ -1354,7 +1469,7 @@ namespace {
         if (!g_status.empty()) add(textRow(g_status, busy ? "warn" : "muted"));
         add(row("sep"));
 
-        add(textRow("① 주소 (법정동 지번 — 예: 역삼동 737, 다른 시도는 시·군부터)"));
+        add(textRow("① 주소 + 층 (예: 역삼동 737 3층, 해운대구 우동 1234 2/15층 카페)"));
         add(textRow("자료: " + (g_importing ? std::string("새 지역 푸는 중…") : g_dataSummary), g_importing ? "warn" : "muted"));
         add(fieldRow("addr", "주소 (Enter = 찾기)", g_ui.addr));
         add(buttonRow("find", "찾기", !busy && !g_ui.addr.empty()));

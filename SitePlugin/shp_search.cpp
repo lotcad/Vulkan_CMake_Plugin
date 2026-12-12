@@ -100,10 +100,53 @@ std::string cp949ToUtf8(const std::string& s) { return convert(s, "CP949", "UTF-
 #endif
 
 // ── 묻는 말 ──────────────────────────────────────────────────────────────────
+namespace {
+    bool allDigits(const std::string& t) {
+        return !t.empty() && std::all_of(t.begin(), t.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); });
+    }
+    void replaceAll(std::string& s, const std::string& a, const std::string& b) {
+        for (std::size_t p = s.find(a); p != std::string::npos; p = s.find(a, p + b.size())) s.replace(p, a.size(), b);
+    }
+
+    // 낱말 하나가 층이면 q 에 담고 true — "3층" "3/20층" "3층/20층" "지하1층" "B1" "B1층" "3F" "중/15층" "고층"
+    bool parseFloorToken(const std::string& tok, AddressQuery& q) {
+        static const std::string kFloor = "\xEC\xB8\xB5";             // 층
+        static const std::string kUnder = "\xEC\xA7\x80\xED\x95\x98"; // 지하
+        static const char* kLevels[] = {"\xEC\xA0\x80", "\xEC\xA4\x91", "\xEA\xB3\xA0"};   // 저 · 중 · 고
+        std::string t = tok;
+        const bool hasFloor = t.find(kFloor) != std::string::npos;
+        replaceAll(t, kFloor, "");
+        bool upperF = false;
+        if (!hasFloor && t.size() >= 2 && (t.back() == 'F' || t.back() == 'f') && allDigits(t.substr(0, t.size() - 1))) { t.pop_back(); upperF = true; }
+        bool basement = false;
+        if (t.rfind(kUnder, 0) == 0) { t = t.substr(kUnder.size()); basement = true; }
+        else if (!t.empty() && (t[0] == 'B' || t[0] == 'b') && allDigits(t.substr(1))) { t = t.substr(1); basement = true; }
+        std::string a = t, b;
+        const auto slash = t.find('/');
+        if (slash != std::string::npos) { a = t.substr(0, slash); b = t.substr(slash + 1); }
+        if (!b.empty() && !allDigits(b)) return false;
+        std::string level;
+        for (const char* l : kLevels) if (a == l) level = l;
+        if (level.empty() && !allDigits(a)) return false;
+        // 층 표시 없이 숫자만이면(3/20 · B1 · 3F 말고는) 지번일 수 있다
+        if (!hasFloor && !upperF && !basement && slash == std::string::npos) return false;
+        if (!hasFloor && level.empty() && slash != std::string::npos && b.empty()) return false;
+        q.floorWord = level;
+        q.floor = level.empty() ? std::atoi(a.c_str()) : 0;
+        q.basement = basement;
+        q.totalFloors = b.empty() ? 0 : std::atoi(b.c_str());
+        return q.floor > 0 || !level.empty();
+    }
+}  // namespace
+
 AddressQuery parseAddressQuery(const std::string& utf8) {
     AddressQuery q;
     std::string s = utf8;
     for (char& c : s) if (c == ',' || c == '\t') c = ' ';
+    // "3 층" → "3층", "지하 1층" → "지하1층", "3 / 20층" → "3/20층"
+    replaceAll(s, " \xEC\xB8\xB5", "\xEC\xB8\xB5");
+    replaceAll(s, "\xEC\xA7\x80\xED\x95\x98 ", "\xEC\xA7\x80\xED\x95\x98");
+    replaceAll(s, " / ", "/");
     std::vector<std::string> tok;
     {
         std::string t;
@@ -115,7 +158,13 @@ AddressQuery parseAddressQuery(const std::string& utf8) {
     }
     static const char* kSan = "\xEC\x82\xB0";           // 산
     static const char* kBeonji = "\xEB\xB2\x88\xEC\xA7\x80";   // 번지
+    bool afterFloor = false;
     for (std::string t : tok) {
+        if (afterFloor) { q.concept += (q.concept.empty() ? "" : " ") + t; continue; }
+        if (q.floor == 0 && q.floorWord.empty() && parseFloorToken(t, q)) {
+            afterFloor = !q.names.empty() || !q.jibun.empty();   // "3층 역삼동 737" 처럼 층이 앞이면 뒤는 주소
+            continue;
+        }
         if (t == kSan) { q.san = true; continue; }
         if (endsWith(t, kBeonji)) t.resize(t.size() - std::strlen(kBeonji));
         std::string num = t;

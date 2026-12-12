@@ -17,10 +17,17 @@
 namespace site {
 
 // "용인시 풍덕천동 1234-5", "역삼동 산12", "청운동 1번지" → 이름 낱말들 + 지번
+// 층도 함께: "역삼동 737 3층", "3/20층"(매물의 해당층/총층), "3층/20층", "지하1층", "B1", "3F", "중/15층"
+// 층 뒤의 말은 인테리어 컨셉: "풍덕천동 9-1 2층 필라테스 리포머 6대 + 상담"
 struct AddressQuery {
     std::vector<std::string> names;   // UTF-8 — 전부 A4 안에 있어야 한다(지번이 없으면 A4·A24·A25 어디든)
     std::string jibun;                // "1234-5" — 비면 지번 없이 이름만
     bool san = false;                 // 산 지번
+    int floor = 0;                    // 0 = 층을 안 적음
+    bool basement = false;            // 지하 floor 층
+    int totalFloors = 0;              // "3/20층" 의 20 (매물에 적힌 총층 — 건물 자료와 맞춰 본다)
+    std::string floorWord;            // "저"·"중"·"고" — 매물이 층을 가렸을 때
+    std::string concept;              // 층 뒤의 말
 };
 AddressQuery parseAddressQuery(const std::string& utf8);
 
