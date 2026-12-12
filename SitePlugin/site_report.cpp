@@ -569,8 +569,19 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
             w.right(kR, w.y, 8.5, "거리(m) · 층", kSub);
             w.y += 6;
             d.line(kL, w.y, kR, w.y, 0.4, kRule);
+            // 가까운 순 표본이라 쪽 끝에서 몇 줄만 넘치면 새 쪽(거의 빈 쪽)을 만들지 않고 이 쪽에 들어가는 만큼만 — 줄인 곳 수는 적는다
+            const auto& nearest = comp->arr("nearest");
+            int fits = 0;
+            for (double yy = w.y; yy + 16 <= kBottom; yy += 15) ++fits;
+            size_t show = nearest.size();
+            if (static_cast<int>(show) > fits && fits >= 4) show = static_cast<size_t>(fits - 1);   // 한 줄은 '… 더' 자리
             int m = 0;
-            for (const auto& cp : comp->arr("nearest")) {
+            for (const auto& cp : nearest) {
+                if (static_cast<size_t>(m) >= show) {
+                    w.y += 15;
+                    d.text(xKind, w.y, 8.5, "… 가까운 순 " + std::to_string(nearest.size() - show) + "곳 더 (지면이 모자라 줄임)", kSub);
+                    break;
+                }
                 w.need(16);
                 w.y += 15;
                 d.text(xNo, w.y, 9, std::to_string(++m), kSub);
