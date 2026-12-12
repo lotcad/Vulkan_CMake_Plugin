@@ -10,6 +10,7 @@
 //             연면적 순 목록 → 번호로 고르면 후보지 A·B·C 딱지(type site)로 그 건물에 붙인다(.lot 에 남음).
 //             추정 인원 = 연면적 ÷ 15 m²(가정). 장면에 보이는 고객 건물은 강조(보기 상태 — 저장 안 됨).
 //   sites · siterm · sitereport  후보지 목록(모든 탭 공통 ~/.lotcad/site_candidates.json) · 빼기 · 비교 보고서 PDF(만든 뒤 기본 앱으로 연다)
+//   siteoutline  배치 외곽선 고치기 — 하늘색 외곽선을 그립으로 끌고 선택을 풀면 그 모양으로 다시 배치(R = 원래 윤곽)
 //   sitego    후보지로 가기 — "A" = 그 건물로 가서 그 층 배치를 보이고 패널 ⑤ 에 자세히, "A 3" = 3층으로 바꿔 다시 배치·분석
 //             (패널 ⑤: 순위 줄을 누르면 같은 일 + 보고서 한 장처럼 자세히 · 층 단추 · 고객 체크(끄면 셈에서 뺌) · 목록에서 빼기)
 //   건물 자료에 없는 주소(새 건물): 상가정보에서 그 주소 가게들의 자리를 찾아 가상 상자(전용면적 크기, 주소 뒤 "85㎡"·"30평")를 세우고 후보지로 쓴다
@@ -1317,6 +1318,85 @@ namespace {
         return 0;
     }
 
+    // ── 고친 외곽선(사용자가 그립으로 보정한 그 층 매장 윤곽) — ~/.lotcad/site_outlines.json, 키 "<A1>#<층>", 파일 좌표 m ──
+    using Ring = std::vector<std::pair<double, double>>;
+    std::string outlinesPath() { return (std::filesystem::u8path(site::candidatesPath()).parent_path() / "site_outlines.json").u8string(); }
+    mj::Value loadOutlines() {
+        std::ifstream in(std::filesystem::u8path(outlinesPath()), std::ios::binary);
+        mj::Value root;
+        if (in) {
+            const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            if (!mj::parse(text, root) || root.kind != mj::Value::Object) root = mj::Value::object();
+        } else root = mj::Value::object();
+        if (!root.get("outlines")) root.set("outlines", mj::Value::object());
+        return root;
+    }
+    std::string outlineKey(const std::string& a1, int floor) { return a1 + "#" + std::to_string(floor); }
+    bool loadOutline(const std::string& a1, int floor, Ring& out) {
+        out.clear();
+        const mj::Value root = loadOutlines();
+        const mj::Value* o = root.get("outlines");
+        const mj::Value* r = o ? o->get(outlineKey(a1, floor)) : nullptr;
+        if (!r || r->kind != mj::Value::Array) return false;
+        for (const auto& pt : r->a)
+            if (pt.kind == mj::Value::Array && pt.a.size() >= 2) out.emplace_back(pt.a[0].n, pt.a[1].n);
+        return out.size() >= 3;
+    }
+    bool saveOutline(const std::string& a1, int floor, const Ring* ring) {   // ring NULL = 지우기(원래 건물 윤곽으로)
+        mj::Value root = loadOutlines();
+        mj::Value outs = *root.get("outlines");
+        if (ring) {
+            mj::Value arr = mj::Value::array();
+            for (const auto& [x, y] : *ring) {
+                mj::Value pt = mj::Value::array();
+                pt.a = {mj::Value::of(std::round(x * 1000) / 1000), mj::Value::of(std::round(y * 1000) / 1000)};
+                arr.a.push_back(std::move(pt));
+            }
+            outs.set(outlineKey(a1, floor), std::move(arr));
+        } else outs.erase(outlineKey(a1, floor));
+        root.set("version", mj::Value::of(1.0));
+        root.set("outlines", std::move(outs));
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::u8path(outlinesPath()).parent_path(), ec);
+        std::ofstream f(std::filesystem::u8path(outlinesPath()), std::ios::binary | std::ios::trunc);
+        const std::string text = mj::dump(root, 1);
+        return static_cast<bool>(f.write(text.data(), static_cast<std::streamsize>(text.size())));
+    }
+    double ringArea(const Ring& r) {
+        double a = 0;
+        for (std::size_t i = 0; i < r.size(); ++i) {
+            const auto& p = r[i];
+            const auto& q = r[(i + 1) % r.size()];
+            a += p.first * q.second - q.first * p.second;
+        }
+        return std::abs(a) / 2;
+    }
+    // 그 건물·층의 고칠 수 있는 외곽선(폴리선)
+    std::vector<uint32_t> outlineIds(const std::string& a1, int floor) {
+        std::vector<uint32_t> out;
+        std::string data;
+        for (uint32_t id : allObjectIds()) {
+            if (!tagOf(id, "interior", data)) continue;
+            mj::Value t;
+            if (mj::parse(data, t) && t.get("outline") && t.str("a1") == a1 && static_cast<int>(t.num("floor")) == floor) out.push_back(id);
+        }
+        return out;
+    }
+    std::vector<uint32_t> g_hlOutline;   // 강조 중인 외곽선
+    std::string g_hlKey;                 // 그 외곽의 "<A1>#<층>" — 다시 배치해도 새 외곽선을 이어서 강조·선택
+    bool g_olRelayout = false;           // 외곽을 고쳐 다시 놓는 중 — 보기(시점)를 바꾸지 않는다
+    void highlightOutline(const std::vector<uint32_t>& ids, const std::string& key) {
+        std::vector<uint32_t> alive;
+        for (uint32_t id : g_hlOutline) {
+            bool ex = false;
+            if (CAD_ObjectExists(id, &ex) == CAD_OK && ex) alive.push_back(id);
+        }
+        if (!alive.empty()) CAD_SetHighlight(alive.data(), static_cast<uint32_t>(alive.size()), false);
+        g_hlOutline = ids;
+        g_hlKey = key;
+        if (!ids.empty()) CAD_SetHighlight(ids.data(), static_cast<uint32_t>(ids.size()), true);
+    }
+
     // 그 건물(a1)의 배치 객체 지우기 — floor 0 = 모든 층. 지운 수, 바닥판에 적어 둔 건물의 원래 불투명도
     int removeInterior(const std::string& a1, int floor, double* prevOpacity) {
         int removed = 0;
@@ -1408,13 +1488,27 @@ namespace {
             }
             finish(id, b.color, "", tag);
         }
-        // 윤곽선(그 층 높이) · 글
+        // 윤곽선(그 층 높이) — 고칠 수 있는 외곽선: 그립으로 끌고(점 넣기 pinsert · 빼기 pdelete) 선택을 풀면 그 모양으로 다시 배치.
+        // 딱지에 장면 ↔ 파일 좌표 짝(map)과 지금 점(pts)을 남겨, 바뀐 것을 알아보고 파일 좌표로 되돌린다.
+        Ring saved;
+        const bool corrected = loadOutline(a1, floor, saved);
+        std::vector<uint32_t> outlineMade;
         for (const auto& ring : fp.ringsLocal) {
             std::vector<CAD_GeVec3> pts;
             for (const auto& p : ring) pts.push_back(scene(p.first, p.second, baseZ + 30.0));
             uint32_t id = 0;
-            if (pts.size() >= 3 && CAD_CreatePolyline(pts.data(), static_cast<uint32_t>(pts.size()), true, nullptr, &id) == CAD_OK)
-                finish(id, {0.15, 0.35, 0.75}, "", smallText);
+            if (pts.size() < 3 || CAD_CreatePolyline(pts.data(), static_cast<uint32_t>(pts.size()), true, nullptr, &id) != CAD_OK) continue;
+            mj::Value t = small;
+            t.set("outline", mj::Value::flag(true));
+            t.set("corrected", mj::Value::flag(corrected));
+            mj::Value map = mj::Value::array();
+            map.a = {mj::Value::of(mn.x), mj::Value::of(mn.y), mj::Value::of(sx), mj::Value::of(sy), mj::Value::of(shape.box[0]), mj::Value::of(shape.box[1])};
+            t.set("map", std::move(map));
+            mj::Value pv = mj::Value::array();
+            for (const auto& q : pts) { pv.a.push_back(mj::Value::of(q.x)); pv.a.push_back(mj::Value::of(q.y)); }
+            t.set("pts", std::move(pv));
+            finish(id, corrected ? site::Rgb3{0.95, 0.45, 0.1} : site::Rgb3{0.1, 0.75, 0.95}, "", mj::dump(t));
+            outlineMade.push_back(id);
         }
         std::vector<site::PlanText> texts = fp.texts;
         texts.push_back({std::to_string(floor) + "층 · " + prog.concept + " — 가상 배치(실제 도면 아님)", fp.u0, fp.v0 - 1.2, 0.6});
@@ -1424,11 +1518,17 @@ namespace {
                 finish(id, {0.10, 0.12, 0.35}, "", smallText);
         }
         if (prevOpacity > 0.3) CAD_SetObjectOpacity(building, 0.25);
-        if (!made.empty()) {   // 바닥판 하나만 고른다(전부 고르면 손잡이가 가구를 덮는다) — 다시 interior 하면 이 딱지로 건물을 찾는다
+        const bool editing = !outlineMade.empty() && g_hlKey == outlineKey(a1, floor);
+        if (editing) {   // 외곽을 보는·고치는 중 — 외곽선을 강조하고 골라 둔다(바로 그립). 고친 뒤 다시 놓을 땐 보기를 그대로
+            highlightOutline(outlineMade, g_hlKey);
+            CAD_SetSelection(outlineMade.data(), static_cast<uint32_t>(outlineMade.size()), CAD_SELECT_REPLACE);
+            if (!g_olRelayout) { CAD_SetView(CAD_VIEW_ISOMETRIC); CAD_FocusSelected(); }
+        } else if (!made.empty()) {   // 바닥판 하나만 고른다(전부 고르면 손잡이가 가구를 덮는다) — 다시 interior 하면 이 딱지로 건물을 찾는다
             CAD_SetSelection(made.data(), 1, CAD_SELECT_REPLACE);
             CAD_SetView(CAD_VIEW_ISOMETRIC);
             CAD_FocusSelected();
         }
+        g_olRelayout = false;
         g_int.summary = std::to_string(floor) + "층 · " + fp.summary;
         g_siteFloors[a1] = FloorInfo{floor, floors, prog.concept, fp.summary};
         updateCandidateFloor(a1, building);
@@ -1523,10 +1623,13 @@ namespace {
         g_int.concept = concept;
         g_ui.floorText = std::to_string(floor);
         print("[층 배치] " + label + " " + std::to_string(floor) + "층 윤곽을 읽는 중…");
-        runInBackground([files = std::move(files), building, a1, label, floor, floors, p = *read, virt, vshape]() -> Finish {
+        Ring outline;
+        loadOutline(a1, floor, outline);   // 사용자가 고친 외곽이 있으면 그 모양으로
+        runInBackground([files = std::move(files), building, a1, label, floor, floors, p = *read, virt, vshape, outline]() -> Finish {
             auto shape = std::make_shared<site::BuildingShape>(vshape);
             auto err = std::make_shared<std::string>();
             const bool ok = virt || site::readBuildingShape(files, a1, *shape, &g_cancel, err.get());
+            if (ok && outline.size() >= 3) shape->rings = {outline};
             auto prog = std::make_shared<site::InteriorProgram>(p);
             auto fp = std::make_shared<site::FloorPlan>();
             if (ok) *fp = site::layoutFloor(shape->rings, *prog);
@@ -1722,6 +1825,7 @@ namespace {
         double cx = 0, cy = 0, radius = 500;
         bool virt = false;              // 건물 자료에 없는 건물 — 가상 상자 윤곽
         site::BuildingShape vshape;
+        Ring outline;                   // 사용자가 고친 그 층 외곽(없으면 비움)
     };
     struct AnalysisOut { bool shapeOk = false; site::BuildingShape shape; site::FloorPlan fp; site::Competition comp; std::string err; };
     bool g_shopImportTried = false;
@@ -1888,6 +1992,7 @@ namespace {
                 if (!vs.sido.empty()) it.sido = vs.sido;
                 if (it.floors <= 0) it.floors = vs.floors;
             }
+            loadOutline(it.a1, it.floor, it.outline);
             if (!it.a1.empty()) items.push_back(std::move(it));
         }
         if (!quiet || items.size() > 0)
@@ -1899,6 +2004,7 @@ namespace {
                 auto& o = (*outs)[i];
                 if (items[i].virt) { o.shape = items[i].vshape; o.shapeOk = true; }
                 else o.shapeOk = site::readBuildingShape(files, items[i].a1, o.shape, &g_cancel, &o.err);
+                if (o.shapeOk && items[i].outline.size() >= 3) o.shape.rings = {items[i].outline};
                 if (o.shapeOk) o.fp = site::layoutFloor(o.shape.rings, prog);
                 if (!classes.empty() && !shops.empty() && items[i].cx != 0)
                     o.comp = site::countCompetitors(site::shopFilesFor(shops, items[i].sido.empty() ? "11" : items[i].sido), classes, items[i].cx,
@@ -2318,12 +2424,17 @@ namespace {
             site::saveCandidates(reg, &e);
         }
         const uint32_t plate = floor > 0 ? interiorPlate(a1, floor) : 0;
-        if (plate) CAD_SetSelection(&plate, 1, CAD_SELECT_REPLACE);
+        const auto ol = floor > 0 ? outlineIds(a1, floor) : std::vector<uint32_t>{};
+        if (!ol.empty()) {   // 외곽선을 골라 두면 바로 그립으로 고칠 수 있다
+            highlightOutline(ol, outlineKey(a1, floor));
+            CAD_SetSelection(ol.data(), static_cast<uint32_t>(ol.size()), CAD_SELECT_REPLACE);
+        } else if (plate) CAD_SetSelection(&plate, 1, CAD_SELECT_REPLACE);
         else CAD_SetSelection(ids.data(), static_cast<uint32_t>(ids.size()), CAD_SELECT_REPLACE);
         CAD_SetView(CAD_VIEW_ISOMETRIC);
         CAD_FocusSelected();
         print("[후보지] " + letter + " — " + site::addressWithFloor(c));
         if (plate || floor <= 0 || floor > std::max(1, floors)) return;
+        g_hlKey = outlineKey(a1, floor);   // 배치가 놓이면 그 외곽선을 강조·선택(그립)
         const mj::Value* store = c.get("store");
         if (store) startInterior(ids.front(), a1, label, floor, std::max(1, floors), store->str("concept", g_ui.settings.concept));
         else goToFloor(PendingFloor{floor, false, 0, {}, {}});
@@ -2373,6 +2484,123 @@ namespace {
         }
         std::string e;
         if (!site::saveCandidates(reg, &e)) print("[후보지] " + e);
+    }
+
+    // ── 외곽선 보정 — 배치의 하늘색 외곽선을 그립으로 고치면(점 넣기 pinsert · 빼기 pdelete) 선택을 풀 때 그 모양을 저장하고 다시 배치 ──
+    void relayoutOutline(const std::string& a1, int floor) {
+        std::vector<mj::Value> reg;
+        std::string e;
+        if (site::loadCandidates(reg, &e))
+            for (const auto& c : reg)
+                if (c.str("a1") == a1 && std::max(1, static_cast<int>(c.num("floor", 1))) == floor) { startAnalysis(true); return; }   // 후보지면 점수(규모)까지
+        const uint32_t plate = interiorPlate(a1, floor);
+        std::string data, label, concept = g_ui.settings.concept;
+        mj::Value t;
+        if (plate && tagOf(plate, "interior", data) && mj::parse(data, t)) {
+            label = t.str("label");
+            if (const mj::Value* pg = t.get("program")) concept = pg->str("concept", concept);
+        }
+        const auto ids = sceneIdsOfKey(a1);
+        if (ids.empty()) { print("[외곽] 건물이 장면에 없어 다시 배치하지 못했습니다"); return; }
+        startInterior(ids.front(), a1, label.empty() ? a1 : label, floor, std::max(1, floorsOf(ids.front())), concept);
+    }
+
+    void checkOutlineEdits() {
+        if (g_busy) return;
+        std::string data;
+        for (uint32_t id : allObjectIds()) {
+            if (!tagOf(id, "interior", data)) continue;
+            mj::Value t;
+            if (!mj::parse(data, t) || !t.get("outline")) continue;
+            const int32_t n = CAD_GetPolylinePoints(id, nullptr, 0, nullptr);
+            if (n < 3) continue;
+            std::vector<CAD_GeVec3> p(static_cast<std::size_t>(n));
+            bool closed = false;
+            CAD_GetPolylinePoints(id, p.data(), static_cast<uint32_t>(n), &closed);
+            const auto& old = t.arr("pts");
+            bool same = old.size() == 2 * p.size();
+            for (std::size_t i = 0; same && i < p.size(); ++i)
+                if (std::abs(old[2 * i].n - p[i].x) > 1.0 || std::abs(old[2 * i + 1].n - p[i].y) > 1.0) same = false;
+            if (same) continue;
+            const auto& m = t.arr("map");
+            if (m.size() < 6 || std::abs(m[2].n) < 1e-9 || std::abs(m[3].n) < 1e-9) continue;
+            Ring ring;
+            for (const auto& q : p) ring.emplace_back(m[4].n + (q.x - m[0].n) / m[2].n, m[5].n + (q.y - m[1].n) / m[3].n);
+            const std::string a1 = t.str("a1");
+            const int floor = static_cast<int>(t.num("floor"));
+            const double area = ringArea(ring);
+            // 다시 알아보지 않게 지금 점을 딱지에
+            mj::Value pv = mj::Value::array();
+            for (const auto& q : p) { pv.a.push_back(mj::Value::of(q.x)); pv.a.push_back(mj::Value::of(q.y)); }
+            t.set("pts", std::move(pv));
+            CAD_SetPluginTag(id, kOwner, "interior", mj::dump(t).c_str());
+            if (area < 6.0) { print("[외곽] 넓이가 " + withCommas(area) + " m² 라 너무 작습니다 — 저장하지 않았습니다(되돌리기 Ctrl+Z)"); return; }
+            if (!saveOutline(a1, floor, &ring)) { print("[외곽] 저장하지 못했습니다: " + outlinesPath()); return; }
+            print("[외곽] " + std::to_string(floor) + "층 외곽을 고쳤습니다 — 점 " + std::to_string(ring.size()) + "개 · 넓이 약 " +
+                  withCommas(area) + " m² → 그 모양으로 다시 배치합니다 (원래대로: siteoutline → R)");
+            g_hlKey = outlineKey(a1, floor);
+            g_olRelayout = true;
+            relayoutOutline(a1, floor);
+            return;   // 한 번에 하나
+        }
+    }
+
+    // 지금 고른 배치(외곽선·바닥판) 또는 패널에서 고른 후보지 → 건물 키 · 층
+    bool outlineTarget(std::string& a1, int& floor) {
+        const int32_t n = CAD_GetSelection(nullptr, 0);
+        std::vector<uint32_t> sel(static_cast<std::size_t>(std::max(0, n)));
+        if (n > 0) CAD_GetSelection(sel.data(), static_cast<uint32_t>(n));
+        std::string data;
+        for (uint32_t id : sel) {
+            mj::Value t;
+            if (tagOf(id, "interior", data) && mj::parse(data, t) && !t.str("a1").empty()) {
+                a1 = t.str("a1");
+                floor = static_cast<int>(t.num("floor"));
+                return floor > 0;
+            }
+        }
+        std::vector<mj::Value> reg;
+        std::size_t at = 0;
+        if (!g_ui.sel.empty() && findCandidate(g_ui.sel, reg, at)) {
+            a1 = reg[at].str("a1");
+            floor = std::max(1, static_cast<int>(reg[at].num("floor", 1)));
+            return true;
+        }
+        return false;
+    }
+
+    std::string g_olA1;
+    int g_olFloor = 0;
+    void gotOutline(const CAD_EdInputResult* r, void*) {
+        if (r->status == CAD_ED_RESULT_CANCEL) return;
+        const std::string t = inputText(r);
+        const bool reset = !t.empty() && (t[0] == 'R' || t[0] == 'r' || t.rfind("\xEC\x9B\x90", 0) == 0);   // 원래
+        if (reset) {
+            saveOutline(g_olA1, g_olFloor, nullptr);
+            print("[외곽] " + std::to_string(g_olFloor) + "층 외곽을 건물 자료 윤곽으로 되돌리고 다시 배치합니다");
+            g_hlKey = outlineKey(g_olA1, g_olFloor);
+            g_olRelayout = true;
+            relayoutOutline(g_olA1, g_olFloor);
+            return;
+        }
+        const auto ol = outlineIds(g_olA1, g_olFloor);
+        if (ol.empty()) { print("[외곽] 그 층에 배치가 없습니다 — 먼저 층 배치(interior 또는 패널 ⑤)"); return; }
+        highlightOutline(ol, outlineKey(g_olA1, g_olFloor));
+        CAD_SetSelection(ol.data(), static_cast<uint32_t>(ol.size()), CAD_SELECT_REPLACE);
+        CAD_FocusSelected();
+        print("[외곽] 하늘색 외곽선을 골랐습니다 — 그립(점)을 끌어 실제 매장 모양으로 고치세요. 점 넣기 pinsert · 빼기 pdelete.\n"
+              "  다 고치고 선택을 풀면(Esc 또는 빈 곳 클릭) 그 모양을 저장하고 가구·점수를 다시 냅니다. 고친 외곽은 주황색으로 보입니다");
+    }
+    void onOutline(void*) {
+        if (!outlineTarget(g_olA1, g_olFloor)) { print("[외곽] 배치(외곽선·바닥판)를 고르거나 패널 ⑤ 에서 후보지를 고르세요"); return; }
+        Ring saved;
+        const bool corrected = loadOutline(g_olA1, g_olFloor, saved);
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.flags = CAD_ED_ALLOW_SPACES;
+        o.onDone = &gotOutline;
+        const std::string prompt = std::to_string(g_olFloor) + "층 외곽" + (corrected ? "(고친 것)" : "") + " — 고치기 Enter · 원래대로 R:";
+        if (CAD_EdGetString(prompt.c_str(), &o) != CAD_OK) print("[외곽] 물을 수 없습니다: " + lastError());
     }
 
     // sitego — 패널 ⑤ 와 같은 일을 명령줄로: "A" = 그 후보지로 가서 자세히 · "A 3" = 3층으로 바꿔 다시 배치·분석
@@ -2771,7 +2999,11 @@ namespace {
     }
 
     void onPanelEvent(int kind, uint32_t id, void*) {
-        if (kind == CAD_EVENT_SELECTION_CHANGED) { refreshPanel(); return; }   // 대상 건물 줄
+        if (kind == CAD_EVENT_SELECTION_CHANGED || kind == CAD_EVENT_COMMAND_ENDED) {
+            checkOutlineEdits();   // 외곽선을 그립·pinsert·pdelete 로 고쳤으면 저장하고 다시 배치
+            if (kind == CAD_EVENT_SELECTION_CHANGED) refreshPanel();   // 대상 건물 줄
+            return;
+        }
         if (kind != CAD_EVENT_PLUGIN_PANEL_INPUT || id != g_ui.item) return;
         char buf[2048];
         if (CAD_GetPluginPanelInput(buf, sizeof buf) < 0) return;
@@ -2905,6 +3137,8 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     if (CAD_RegisterCommand("siteai",        "Claude 연동",   &onSiteAi,       nullptr, g_id) != CAD_OK) return false;
     if (CAD_RegisterCommand("sitego",        "후보지로 가기",  &onSiteGo,       nullptr, g_id) != CAD_OK) return false;
     CAD_AddUiItem(0, "상권", "후보지로 가기(층)", "sitego", "", g_id, nullptr);
+    if (CAD_RegisterCommand("siteoutline",   "외곽선 보정",  &onOutline,      nullptr, g_id) != CAD_OK) return false;
+    CAD_AddUiItem(0, "상권", "외곽선 보정(그립)", "siteoutline", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "Claude 연동(키·끄기)", "siteai", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "고객 성별·연령대", "siteaudience", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "가게 분석(모든 후보지)", "siteanalyze", "", g_id, nullptr);
@@ -2918,7 +3152,7 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     if (CAD_AddUiItem(4, "right", "상권", nullptr, nullptr, g_id, &g_ui.item) != CAD_OK) {
         g_ui.item = 0;
         std::printf("[SitePlugin] 패널을 못 만들었습니다: %s\n", lastError().c_str());
-    } else if (CAD_AddEventListener(CAD_EVENT_PLUGIN_PANEL_INPUT | CAD_EVENT_SELECTION_CHANGED, &onPanelEvent, nullptr, g_id,
+    } else if (CAD_AddEventListener(CAD_EVENT_PLUGIN_PANEL_INPUT | CAD_EVENT_SELECTION_CHANGED | CAD_EVENT_COMMAND_ENDED, &onPanelEvent, nullptr, g_id,
                                     &g_ui.listener) != CAD_OK) {
         std::printf("[SitePlugin] 패널 입력을 못 듣습니다: %s\n", lastError().c_str());
     }
