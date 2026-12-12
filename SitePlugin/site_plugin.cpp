@@ -20,7 +20,7 @@
 #include "plugin/lot_plugin_sdk.h"
 #include "api/LotCAD_API.h"
 
-#include "bigcorp.h"
+#include "customers.h"
 #include "interior_layout.h"
 #include "mini_json.h"
 #include "shp_search.h"
@@ -402,17 +402,16 @@ namespace {
 
     using site::withCommas;
 
-    bool contains(const std::string& s, std::initializer_list<const char*> words) {
-        for (const char* w : words) if (s.find(w) != std::string::npos) return true;
-        return false;
-    }
+    using site::Customer;   // 구분·추정 인원은 customers.cpp
 
-    struct Customer {
-        std::string kind, group, name, usage, a1, where;   // group = 대기업 그룹(건물 이름으로 — bigcorp.h)
-        double area = 0, dist = 0;
-        int floors = 0;
-        long people = 0;
-    };
+    struct PanelUi {
+        uint32_t item = 0, listener = 0;
+        bool drawing = false;
+        std::string addr;
+        double radius = 500;
+        std::string floorText = "1";
+        site::Settings settings;   // 가중치 · 표적 비율 · 가입률(~/.lotcad/site_settings.json)
+    } g_ui;
 
     struct AroundState {
         uint32_t anchor = 0;   // 딱지를 붙일 객체
@@ -424,7 +423,8 @@ namespace {
         double officeArea = 0, centre[2] = {0, 0};
         std::size_t buildings = 0;
         std::vector<std::pair<std::string, std::pair<int, double>>> uses;   // 용도 · (동 수, 연면적) 상위
-        std::vector<std::pair<std::string, int>> bigCorps;                  // 반경 안 대기업 그룹 · 건물 수
+        std::vector<std::pair<std::string, int>> bigCorps;                  // 반경 안 대기업 그룹 · 곳 수
+        std::vector<std::pair<std::string, int>> kinds;                     // 구분 · 곳 수
         bool fromPanel = false;   // 패널에서 불렀으면 번호를 묻지 않고 패널 체크로 고른다
         std::vector<bool> picked; // 패널 체크
     } g_around;
@@ -503,8 +503,10 @@ namespace {
         const auto byA1 = sceneIdsByA1();
         std::vector<uint32_t> ids;
         for (const auto& c : cs) {
-            auto it = byA1.find(c.a1);
-            if (it != byA1.end()) ids.insert(ids.end(), it->second.begin(), it->second.end());
+            for (const auto& a1 : c.a1s) {
+                auto it = byA1.find(a1);
+                if (it != byA1.end()) ids.insert(ids.end(), it->second.begin(), it->second.end());
+            }
         }
         if (!ids.empty()) CAD_SetHighlight(ids.data(), static_cast<uint32_t>(ids.size()), true);
         return static_cast<int>(ids.size());
@@ -514,108 +516,46 @@ namespace {
     void gotCustomerNumbers(const CAD_EdInputResult* r, void*);
     void saveCustomers(const std::vector<std::size_t>& pick);
 
+    std::string customerLine(const Customer& c);   // 아래 패널과 같이 쓴다
+
     void onAroundDone(const std::vector<site::Building>& all, const std::string& err, double seconds) {
         if (!err.empty()) print("[주변] " + err);
         if (all.empty()) { print("[주변] 반경 안에 건물이 없습니다"); return; }
-        // 같은 건물이 두 번 든 자료가 있다(이름·연면적이 같고 A1 만 다르며 한쪽은 용도가 빔 — 역삼동 GS타워).
-        // 이름 있고 연면적이 같은 것은 하나로 — 용도가 있는 쪽을 남긴다
-        std::vector<site::Building> bs;
-        {
-            std::map<std::string, std::size_t> at;
-            for (const auto& b : all) {
-                if (b.name.empty() || b.area <= 0) { bs.push_back(b); continue; }
-                const std::string key = b.name + "|" + std::to_string(std::llround(b.area));
-                auto it = at.find(key);
-                if (it == at.end()) { at[key] = bs.size(); bs.push_back(b); }
-                else if (bs[it->second].usage.empty() && !b.usage.empty()) bs[it->second] = b;
-            }
-        }
-        // 용도별 동 수·연면적
-        std::map<std::string, std::pair<int, double>> byUse;
-        for (const auto& b : bs) {
-            auto& u = byUse[b.usage.empty() ? std::string("(용도 없음)") : b.usage];
-            u.first += 1;
-            u.second += b.area;
-        }
-        std::vector<std::pair<std::string, std::pair<int, double>>> uses(byUse.begin(), byUse.end());
-        std::sort(uses.begin(), uses.end(), [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
-
-        // 고객 후보 — 이름 있는 업무시설(중심 건물 빼고) + 이름에 대기업이 든 연구소·공장
-        // 구분 차례: 공공 → 오피스텔(주거 브랜드 — 오피스텔은 법상 업무시설이라 "롯데캐슬"이 롯데로 잡히지 않게) → 대기업 → 기업
-        std::vector<Customer> cs;
-        std::map<std::string, int> bigCorps;   // 그룹 → 반경 안 사옥 수(이름 기준, 목록 20곳 밖도 센다)
-        std::set<std::string> corpNames;
-        double officeArea = 0;
-        for (const auto& b : bs) {
-            const bool office = b.usage == "업무시설";
-            if (office) officeArea += b.area;
-            if (b.name.empty()) continue;
-            const bool isPublic = contains(b.name, {"시청", "구청", "군청", "도청", "교육청", "청사", "지청", "공단", "공사", "진흥원", "법원", "검찰",
-                                                    "경찰서", "소방서", "세무서", "우체국", "행정복지센터", "주민센터", "정부"});
-            const bool homey = contains(b.name, {"오피스텔", "캐슬", "자이", "래미안", "힐스테이트", "푸르지오", "더샵", "아이파크", "e편한세상",
-                                                 "위브", "레지던스", "하우스"});   // 건설사 주거 브랜드("강남역두산위브센티움")
-            const bool notCorp = homey || contains(b.name, {"아파트", "빌라", "유치원", "어린이집", "학교", "기숙사"});   // "수지4차삼성아파트유치원동"
-            const std::string group = isPublic || notCorp ? std::string() : site::bigCorpOf(b.name);
-            if (!office && (group.empty() || (b.usage != "교육연구시설" && b.usage != "공장"))) continue;
-            if (std::find(g_around.centreA1s.begin(), g_around.centreA1s.end(), b.a1) != g_around.centreA1s.end()) continue;
-            if (!group.empty() && corpNames.insert(b.name).second) bigCorps[group] += 1;   // 같은 이름 여러 동("신한은행 강남" 3동)은 한 곳
-            Customer c;
-            c.kind = isPublic ? "공공" : homey ? "오피스텔" : !group.empty() ? "대기업" : "기업";
-            c.group = group;
-            c.name = b.name;   // 동 이름(A25)은 건물명과 겹치거나("포스코타워 역삼") 뜻이 없어("주건축물제1동") 안 붙인다
-            c.usage = b.usage;
-            c.a1 = b.a1;
-            c.where = b.dong + " " + b.jibun;
-            c.area = b.area;
-            c.dist = b.dist;
-            c.floors = b.floors;
-            c.people = std::lround(b.area / kOfficeM2PerPerson / 10.0) * 10;
-            cs.push_back(std::move(c));
-        }
-        // 연면적 순 20곳 — 대기업은 작아도 남긴다(대기업이 20곳을 넘으면 그 안에서 연면적 순)
-        std::stable_sort(cs.begin(), cs.end(), [](const Customer& a, const Customer& b) {
-            if (a.group.empty() != b.group.empty()) return !a.group.empty();
-            return a.area > b.area;
-        });
-        if (cs.size() > kMaxCustomers) cs.resize(kMaxCustomers);
-        std::sort(cs.begin(), cs.end(), [](const Customer& a, const Customer& b) { return a.area > b.area; });
-        std::vector<std::pair<std::string, int>> corpList(bigCorps.begin(), bigCorps.end());
-        std::sort(corpList.begin(), corpList.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        site::CustomerScan sc = site::scanCustomers(all, g_around.centreA1s, kMaxCustomers);
+        std::string corpText, kindText;
         int corpCount = 0;
-        std::string corpText;
-        for (const auto& g : corpList) {
+        for (const auto& g : sc.bigCorps) {
             corpCount += g.second;
             corpText += (corpText.empty() ? "" : " · ") + g.first + (g.second > 1 ? " " + std::to_string(g.second) : std::string());
         }
+        for (const auto& k : sc.kinds) kindText += (kindText.empty() ? "" : " · ") + k.first + " " + std::to_string(k.second);
 
         char t[32];
         std::snprintf(t, sizeof t, "%.1f초", seconds);
         std::string s = "[주변] " + g_around.label + " · 반경 " + std::to_string(static_cast<int>(g_around.radius)) + " m · 건물 " +
-                        withCommas(static_cast<double>(bs.size())) + "동 · " + t;
+                        withCommas(static_cast<double>(sc.buildings)) + "동 · " + t;
         s += "\n  용도(연면적 순):";
-        for (std::size_t i = 0; i < uses.size() && i < 6; ++i)
-            s += "\n    " + uses[i].first + " " + std::to_string(uses[i].second.first) + "동 · " + withCommas(uses[i].second.second) + " m²";
-        s += "\n  업무시설 연면적 " + withCommas(officeArea) + " m² → 추정 근무 인원 약 " + withCommas(officeArea / kOfficeM2PerPerson) +
+        for (std::size_t i = 0; i < sc.uses.size() && i < 6; ++i)
+            s += "\n    " + sc.uses[i].first + " " + std::to_string(sc.uses[i].second.first) + "동 · " + withCommas(sc.uses[i].second.second) + " m²";
+        s += "\n  업무시설 연면적 " + withCommas(sc.officeArea) + " m² → 추정 근무 인원 약 " + withCommas(sc.officeArea / kOfficeM2PerPerson) +
              "명 (가정: 15 m²에 1명)";
         s += corpCount ? "\n  주변 대기업 " + std::to_string(corpCount) + "곳 (건물 이름 기준): " + corpText
                        : std::string("\n  주변 대기업: 건물 이름으로는 못 찾았습니다(세 든 회사는 자료에 없음)");
-        if (cs.empty()) {
+        if (!kindText.empty()) s += "\n  고객 구분: " + kindText;
+        if (sc.list.empty()) {
             g_around.list.clear();
-            print(s + "\n  이름 있는 업무시설이 없습니다 — 반경을 넓혀 보세요");
+            print(s + "\n  고객 후보(청사·대기업·연구소·병원·대형 사업장·이름 있는 업무시설)가 없습니다 — 반경을 넓혀 보세요");
             return;
         }
-        s += "\n  고객 후보(이름 있는 업무시설, 연면적 순):";
-        for (std::size_t i = 0; i < cs.size(); ++i) {
-            const auto& c = cs[i];
-            s += "\n    " + std::to_string(i + 1) + ") [" + c.kind + (c.group.empty() ? "" : " " + c.group) + "] " + c.name + " · " + withCommas(c.area) + " m² · " +
-                 std::to_string(c.floors) + "층 · " + std::to_string(static_cast<int>(c.dist)) + " m · 약 " + withCommas(static_cast<double>(c.people)) + "명";
-        }
+        s += "\n  고객 후보(청사·대기업·연구소·병원·대형 사업장 먼저, 추정 인원 순):";
+        for (std::size_t i = 0; i < sc.list.size(); ++i) s += "\n    " + std::to_string(i + 1) + ") " + customerLine(sc.list[i]);
         print(s);
-        g_around.list = std::move(cs);
-        g_around.bigCorps = std::move(corpList);
-        g_around.officeArea = officeArea;
-        g_around.buildings = bs.size();
-        g_around.uses.assign(uses.begin(), uses.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(6, uses.size())));
+        g_around.list = std::move(sc.list);
+        g_around.bigCorps = std::move(sc.bigCorps);
+        g_around.kinds = std::move(sc.kinds);
+        g_around.officeArea = sc.officeArea;
+        g_around.buildings = sc.buildings;
+        g_around.uses.assign(sc.uses.begin(), sc.uses.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(6, sc.uses.size())));
         g_around.picked.assign(g_around.list.size(), true);
         const int lit = highlightCustomers(g_around.list);
         if (lit) print("  (장면에 보이는 " + std::to_string(lit) + "개를 강조했습니다)");
@@ -702,6 +642,8 @@ namespace {
             cu.set("area", mj::Value::of(std::round(c.area)));
             cu.set("floors", mj::Value::of(static_cast<double>(c.floors)));
             cu.set("dist", mj::Value::of(std::round(c.dist)));
+            cu.set("walk", mj::Value::of(static_cast<double>(site::walkMinutes(c.dist))));
+            if (c.buildings > 1) cu.set("buildings", mj::Value::of(static_cast<double>(c.buildings)));
             cu.set("people", mj::Value::of(static_cast<double>(c.people)));
             list.a.push_back(std::move(cu));
         }
@@ -726,6 +668,9 @@ namespace {
             corps.a.push_back(std::move(e));
         }
         v.set("bigCorps", std::move(corps));
+        mj::Value kinds = mj::Value::object();
+        for (const auto& k : g_around.kinds) kinds.set(k.first, mj::Value::of(static_cast<double>(k.second)));
+        v.set("kinds", std::move(kinds));
         mj::Value centre = mj::Value::array();
         centre.a = {mj::Value::of(std::round(g_around.centre[0] * 100) / 100), mj::Value::of(std::round(g_around.centre[1] * 100) / 100)};
         v.set("centre", std::move(centre));
@@ -751,6 +696,7 @@ namespace {
     void startAround(double wantRadius, bool fromPanel) {
         if (g_busy) { print("[주변] 앞의 일이 아직 끝나지 않았습니다"); return; }
         g_around.radius = wantRadius > 0 ? wantRadius : 500.0;
+        g_ui.radius = g_around.radius;   // 명령으로 바꾼 반경도 패널 슬라이더에
         g_around.fromPanel = fromPanel;
         std::vector<std::string> a1s;
         uint32_t anchor = 0;
@@ -923,13 +869,6 @@ namespace {
         CAD_EdGetString(("보고서 PDF 경로 <" + g_reportDefault + ">:").c_str(), &o);
     }
 
-    struct PanelUi {
-        uint32_t item = 0, listener = 0;
-        bool drawing = false;
-        std::string addr;
-        double radius = 500;
-        std::string floorText = "1";
-    } g_ui;
 
     // ── 층 배치(interior) ───────────────────────────────────────────────────
     // 고른 SHP 건물의 몇 층에 컨셉대로 가구를 놓는다(가상). 윤곽은 자료 .shp 에서 A1 로 읽고(interior_layout),
@@ -975,8 +914,17 @@ namespace {
             floors = std::max(1, std::atoi(a["A26"].c_str()));
             return true;
         };
-        for (uint32_t id : ids)
-            if (readShpAttrs(id, a, buf) && !a["A1"].empty()) return take(id);
+        // 한 필지 여러 동이면 가장 높은 동(이름 있으면 그쪽) — 기흥구청사 필지의 1층 부속동이 먼저 오기도 한다
+        uint32_t best = 0;
+        int bestFloors = -1;
+        bool bestNamed = false;
+        for (uint32_t id : ids) {
+            if (!readShpAttrs(id, a, buf) || a["A1"].empty()) continue;
+            const int f = std::atoi(a["A26"].c_str());
+            const bool named = !a["A24"].empty();
+            if (f > bestFloors || (f == bestFloors && named && !bestNamed)) { best = id; bestFloors = f; bestNamed = named; }
+        }
+        if (best && readShpAttrs(best, a, buf)) return take(best);
         for (uint32_t id : ids) {
             if (!tagOf(id, "interior", data)) continue;
             mj::Value v;
@@ -1290,7 +1238,8 @@ namespace {
 
     std::string customerLine(const Customer& c) {
         return "[" + c.kind + (c.group.empty() ? "" : " " + c.group) + "] " + c.name + " · " + withCommas(c.area) + " m² · " +
-               std::to_string(static_cast<int>(c.dist)) + " m · 약 " + withCommas(static_cast<double>(c.people)) + "명";
+               std::to_string(static_cast<int>(c.dist)) + " m(걸어서 " + std::to_string(site::walkMinutes(c.dist)) + "분) · 약 " +
+               withCommas(static_cast<double>(c.people)) + "명";
     }
 
     void refreshPanel() {
@@ -1328,7 +1277,13 @@ namespace {
             add(textRow(g_around.label + " · 반경 " + std::to_string(static_cast<int>(g_around.radius)) + " m · 고객 후보 " +
                         std::to_string(g_around.list.size()) + "곳"));
             add(textRow(nCorp ? "대기업 " + std::to_string(nCorp) + "곳: " + corps : std::string("대기업: 건물 이름으로는 없음"), nCorp ? "ok" : "muted"));
+            std::string kinds;
+            for (const auto& k : g_around.kinds) kinds += (kinds.empty() ? "" : " · ") + k.first + " " + std::to_string(k.second);
+            if (!kinds.empty()) add(textRow("구분: " + kinds, "muted"));
             int picked = 0;
+            double people = 0;
+            for (std::size_t i = 0; i < g_around.list.size() && i < g_around.picked.size(); ++i)
+                if (g_around.picked[i]) people += static_cast<double>(g_around.list[i].people);
             for (std::size_t i = 0; i < g_around.list.size(); ++i) {
                 const std::string id = "c" + std::to_string(i);
                 mj::Value c = row("check", customerLine(g_around.list[i]), id.c_str());
@@ -1337,6 +1292,9 @@ namespace {
                 c.set("v", mj::Value::flag(on));
                 add(std::move(c));
             }
+            const site::Settings& st = g_ui.settings;
+            add(textRow("고른 " + std::to_string(picked) + "곳 · 근무 약 " + withCommas(people) + "명 → 표적 " + withCommas(people * st.targetRate) +
+                        "명 · 예상 회원 " + withCommas(people * st.targetRate * st.joinRate) + "명 (가정)", "accent"));
             add(buttonRow("save", "고른 " + std::to_string(picked) + "곳 → 후보지로 저장", picked > 0));
             add(buttonRow("all", "전부", true, true));
             add(buttonRow("none", "없음", true, true));
@@ -1368,14 +1326,31 @@ namespace {
             else if (cands.empty()) add(textRow("아직 없습니다 — ②에서 고객을 골라 저장하면 생깁니다", "muted"));
             else {
                 int k = 0;
-                for (const auto& r : site::rankCandidates(cands)) {
+                for (const auto& r : site::rankCandidates(cands, g_ui.settings)) {
                     const auto& c = cands[r.index];
                     int corp = 0;
                     for (const auto& g : c.arr("bigCorps")) corp += static_cast<int>(g.num("count"));
                     add(textRow(std::to_string(++k) + "위 " + c.str("letter") + " " + withCommas(r.score) + "점 · " + c.str("address") + " · 고객 " +
                                 std::to_string(c.arr("customers").size()) + "곳" + (corp ? " · 대기업 " + std::to_string(corp) : std::string())));
+                    add(textRow("   " + r.reason, "muted"));
                 }
             }
+            add(textRow("무엇을 중요하게 볼까 (가중치 0~50)"));
+            const site::Settings& st = g_ui.settings;
+            auto slider = [&](const char* id, const char* label, double v, double lo, double hi, double dec) {
+                mj::Value sl = row("slider", label, id);
+                sl.set("v", mj::Value::of(v));
+                sl.set("min", mj::Value::of(lo));
+                sl.set("max", mj::Value::of(hi));
+                sl.set("dec", mj::Value::of(dec));
+                add(std::move(sl));
+            };
+            slider("wTarget", "표적 고객", st.wTarget, 0, 50, 0);
+            slider("wNear", "가까움", st.wNear, 0, 50, 0);
+            slider("wScale", "규모", st.wScale, 0, 50, 0);
+            add(textRow("가정 — 실제 값이 생기면 바꾸세요", "muted"));
+            slider("targetRate", "표적 비율 %", st.targetRate * 100, 5, 60, 0);
+            slider("joinRate", "가입률 %", st.joinRate * 100, 0.5, 5, 1);
             add(buttonRow("report", "비교 보고서 PDF", !cands.empty()));
         }
         if (CAD_SetPluginPanelForm(g_ui.item, mj::dump(rows).c_str()) != CAD_OK)
@@ -1434,6 +1409,17 @@ namespace {
             else if (!g_int.a1.empty()) clearInteriorOf(g_int.building, g_int.a1, g_int.label);
         }
         else if (what == "report") writeReportTo(defaultReportPath());
+        else if (v && v->kind == mj::Value::Number &&
+                 (what == "wTarget" || what == "wNear" || what == "wScale" || what == "targetRate" || what == "joinRate")) {
+            site::Settings& st = g_ui.settings;
+            if (what == "wTarget") st.wTarget = std::round(v->n);
+            else if (what == "wNear") st.wNear = std::round(v->n);
+            else if (what == "wScale") st.wScale = std::round(v->n);
+            else if (what == "targetRate") st.targetRate = std::round(v->n) / 100.0;
+            else st.joinRate = std::round(v->n * 10.0) / 1000.0;
+            std::string err;
+            if (!in.get("live") && !site::saveSettings(st, &err)) print("[후보지] 설정을 못 썼습니다: " + err);   // 놓을 때 한 번 저장
+        }
         refreshPanel();
     }
 
@@ -1485,6 +1471,7 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
                                     &g_ui.listener) != CAD_OK) {
         std::printf("[SitePlugin] 패널 입력을 못 듣습니다: %s\n", lastError().c_str());
     }
+    g_ui.settings = site::loadSettings();
     refreshPanel();
 
     std::printf("[SitePlugin] 로드됨 (id=%u) · 자료 폴더 %zu곳\n", g_id, loadDirs().size());

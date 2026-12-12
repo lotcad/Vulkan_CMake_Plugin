@@ -479,6 +479,18 @@ FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& pro
             fp.notes.push_back("폭이 모자라 라운지를 뺐습니다");
         }
     }
+    // 입구(가정) — 구획이면 구획 앞벽의 문 틈, 아니면 입구 쪽 끝 벽 가운데. 실제 입구는 모른다
+    {
+        const Rgb3 mag{0.84, 0.07, 0.49};
+        if (fp.zoned) {
+            addBox(fp, "furn", "입구(가정)", u0 + 1.0, v0 - 0.15, u0 + 2.2, v0 - 0.05, 0.05, 0, mag);
+            fp.texts.push_back({"입구(가정)", u0 + 1.0, v0 - 0.55, 0.3});
+        } else {
+            const double vc = v0 + D / 2;
+            addBox(fp, "furn", "입구(가정)", u0 - 0.15, vc - 0.9, u0 - 0.05, vc + 0.9, 0.05, 0, mag);
+            fp.texts.push_back({"입구(가정)", u0 + 0.1, vc - 1.3, 0.3});
+        }
+    }
     const double zoneU0 = u0 + Lr;
 
     // 방 줄 — 안쪽 벽(v1)을 따라 u1 끝에서부터

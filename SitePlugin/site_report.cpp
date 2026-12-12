@@ -57,6 +57,41 @@ bool saveCandidates(const std::vector<mj::Value>& cands, std::string* err) {
     return true;
 }
 
+// ── 설정(가중치 · 가정) ─────────────────────────────────────────────────────
+namespace {
+std::string settingsPath() { return (fs::u8path(candidatesPath()).parent_path() / "site_settings.json").u8string(); }
+}
+
+Settings loadSettings() {
+    Settings s;
+    std::ifstream in(fs::u8path(settingsPath()), std::ios::binary);
+    if (!in) return s;
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    mj::Value v;
+    if (!mj::parse(text, v) || v.kind != mj::Value::Object) return s;
+    s.wTarget = std::clamp(v.num("wTarget", s.wTarget), 0.0, 50.0);
+    s.wNear = std::clamp(v.num("wNear", s.wNear), 0.0, 50.0);
+    s.wScale = std::clamp(v.num("wScale", s.wScale), 0.0, 50.0);
+    s.targetRate = std::clamp(v.num("targetRate", s.targetRate), 0.0, 1.0);
+    s.joinRate = std::clamp(v.num("joinRate", s.joinRate), 0.0, 1.0);
+    return s;
+}
+
+bool saveSettings(const Settings& s, std::string* err) {
+    mj::Value v = mj::Value::object();
+    v.set("wTarget", mj::Value::of(s.wTarget));
+    v.set("wNear", mj::Value::of(s.wNear));
+    v.set("wScale", mj::Value::of(s.wScale));
+    v.set("targetRate", mj::Value::of(s.targetRate));
+    v.set("joinRate", mj::Value::of(s.joinRate));
+    std::error_code ec;
+    fs::create_directories(fs::u8path(settingsPath()).parent_path(), ec);
+    std::ofstream f(fs::u8path(settingsPath()), std::ios::binary | std::ios::trunc);
+    const std::string text = mj::dump(v, 1);
+    if (!f.write(text.data(), static_cast<std::streamsize>(text.size()))) { if (err) *err = "못 씀: " + settingsPath(); return false; }
+    return true;
+}
+
 // ── 글 ───────────────────────────────────────────────────────────────────────
 std::string withCommas(double v) {
     std::string s = std::to_string(static_cast<long long>(std::llround(v)));
@@ -79,11 +114,10 @@ std::string nowText(const char* fmt) {
 
 // ── 점수 ─────────────────────────────────────────────────────────────────────
 namespace {
-    constexpr double kWTarget = 35, kWNear = 20, kWScale = 15;   // + 경쟁 20 · 영업 10(자료 없음)
-    constexpr double kWUsed = kWTarget + kWNear + kWScale;
 }
 
-std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands) {
+std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Settings& st) {
+    const double used = st.wTarget + st.wNear + st.wScale;
     std::vector<Ranked> rs;
     double maxPeople = 0, maxDensity = 0;
     for (std::size_t i = 0; i < cands.size(); ++i) {
@@ -103,7 +137,7 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands) {
     for (auto& r : rs) {
         r.target = maxPeople > 0 ? cands[r.index].num("people") / maxPeople : 0;
         r.scale = maxDensity > 0 ? r.density / maxDensity : 0;
-        r.score = (kWTarget * r.target + kWNear * r.near + kWScale * r.scale) / kWUsed * 100.0;
+        r.score = used > 0 ? (st.wTarget * r.target + st.wNear * r.near + st.wScale * r.scale) / used * 100.0 : 0.0;
     }
     std::sort(rs.begin(), rs.end(), [](const Ranked& a, const Ranked& b) { return a.score > b.score; });
 
@@ -200,7 +234,8 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
     if (cands.empty()) { if (err) *err = "후보지가 없습니다 — around 로 먼저 고객을 고르세요"; return false; }
     pdf::Doc d;
     if (!d.loadFont(fontPath, err)) return false;
-    const auto rs = rankCandidates(cands);
+    const Settings st = loadSettings();
+    const auto rs = rankCandidates(cands, st);
     Writer w{d, 0, 0, {}};
     w.footer = title + " · " + nowText("%Y-%m-%d %H:%M") + " · LotCAD SitePlugin";
     w.pageBreak();
@@ -238,7 +273,7 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
     // 요인 표
     w.heading("요인별 값");
     const double cols[] = {kL, kL + 34, kL + 130, kL + 215, kL + 310, kL + 400, kR};
-    const char* heads[] = {"후보지", "표적 고객(명)", "평균 거리(m)", "업무시설 연면적(m²)", "반경(m)", "점수"};
+    const char* heads[] = {"후보지", "근무 인원(명)", "표적(명)", "평균 거리(m)", "업무시설 연면적(m²)", "점수"};
     w.y += 18;
     for (int i = 0; i < 6; ++i) {
         if (i == 0) d.text(cols[0], w.y, 8.5, heads[i], kSub);
@@ -251,22 +286,28 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         w.need(18);
         w.y += 15;
         d.text(cols[0], w.y, 9.5, c.str("letter"), kInk);
-        const std::string vals[] = {withCommas(c.num("people")), c.arr("customers").empty() ? "-" : withCommas(r.avgDist),
-                                    withCommas(c.num("officeArea")), withCommas(c.num("radius")), withCommas(r.score)};
+        const std::string vals[] = {withCommas(c.num("people")), withCommas(c.num("people") * st.targetRate),
+                                    c.arr("customers").empty() ? "-" : withCommas(r.avgDist), withCommas(c.num("officeArea")), withCommas(r.score)};
         for (int i = 0; i < 5; ++i) w.right(cols[i + 2] - 4, w.y, 9.5, vals[i], kInk);
     }
 
     // 계산 방법
     w.heading("점수 계산과 가정");
     w.y += 4;
-    const char* notes[] = {
-        "점수 = (표적 고객 35 + 가까움 20 + 규모 15) ÷ 70 × 100. 원래 계획의 경쟁 적음(20)·지금 영업(10)은 상가(상권)정보 자료가 아직 없어 뺐습니다.",
-        "표적 고객 = 고른 고객 사업장의 추정 근무 인원 합 ÷ 후보 중 최대. 추정 근무 인원 = 업무시설 연면적 ÷ 15 m² (가정, 실제 인원 아님).",
-        "가까움 = 1 − (고객까지 인원 가중 평균 거리 ÷ 반경). 거리는 건물 윤곽 상자 가운데끼리의 직선 거리입니다.",
+    const auto pct = [](double x) { return withCommas(x * 100.0) + " %"; };
+    const std::vector<std::string> notes = {
+        "점수 = (표적 고객 " + withCommas(st.wTarget) + " + 가까움 " + withCommas(st.wNear) + " + 규모 " + withCommas(st.wScale) +
+            ") 가중 평균 × 100. 경쟁 적음·지금 영업은 상가(상권)정보 자료가 아직 없어 뺐습니다. 가중치는 상권 패널에서 바꿉니다.",
+        "근무 인원 = 고른 고객 사업장 연면적 ÷ 1인 면적(가정: 업무 15 · 연구 20 · 병원 25 · 공장 40 · 창고 100 m²) — 실제 인원이 아닙니다.",
+        "표적 = 근무 인원 × " + pct(st.targetRate) + ", 예상 회원 = 표적 × " + pct(st.joinRate) +
+            " (둘 다 가정 — 통계청 성·연령 인구 자료로 바꿔야 합니다). 표적 고객 점수 = 근무 인원 ÷ 후보 중 최대.",
+        "가까움 = 1 − (고객까지 인원 가중 평균 거리 ÷ 반경). 거리는 건물 가운데끼리의 직선 거리, 걸어서 = 직선 거리 ÷ 분당 80 m(실제 길은 더 멂).",
         "규모 = 반경 안 업무시설 연면적 밀도(m²/km²) ÷ 후보 중 최대. 반경이 다른 후보끼리도 견줄 수 있게 넓이로 나눴습니다.",
-        "고객 후보는 이름(A24)이 있는 업무시설(과 이름에 대기업이 든 연구소·공장)이며, 공공·대기업·기업 구분은 건물 이름으로 나눈 것이라 틀릴 수 있습니다.",
-        "대기업은 건물 이름에 그룹 이름(삼성·SK·LG·현대자동차 …)이 든 사옥·연구소만 잡힙니다. 남의 건물에 세 든 대기업 사무실은 건물 자료에 없어 빠집니다."};
-    for (const char* n : notes) { w.para(std::string("· ") + n, 8.5, kSub); w.y += 3; }
+        "고객 구분은 건물 이름·용도로 나눈 것이라 틀릴 수 있습니다: 공공(청사·우체국·경찰·소방 …) · 대기업 · 연구소 · 병원(5천 m² 이상) · "
+        "대형 사업장(이름이 없어도 한 필지의 공장·창고·연구 연면적 2만 m² 이상) · 기업·오피스텔(그 밖의 이름 있는 업무시설).",
+        "대기업은 건물 이름에 그룹 이름(삼성·SK·LG·현대자동차 …)이 든 사옥·연구소만 잡힙니다. 남의 건물에 세 든 대기업 사무실은 건물 자료에 없어 빠집니다.",
+    };
+    for (const auto& n : notes) { w.para("· " + n, 8.5, kSub); w.y += 3; }
 
     // 후보지마다
     for (const auto& r : rs) {
@@ -279,7 +320,9 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         w.y += 2;
         w.para("반경 " + withCommas(c.num("radius")) + " m · 건물 " + withCommas(c.num("buildings")) + "동 · 업무시설 연면적 " +
                    withCommas(c.num("officeArea")) + " m² · 고객 " + std::to_string(c.arr("customers").size()) + "곳 · 추정 " +
-                   withCommas(c.num("people")) + "명" + (c.str("savedAt").empty() ? std::string() : " · " + c.str("savedAt")),
+                   withCommas(c.num("people")) + "명 → 표적 " + withCommas(c.num("people") * st.targetRate) + "명 · 예상 회원 " +
+                   withCommas(c.num("people") * st.targetRate * st.joinRate) + "명(가정)" +
+                   (c.str("savedAt").empty() ? std::string() : " · " + c.str("savedAt")),
                9, kSub);
         if (c.get("bigCorps")) {   // 대기업 인식 전에 저장한 후보지에는 없다
             std::string corps;
@@ -310,9 +353,9 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         const auto& cs = c.arr("customers");
         if (cs.empty()) { w.y += 16; d.text(kL, w.y, 9, "고른 고객이 없습니다.", kSub); continue; }
         // 열: 번호 · 구분 · 이름(왼쪽 맞춤) | 연면적 · 층 · 거리 · 추정(오른쪽 끝 맞춤)
-        const double xNo = kL, xKind = kL + 22, xName = kL + 66, nameEnd = kL + 270;
+        const double xNo = kL, xKind = kL + 20, xName = kL + 80, nameEnd = kL + 275;   // 구분 칸은 "대형 사업장"까지
         const double rightEdge[] = {kL + 345, kL + 378, kL + 430, kR};
-        const char* rightHead[] = {"연면적(m²)", "층", "거리(m)", "추정(명)"};
+        const char* rightHead[] = {"연면적(m²)", "거리(m)", "걸어서", "추정(명)"};
         w.y += 18;
         d.text(xKind, w.y, 8.5, "구분", kSub);
         d.text(xName, w.y, 8.5, "이름", kSub);
@@ -326,7 +369,8 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
             d.text(xNo, w.y, 9, std::to_string(++k), kSub);
             d.text(xKind, w.y, 9, cu.str("kind"), kInk);
             d.text(xName, w.y, 9, w.fit(cu.str("name"), 9, nameEnd - xName), kInk);
-            const std::string v[] = {withCommas(cu.num("area")), withCommas(cu.num("floors")), withCommas(cu.num("dist")), withCommas(cu.num("people"))};
+            const std::string v[] = {withCommas(cu.num("area")), withCommas(cu.num("dist")),
+                                     std::to_string(static_cast<int>(cu.num("dist") / 80.0 + 0.5)) + "분", withCommas(cu.num("people"))};
             for (int i = 0; i < 4; ++i) w.right(rightEdge[i], w.y, 9, v[i], kInk);
         }
     }
