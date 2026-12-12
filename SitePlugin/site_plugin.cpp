@@ -11,6 +11,7 @@
 //             추정 인원 = 연면적 ÷ 15 m²(가정). 장면에 보이는 고객 건물은 강조(보기 상태 — 저장 안 됨).
 //   sites · siterm · sitereport  후보지 목록(모든 탭 공통 ~/.lotcad/site_candidates.json) · 빼기 · 비교 보고서 PDF(만든 뒤 기본 앱으로 연다)
 //   siteoutline  배치 외곽선 고치기 — 하늘색 외곽선을 그립으로 끌고 선택을 풀면 그 모양으로 다시 배치(R = 원래 윤곽)
+//                배치 객체 더블클릭 = 외곽선 고치기 · 우클릭 메뉴 = 고치기·점 넣기(siteptadd)·점 빼기(siteptdel)·원래대로(엔진 요청 #5 뒤)
 //   sitego    후보지로 가기 — "A" = 그 건물로 가서 그 층 배치를 보이고 패널 ⑤ 에 자세히, "A 3" = 3층으로 바꿔 다시 배치·분석
 //             (패널 ⑤: 순위 줄을 누르면 같은 일 + 보고서 한 장처럼 자세히 · 층 단추 · 고객 체크(끄면 셈에서 뺌) · 목록에서 빼기)
 //   건물 자료에 없는 주소(새 건물): 상가정보에서 그 주소 가게들의 자리를 찾아 가상 상자(전용면적 크기, 주소 뒤 "85㎡"·"30평")를 세우고 후보지로 쓴다
@@ -524,6 +525,11 @@ namespace {
     constexpr double kOfficeM2PerPerson = 15.0;   // 가정: 업무시설 연면적 15 m² 에 1명
     constexpr std::size_t kMaxCustomers = 20;
     const char* kOwner = "SitePlugin";
+#ifdef CAD_EVENT_OBJECT_DOUBLE_CLICKED
+    constexpr uint32_t kEventDoubleClick = CAD_EVENT_OBJECT_DOUBLE_CLICKED;
+#else
+    constexpr uint32_t kEventDoubleClick = 2048;   // 엔진 51cc8c18(요청 #5) 의 값 — 헤더가 아직 없는 엔진에서도 빌드되게
+#endif
 
     using site::withCommas;
 
@@ -2571,25 +2577,28 @@ namespace {
 
     std::string g_olA1;
     int g_olFloor = 0;
+    void outlineReset(const std::string& a1, int floor) {
+        saveOutline(a1, floor, nullptr);
+        print("[외곽] " + std::to_string(floor) + "층 외곽을 건물 자료 윤곽으로 되돌리고 다시 배치합니다");
+        g_hlKey = outlineKey(a1, floor);
+        g_olRelayout = true;
+        relayoutOutline(a1, floor);
+    }
+    void outlineEdit(const std::string& a1, int floor, bool focus) {
+        const auto ol = outlineIds(a1, floor);
+        if (ol.empty()) { print("[외곽] 그 층에 배치가 없습니다 — 먼저 층 배치(interior 또는 패널 ⑤)"); return; }
+        highlightOutline(ol, outlineKey(a1, floor));
+        CAD_SetSelection(ol.data(), static_cast<uint32_t>(ol.size()), CAD_SELECT_REPLACE);
+        if (focus) CAD_FocusSelected();
+        print("[외곽] 외곽선을 골랐습니다 — 그립(점)을 끌어 실제 매장 모양으로 고치세요. 점 넣기·빼기는 우클릭 메뉴(또는 siteptadd · siteptdel).\n"
+              "  다 고치고 선택을 풀면(Esc 또는 빈 곳 클릭) 그 모양을 저장하고 가구·점수를 다시 냅니다. 고친 외곽은 주황색으로 보입니다");
+    }
     void gotOutline(const CAD_EdInputResult* r, void*) {
         if (r->status == CAD_ED_RESULT_CANCEL) return;
         const std::string t = inputText(r);
         const bool reset = !t.empty() && (t[0] == 'R' || t[0] == 'r' || t.rfind("\xEC\x9B\x90", 0) == 0);   // 원래
-        if (reset) {
-            saveOutline(g_olA1, g_olFloor, nullptr);
-            print("[외곽] " + std::to_string(g_olFloor) + "층 외곽을 건물 자료 윤곽으로 되돌리고 다시 배치합니다");
-            g_hlKey = outlineKey(g_olA1, g_olFloor);
-            g_olRelayout = true;
-            relayoutOutline(g_olA1, g_olFloor);
-            return;
-        }
-        const auto ol = outlineIds(g_olA1, g_olFloor);
-        if (ol.empty()) { print("[외곽] 그 층에 배치가 없습니다 — 먼저 층 배치(interior 또는 패널 ⑤)"); return; }
-        highlightOutline(ol, outlineKey(g_olA1, g_olFloor));
-        CAD_SetSelection(ol.data(), static_cast<uint32_t>(ol.size()), CAD_SELECT_REPLACE);
-        CAD_FocusSelected();
-        print("[외곽] 하늘색 외곽선을 골랐습니다 — 그립(점)을 끌어 실제 매장 모양으로 고치세요. 점 넣기 pinsert · 빼기 pdelete.\n"
-              "  다 고치고 선택을 풀면(Esc 또는 빈 곳 클릭) 그 모양을 저장하고 가구·점수를 다시 냅니다. 고친 외곽은 주황색으로 보입니다");
+        if (reset) outlineReset(g_olA1, g_olFloor);
+        else outlineEdit(g_olA1, g_olFloor, true);
     }
     void onOutline(void*) {
         if (!outlineTarget(g_olA1, g_olFloor)) { print("[외곽] 배치(외곽선·바닥판)를 고르거나 패널 ⑤ 에서 후보지를 고르세요"); return; }
@@ -2601,6 +2610,90 @@ namespace {
         o.onDone = &gotOutline;
         const std::string prompt = std::to_string(g_olFloor) + "층 외곽" + (corrected ? "(고친 것)" : "") + " — 고치기 Enter · 원래대로 R:";
         if (CAD_EdGetString(prompt.c_str(), &o) != CAD_OK) print("[외곽] 물을 수 없습니다: " + lastError());
+    }
+
+    // 우클릭 메뉴·명령줄에서 바로(묻지 않음) — 고른 배치 객체의 외곽
+    void onOutlineEdit(void*) {
+        std::string a1;
+        int floor = 0;
+        if (!outlineTarget(a1, floor)) { print("[외곽] 배치(외곽선·바닥판)를 고르세요"); return; }
+        outlineEdit(a1, floor, false);
+    }
+    void onOutlineReset(void*) {
+        std::string a1;
+        int floor = 0;
+        if (!outlineTarget(a1, floor)) { print("[외곽] 배치(외곽선·바닥판)를 고르세요"); return; }
+        outlineReset(a1, floor);
+    }
+
+    // 점 넣기·빼기 — 찍은 자리에 가장 가까운 변에 점을 넣거나, 가장 가까운 점을 뺀다(XY, 높이는 외곽선 그대로)
+    uint32_t g_ptLine = 0;
+    std::vector<CAD_GeVec3> outlinePoints(uint32_t id) {
+        const int32_t n = CAD_GetPolylinePoints(id, nullptr, 0, nullptr);
+        std::vector<CAD_GeVec3> p(static_cast<std::size_t>(std::max(0, n)));
+        bool closed = false;
+        if (n > 0) CAD_GetPolylinePoints(id, p.data(), static_cast<uint32_t>(n), &closed);
+        return p;
+    }
+    void gotPointAdd(const CAD_EdInputResult* r, void*) {
+        if (r->status != CAD_ED_RESULT_NORMAL) return;
+        auto p = outlinePoints(g_ptLine);
+        if (p.size() < 3) return;
+        std::size_t best = 0;
+        double bd = 1e300;
+        CAD_GeVec3 at{};
+        for (std::size_t i = 0; i < p.size(); ++i) {
+            const CAD_GeVec3 a = p[i], b = p[(i + 1) % p.size()];
+            const double dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
+            const double t = l2 > 0 ? std::clamp(((r->point.x - a.x) * dx + (r->point.y - a.y) * dy) / l2, 0.0, 1.0) : 0.0;
+            const CAD_GeVec3 q{a.x + t * dx, a.y + t * dy, a.z};
+            const double d = std::hypot(r->point.x - q.x, r->point.y - q.y);
+            if (d < bd) { bd = d; best = i; at = q; }
+        }
+        p.insert(p.begin() + static_cast<std::ptrdiff_t>(best + 1), at);
+        if (CAD_SetPolylinePoints(g_ptLine, p.data(), static_cast<uint32_t>(p.size()), true) != CAD_OK) { print("[외곽] 점을 못 넣었습니다: " + lastError()); return; }
+        print("[외곽] 점을 넣었습니다(점 " + std::to_string(p.size()) + "개) — 그 점을 끌어 모양을 맞추고 선택을 풀면 다시 배치합니다");
+        CAD_SetSelection(&g_ptLine, 1, CAD_SELECT_REPLACE);
+    }
+    void gotPointDel(const CAD_EdInputResult* r, void*) {
+        if (r->status != CAD_ED_RESULT_NORMAL) return;
+        auto p = outlinePoints(g_ptLine);
+        if (p.size() <= 3) { print("[외곽] 점이 3개라 더 뺄 수 없습니다"); return; }
+        std::size_t best = 0;
+        double bd = 1e300;
+        for (std::size_t i = 0; i < p.size(); ++i) {
+            const double d = std::hypot(r->point.x - p[i].x, r->point.y - p[i].y);
+            if (d < bd) { bd = d; best = i; }
+        }
+        p.erase(p.begin() + static_cast<std::ptrdiff_t>(best));
+        if (CAD_SetPolylinePoints(g_ptLine, p.data(), static_cast<uint32_t>(p.size()), true) != CAD_OK) { print("[외곽] 점을 못 뺐습니다: " + lastError()); return; }
+        print("[외곽] 점을 뺐습니다(점 " + std::to_string(p.size()) + "개) — 선택을 풀면 그 모양으로 다시 배치합니다");
+        CAD_SetSelection(&g_ptLine, 1, CAD_SELECT_REPLACE);
+    }
+    void askOutlinePoint(bool add) {
+        std::string a1;
+        int floor = 0;
+        if (!outlineTarget(a1, floor)) { print("[외곽] 배치(외곽선·바닥판)를 고르세요"); return; }
+        const auto ol = outlineIds(a1, floor);
+        if (ol.empty()) { print("[외곽] 그 층에 배치가 없습니다"); return; }
+        g_ptLine = ol.front();
+        highlightOutline(ol, outlineKey(a1, floor));
+        CAD_SetSelection(ol.data(), static_cast<uint32_t>(ol.size()), CAD_SELECT_REPLACE);
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.onDone = add ? &gotPointAdd : &gotPointDel;
+        if (CAD_EdGetPoint(add ? "점을 넣을 자리(외곽선 위) 클릭:" : "뺄 점 클릭:", &o) != CAD_OK) print("[외곽] 점을 물을 수 없습니다: " + lastError());
+    }
+    void onPointAdd(void*) { askOutlinePoint(true); }
+    void onPointDel(void*) { askOutlinePoint(false); }
+
+    // 더블클릭(엔진 CAD_EVENT_OBJECT_DOUBLE_CLICKED) — 배치 객체면 그 층 외곽선을 골라 고치기
+    void onObjectDoubleClick(int, uint32_t id, void*) {
+        std::string data;
+        mj::Value t;
+        if (!tagOf(id, "interior", data) || !mj::parse(data, t) || t.str("a1").empty()) return;
+        const int floor = static_cast<int>(t.num("floor"));
+        if (floor > 0) outlineEdit(t.str("a1"), floor, false);
     }
 
     // sitego — 패널 ⑤ 와 같은 일을 명령줄로: "A" = 그 후보지로 가서 자세히 · "A 3" = 3층으로 바꿔 다시 배치·분석
@@ -3139,6 +3232,23 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     CAD_AddUiItem(0, "상권", "후보지로 가기(층)", "sitego", "", g_id, nullptr);
     if (CAD_RegisterCommand("siteoutline",   "외곽선 보정",  &onOutline,      nullptr, g_id) != CAD_OK) return false;
     CAD_AddUiItem(0, "상권", "외곽선 보정(그립)", "siteoutline", "", g_id, nullptr);
+    CAD_RegisterCommand("siteoutlineedit",  "외곽선 고치기",   &onOutlineEdit,  nullptr, g_id);
+    CAD_RegisterCommand("siteoutlinereset", "외곽선 원래대로", &onOutlineReset, nullptr, g_id);
+    CAD_RegisterCommand("siteptadd",        "외곽 점 넣기",    &onPointAdd,     nullptr, g_id);
+    CAD_RegisterCommand("siteptdel",        "외곽 점 빼기",    &onPointDel,     nullptr, g_id);
+    // 배치 객체 우클릭 메뉴(엔진 kind 7) · 더블클릭 알림 — 아직 없는 엔진이면 조용히 건너뛴다(명령·그립은 그대로 쓴다)
+    {
+        bool menu = true;
+        const std::string on = std::string(kOwner) + "/interior";
+        const char* items[][2] = {{"외곽선 고치기", "siteoutlineedit"}, {"점 넣기(클릭한 자리)", "siteptadd"},
+                                  {"점 빼기(클릭한 점)", "siteptdel"}, {"원래 윤곽으로", "siteoutlinereset"}};
+        for (const auto& it : items) if (CAD_AddUiItem(7, on.c_str(), it[0], it[1], nullptr, g_id, nullptr) != CAD_OK) menu = false;
+        uint32_t h = 0;
+        const bool dbl = CAD_AddEventListener(kEventDoubleClick, &onObjectDoubleClick, nullptr, g_id, &h) == CAD_OK;
+        if (!menu || !dbl)
+            std::printf("[SitePlugin] 이 엔진에서는 아직 못 씁니다: %s%s%s — 외곽선은 siteoutline·그립으로 고치세요\n", menu ? "" : "객체 우클릭 메뉴",
+                        !menu && !dbl ? " · " : "", dbl ? "" : "더블클릭");
+    }
     CAD_AddUiItem(0, "상권", "Claude 연동(키·끄기)", "siteai", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "고객 성별·연령대", "siteaudience", "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "가게 분석(모든 후보지)", "siteanalyze", "", g_id, nullptr);
