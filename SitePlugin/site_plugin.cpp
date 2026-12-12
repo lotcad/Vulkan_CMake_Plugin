@@ -16,6 +16,7 @@
 //             (패널 ⑤: 순위 줄을 누르면 같은 일 + 보고서 한 장처럼 자세히 · 층 단추 · 고객 체크(끄면 셈에서 뺌) · 목록에서 빼기)
 //             (패널 위 탭 ①찾기·④할 가게·⑤후보지 비교 — ⑤ 줄마다 '비교' 체크: 체크한 곳끼리 요인별로 나란히(★ 가장 좋음),
 //              보고서도 그곳만 · 체크는 목록 파일 compare 에 남음 · 장면에서 후보지 건물·배치를 누르면 ⑤ 가 그 후보지를 고름)
+//             ('누르면 이동' 체크 — 켜면 이름을 누를 때 시점도 그 건물로, 끄면 패널만 · 설정 moveOnPick)
 //   건물 자료에 없는 주소(새 건물): 상가정보에서 그 주소 가게들의 자리를 찾아 가상 상자(전용면적 크기, 주소 뒤 "85㎡"·"30평")를 세우고 후보지로 쓴다
 //             (점수 = 표적 고객 35 · 가까움 20 · 규모 15 → 100점, 경쟁·영업은 상가정보가 없어 뺌 — site_report)
 //   interior · interiorclear  고른 건물의 몇 층에 인테리어 컨셉대로 가구를 놓는다(가상 — interior_layout) · 지운다
@@ -3140,6 +3141,11 @@ namespace {
                 for (const auto& r : ranked) selOk |= cands[r.index].str("letter") == g_ui.sel;
                 if (!selOk) g_ui.sel = cands[ranked.front().index].str("letter");   // 처음엔 1위
                 syncCompare(cands, ranked);
+                {
+                    mj::Value mv = row("check", "누르면 이동 — 이름을 누르면 시점도 그 건물로 (끄면 패널만 바뀜)", "moveOnPick");
+                    mv.set("v", mj::Value::flag(g_ui.settings.moveOnPick));
+                    add(std::move(mv));
+                }
                 // 순위 — 줄마다 [비교 체크] [이름 단추]
                 int k = 0;
                 for (const auto& r : ranked) {
@@ -3356,6 +3362,7 @@ namespace {
         }
         else if (what == "report") writeReportTo(defaultReportPath());
         else if (what.rfind("tab:", 0) == 0) g_ui.tab = what.substr(4);
+        else if (what == "moveOnPick" && v) { g_ui.settings.moveOnPick = v->b; saveSettingsOrSay("[후보지]"); }
         else if (what.rfind("cmp:", 0) == 0) {
             const std::string L = what.substr(4);
             const bool on = v && v->b;
@@ -3369,7 +3376,7 @@ namespace {
             g_ui.sel = what.substr(5);
             g_ui.tab = "sites";
             g_ui.confirmRm.clear();
-            focusCandidate(g_ui.sel);
+            if (g_ui.settings.moveOnPick) focusCandidate(g_ui.sel);   // 끄면 패널만 — 시점은 "건물로 가기"로
         }
         else if (what == "go") focusCandidate(g_ui.sel);
         else if (what == "rm") {

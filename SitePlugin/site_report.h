@@ -27,7 +27,8 @@ struct Settings {
     double ratePublic = 0.38, rateCorp = 0.30, targetRate = 0.30;
     double joinRate = 0.02;                          // 가입률(가정)
     std::string concept = "필라테스인데 방 2개를 만들어 피부관리 기기를 두고, 쉬는 공간도 같이";   // 할 가게 — 모든 후보지에 같이
-    bool useClaude = true;   // 가게 글을 Claude 로 읽기(키가 있을 때) — 끄면 낱말 표만
+    bool useClaude = true;
+    bool moveOnPick = true;  // 패널 ⑤ 에서 후보지 이름을 누르면 시점도 그 건물로(끄면 패널만 바뀜)   // 가게 글을 Claude 로 읽기(키가 있을 때) — 끄면 낱말 표만
     Audience audience;   // 고객 성별·연령대(기본 여성 25~49세) — 주민등록 인구가 있으면 표적 비율을 그 시·군·구 자료로
     double rateFor(const std::string& kind) const;
 };

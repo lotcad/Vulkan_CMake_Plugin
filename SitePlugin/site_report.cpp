@@ -79,6 +79,7 @@ Settings loadSettings() {
     s.joinRate = std::clamp(v.num("joinRate", s.joinRate), 0.0, 1.0);
     if (v.get("concept") && !v.str("concept").empty()) s.concept = v.str("concept");
     if (const mj::Value* u = v.get("useClaude"); u && u->kind == mj::Value::Bool) s.useClaude = u->b;
+    if (const mj::Value* u = v.get("moveOnPick"); u && u->kind == mj::Value::Bool) s.moveOnPick = u->b;
     s.audience.sex = std::clamp(static_cast<int>(v.num("audienceSex", s.audience.sex)), 0, 2);
     s.audience.ageMin = std::clamp(static_cast<int>(v.num("audienceAgeMin", s.audience.ageMin)), 0, 100);
     s.audience.ageMax = std::clamp(static_cast<int>(v.num("audienceAgeMax", s.audience.ageMax)), s.audience.ageMin, 110);
@@ -97,6 +98,7 @@ bool saveSettings(const Settings& s, std::string* err) {
     v.set("joinRate", mj::Value::of(s.joinRate));
     v.set("concept", mj::Value::of(s.concept));
     v.set("useClaude", mj::Value::flag(s.useClaude));
+    v.set("moveOnPick", mj::Value::flag(s.moveOnPick));
     v.set("audienceSex", mj::Value::of(static_cast<double>(s.audience.sex)));
     v.set("audienceAgeMin", mj::Value::of(static_cast<double>(s.audience.ageMin)));
     v.set("audienceAgeMax", mj::Value::of(static_cast<double>(s.audience.ageMax)));
