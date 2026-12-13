@@ -2883,6 +2883,19 @@ namespace {
         g_mapFrame.clear();
     }
 
+    // 엔진 쪽에 상자 맞춤이 있으면 쓴다(옛 엔진에서도 올라가게 이름으로 찾는다)
+    bool zoomToBounds(CAD_GeVec3 lo, CAD_GeVec3 hi, double margin) {
+#ifndef _WIN32
+        using Fn = CAD_Status (*)(CAD_GeVec3, CAD_GeVec3, double);
+        static Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "CAD_ZoomToBounds"));
+        if (hi.z <= lo.z) hi.z = lo.z + 1.0;
+        return fn && fn(lo, hi, margin) == CAD_OK;
+#else
+        (void)lo; (void)hi; (void)margin;
+        return false;
+#endif
+    }
+
     // 엔진 쪽에 탭 이름 바꾸기가 있으면 쓴다(없는 엔진에서도 플러그인이 올라가게 이름으로 찾는다)
     void renameActiveDoc(const char* title) {
 #ifndef _WIN32
@@ -3240,9 +3253,20 @@ namespace {
         // 엔진 open 이 다음 틱에 전체 보기를 예약해 두므로 몇 틱 뒤에(mapFramePost)
         CAD_ZoomExtents();
         if ((real || shaped) && frame.size() >= 3) {
-            g_mapFrame = frame;
-            g_mapFrameTicks = 3;
-            if (CAD_Post(&mapFramePost, nullptr) != CAD_OK) g_mapFrame.clear();
+            // 엔진에 상자 맞춤(CAD_ZoomToBounds — 명령 큐 뒤라 open 의 전체 보기보다 나중)이 있으면 원들의 범위에 바로, 없으면 고르고 맞추는 옛 길
+            CAD_GeVec3 lo{1e300, 1e300, 1e300}, hi{-1e300, -1e300, -1e300};
+            for (uint32_t id : frame) {
+                CAD_GeVec3 a{}, b{};
+                if (CAD_GetBoundsWorld(id, &a, &b) != CAD_OK) continue;
+                lo = {std::min(lo.x, a.x), std::min(lo.y, a.y), std::min(lo.z, a.z)};
+                hi = {std::max(hi.x, b.x), std::max(hi.y, b.y), std::max(hi.z, b.z)};
+            }
+            if (hi.x > lo.x && hi.y > lo.y && zoomToBounds(lo, hi, 0.05)) {}
+            else {
+                g_mapFrame = frame;
+                g_mapFrameTicks = 3;
+                if (CAD_Post(&mapFramePost, nullptr) != CAD_OK) g_mapFrame.clear();
+            }
         }
         std::string s = "[지도] 후보지 " + std::to_string(sites.size()) + "곳 — 객체 " + std::to_string(count) + "개" +
                         (real ? " · 실제 건물 " + withCommas(buildings + shaped) + "동(반경 " + kmText(area.r) +
