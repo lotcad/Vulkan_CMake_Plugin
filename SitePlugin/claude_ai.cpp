@@ -275,7 +275,7 @@ std::string systemPrompt() {
         "between units in metres, want = how many the text asks for, 0 = as many as fit). hasHall false when the business has no "
         "repeated floor equipment; then fill hall with an empty name and zeros.\n"
         "Read counts carefully: '방 2개를 만들어 피부관리 기기를 두고' means 2 rooms that hold skin-care devices, not 2 hall units. "
-        "If a room holds devices or machines, name it accordingly (e.g. 기기실). Add changing rooms (style locker, usually 2) for "
+        "Name a room for skin care, aesthetics or massage 관리실 even when it holds devices; use 기기실 only when the text says 기기실. Add changing rooms (style locker, usually 2) for "
         "fitness, pilates and yoga businesses unless the text says otherwise. Use the default sizes below for known businesses; for "
         "anything else choose realistic Korean commercial sizes.\n"
         "recognized: pick every industry word from the allowed list that matches the business (used to count nearby competitors), "

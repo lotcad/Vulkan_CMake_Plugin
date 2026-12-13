@@ -188,7 +188,8 @@ InteriorProgram parseConcept(const std::string& text) {
             case RuleKind::Room: {
                 RoomSpec rs = r.room;
                 if (count[h.rule] > 0) rs.count = std::min(count[h.rule], 12);
-                if (rs.style == "bed" && text.find("\xEA\xB8\xB0\xEA\xB8\xB0") != std::string::npos) rs.label = "기기실";   // "기기를 두고" → 기기실
+                // '기기실'이라고 쓴 때만 기기실 — "피부관리 기기를 두고" 는 관리실(필라테스 + 관리실 센터, 12/13 사용자)
+                if (rs.style == "bed" && text.find("\xEA\xB8\xB0\xEA\xB8\xB0\xEC\x8B\xA4") != std::string::npos) rs.label = "기기실";
                 p.rooms.push_back(rs);
                 roomsSeen = true;
                 break;

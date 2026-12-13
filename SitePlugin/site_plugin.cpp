@@ -564,6 +564,8 @@ namespace {
         std::set<std::string> cmp;    // ⑤ 비교에 체크한 후보지 글자 — 목록 파일 "compare" 를 syncCompare 가 읽어 둔 것
         std::map<std::string, double> ciLive;   // 끄는 중인 인테리어 슬라이더(ci:…) 값 — 놓으면 목록 파일 custom 에
         bool solo = false;            // 그 공간만 보기
+        double cmpAnim = 1.0;         // ⑤ 비교 분석 막대가 차오르는 정도(0 → 1) — 비교를 바꾸면 0 에서 다시
+        std::chrono::steady_clock::time_point cmpAnimStart;
         site::Settings settings;   // 가중치 · 표적 비율 · 가입률(~/.lotcad/site_settings.json)
     } g_ui;
 
@@ -3425,6 +3427,23 @@ namespace {
         return out;
     }
 
+    // ⑤ 비교 분석 막대 애니메이션 — 비교를 바꾸면 2.6초 동안 '데이터 분석 중' 막대가 차고 요인 막대가 자란다(틱마다 패널 다시)
+    constexpr double kCmpAnimSec = 2.6;
+    bool g_cmpAnimPosted = false;
+    void cmpAnimTick(void*) {
+        g_cmpAnimPosted = false;
+        const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_ui.cmpAnimStart).count() / kCmpAnimSec;
+        g_ui.cmpAnim = std::clamp(t, 0.0, 1.0);
+        refreshPanel();
+        if (g_ui.cmpAnim < 1.0 && CAD_Post(&cmpAnimTick, nullptr) == CAD_OK) g_cmpAnimPosted = true;
+    }
+    void startCmpAnim() {
+        g_ui.cmpAnimStart = std::chrono::steady_clock::now();
+        g_ui.cmpAnim = 0.0;
+        if (!g_cmpAnimPosted && CAD_Post(&cmpAnimTick, nullptr) == CAD_OK) g_cmpAnimPosted = true;
+        if (!g_cmpAnimPosted) g_ui.cmpAnim = 1.0;
+    }
+
     // ⑤ 비교 — 체크한 후보지를 요인마다 한 줄에 나란히(★ = 그 요인에서 가장 좋은 곳, ● = 지금 고른 곳)
     // 점수는 체크한 곳끼리 다시 매긴다(요인 점수가 '후보 중 최대'에 맞춘 값이라) — 보고서도 체크한 곳만, 같은 점수
     void addCompare(mj::Value& rows, const std::vector<mj::Value>& all, const std::vector<site::Ranked>& ranked) {
@@ -3438,48 +3457,118 @@ namespace {
         const auto rk = site::rankCandidates(sub, g_ui.settings);
         std::vector<const site::Ranked*> rs;
         for (const auto& r : rk) rs.push_back(&r);
-        rows.a.push_back(textRow("비교 " + std::to_string(rs.size()) + "곳 — 점수는 체크한 곳끼리 매김 (★ 가장 좋음 · ● 지금 고른 곳)", "accent"));
-        // 값(없으면 NaN) · 큰 값이 좋은가 · 글로 쓰기
-        auto line = [&](const std::string& name, auto valueOf, bool higherBetter, auto textOf) {
+        // 분석 대시보드 — 근거 자료 → 분석 중 막대 → 종합 점수 → 요인마다 후보지별 막대(★ 가장 좋음) → 결론
+        const double anim = g_ui.cmpAnim;
+        const double grow = 1.0 - std::pow(1.0 - std::clamp(anim / 0.85, 0.0, 1.0), 3.0);   // 막대가 자라는 정도(끝에 느려짐)
+        auto letterOf = [&](const site::Ranked& r) { return cands[r.index].str("letter"); };
+        auto colorOf = [&](std::size_t i) {
+            const site::Rgb3 c = rankColor(static_cast<int>(i) + 1);
+            char b[8];
+            std::snprintf(b, sizeof b, "#%02X%02X%02X", int(c.r * 255), int(c.g * 255), int(c.b * 255));
+            return std::string(b);
+        };
+        auto bar = [&](double v, const std::string& label) {
+            mj::Value pr = row("progress", label);
+            pr.set("v", mj::Value::of(std::clamp(v, 0.0, 1.0) * grow));
+            rows.a.push_back(std::move(pr));
+        };
+        rows.a.push_back(textRow("분석 결과 — " + std::to_string(rs.size()) + "곳 비교 (체크한 곳끼리 점수 매김 · ★ 가장 좋음 · ● 지금 고른 곳)", "accent"));
+        // 근거 자료 — 후보지마다 읽은 건물·고객·경쟁 가게·근무 인원
+        for (std::size_t i = 0; i < rs.size(); ++i) {
+            const auto& c = cands[rs[i]->index];
+            rows.a.push_back(textRow(std::string(letterOf(*rs[i]) == g_ui.sel ? "● " : "") + letterOf(*rs[i]) + " 자료: 반경 " + withCommas(c.num("radius", 500)) + " m 건물 " +
+                                         withCommas(c.num("buildings")) + "동 · 고객 건물 " + std::to_string(site::activeCustomers(c).size()) + "곳 · 경쟁 가게 " +
+                                         (rs[i]->compCount >= 0 ? withCommas(rs[i]->compCount) + "곳" : std::string("-")) + " · 근무 " + withCommas(site::peopleOf(c)) + "명",
+                                     colorOf(i).c_str()));
+        }
+        if (anim < 1.0) {
+            static const char* steps[] = {"건물 자료 읽는 중", "표적 고객 세는 중", "경쟁 가게 견주는 중", "고객까지 거리 재는 중", "규모·배치 견주는 중", "점수 매기는 중"};
+            const int k = std::min(5, static_cast<int>(anim * 6));
+            mj::Value pr = row("progress", std::string("데이터 분석 중 — ") + steps[k] + "…");
+            pr.set("v", mj::Value::of(anim));
+            rows.a.push_back(std::move(pr));
+        }
+        const site::Settings& w = g_ui.settings;
+        const double wSum = std::max(1e-9, w.wTarget + w.wComp + w.wNear + w.wScale);
+        auto pct = [&](double x) { return std::to_string(static_cast<int>(std::round(x / wSum * 100))) + "%"; };
+        // 한 요인 — 제목 줄 + 후보지마다 막대(raw 값 ÷ 가장 큰 값) · 글 = 값 · 요인 점수
+        auto factor = [&](const std::string& title, auto valueOf, bool higherBetter, auto textOf, auto subOf) {
             std::vector<double> v;
+            double mx = 0;
             bool any = false;
-            for (const auto* r : rs) { v.push_back(valueOf(*r)); any |= !std::isnan(v.back()); }
+            for (const auto* r : rs) { v.push_back(valueOf(*r)); if (!std::isnan(v.back())) { any = true; mx = std::max(mx, v.back()); } }
             if (!any) return;
             double best = higherBetter ? -1e300 : 1e300;
             for (double x : v) if (!std::isnan(x)) best = higherBetter ? std::max(best, x) : std::min(best, x);
             int nBest = 0;
             for (double x : v) nBest += !std::isnan(x) && std::abs(x - best) < 1e-9;
-            std::string s = name + "  ";
+            rows.a.push_back(textRow(title + (higherBetter ? " — 많을수록 좋음" : " — 적을수록 좋음")));
             for (std::size_t i = 0; i < rs.size(); ++i) {
-                const std::string L = cands[rs[i]->index].str("letter");
-                s += (i ? " · " : "") + std::string(L == g_ui.sel ? "●" : "") + L + " " + (std::isnan(v[i]) ? std::string("-") : textOf(*rs[i], v[i])) +
-                     (!std::isnan(v[i]) && nBest < static_cast<int>(rs.size()) && std::abs(v[i] - best) < 1e-9 ? "★" : "");
+                const bool star = !std::isnan(v[i]) && nBest < static_cast<int>(rs.size()) && std::abs(v[i] - best) < 1e-9;
+                const double sub = subOf(*rs[i]);
+                bar(std::isnan(v[i]) || mx <= 0 ? 0.0 : v[i] / mx,
+                    letterOf(*rs[i]) + "  " + (std::isnan(v[i]) ? std::string("자료 없음") : textOf(*rs[i], v[i])) +
+                        (std::isnan(sub) ? std::string() : "  ·  요인 " + std::to_string(static_cast<int>(std::round(sub * 100))) + "점") + (star ? "  ★" : ""));
             }
-            rows.a.push_back(textRow(s));
         };
         const double nan = std::nan("");
-        auto num = [](const site::Ranked&, double x) { return withCommas(x); };
-        line("점수", [](const site::Ranked& r) { return r.score; }, true, [](const site::Ranked&, double x) { return withCommas(x) + "점"; });
-        line("표적 고객", [](const site::Ranked& r) { return r.targetPeople; }, true, [](const site::Ranked&, double x) { return withCommas(x) + "명"; });
-        line("경쟁(표적 1천 명당)", [&](const site::Ranked& r) { return r.compCount >= 0 ? r.compPer : nan; }, false,
-             [](const site::Ranked& r, double x) {
-                 char b[32];
-                 std::snprintf(b, sizeof b, "%.1f", x);
-                 return std::string(b) + "(" + withCommas(r.compCount) + "곳)";
-             });
-        line("고객까지 걸어서", [&](const site::Ranked& r) { return r.walk > 0 ? r.walk : nan; }, false,
-             [](const site::Ranked&, double x) { return std::to_string(static_cast<int>(x + 0.5)) + "분"; });
-        line("들어가는 기구", [&](const site::Ranked& r) { return r.hall >= 0 ? static_cast<double>(r.hall) : nan; }, true,
-             [&](const site::Ranked& r, double x) {
-                 const mj::Value* st = cands[r.index].get("store");
-                 const mj::Value* h = st ? st->get("hall") : nullptr;
-                 return (h ? h->str("name") + " " : std::string()) + withCommas(x) + "대";
-             });
-        line("쓸 수 있는 넓이", [&](const site::Ranked& r) {
-                 const mj::Value* st = cands[r.index].get("store");
-                 return st && st->num("area") > 0 ? st->num("area") : nan;
-             }, true, [](const site::Ranked&, double x) { return withCommas(x) + " m²"; });
-        line("근무 인원", [&](const site::Ranked& r) { return static_cast<double>(site::peopleOf(cands[r.index])); }, true, num);
+        auto none = [&](const site::Ranked&) { return nan; };
+        // 종합 점수
+        rows.a.push_back(textRow("종합 점수 (표적 " + pct(w.wTarget) + " · 경쟁 " + pct(w.wComp) + " · 가까움 " + pct(w.wNear) + " · 규모 " + pct(w.wScale) + ")", "accent"));
+        for (std::size_t i = 0; i < rs.size(); ++i)
+            bar(rs[i]->score / 100.0, std::to_string(i + 1) + "위  " + letterOf(*rs[i]) + "  " + withCommas(rs[i]->score) + "점" + (i == 0 ? "  ★" : ""));
+        // 결론 — 1위가 2위보다 나은 점(배수)
+        if (anim >= 1.0 && rs.size() >= 2) {
+            const auto& a = *rs[0];
+            const auto& b = *rs[1];
+            std::vector<std::string> why;
+            char t[64];
+            if (a.targetPeople > 0 && b.targetPeople > 0 && a.targetPeople > b.targetPeople * 1.1) { std::snprintf(t, sizeof t, "표적 고객 %.1f배", a.targetPeople / b.targetPeople); why.push_back(t); }
+            if (a.compCount >= 0 && b.compCount >= 0 && a.compPer > 0 && b.compPer > a.compPer * 1.1) { std::snprintf(t, sizeof t, "경쟁 1/%.1f", b.compPer / a.compPer); why.push_back(t); }
+            if (a.walk > 0 && b.walk > a.walk * 1.1) why.push_back("걸어서 " + std::to_string(static_cast<int>(a.walk + 0.5)) + "분 vs " + std::to_string(static_cast<int>(b.walk + 0.5)) + "분");
+            if (a.hall > b.hall && b.hall >= 0) why.push_back("기구 " + std::to_string(a.hall) + "대 vs " + std::to_string(b.hall) + "대");
+            std::string s = "결론 → " + letterOf(a) + " 를 권합니다 (" + withCommas(a.score) + "점 vs " + withCommas(b.score) + "점";
+            for (const auto& x : why) s += " · " + x;
+            rows.a.push_back(textRow(s + ")", "ok"));
+            for (std::size_t i = 1; i < rs.size(); ++i) {   // 진 곳이 더 나은 요인
+                const auto& r = *rs[i];
+                std::vector<std::string> plus;
+                if (r.targetPeople > a.targetPeople) plus.push_back("표적 고객");
+                if (r.compCount >= 0 && a.compCount >= 0 && r.compPer < a.compPer) plus.push_back("경쟁");
+                if (r.walk > 0 && a.walk > 0 && r.walk < a.walk) plus.push_back("가까움");
+                if (r.hall > a.hall) plus.push_back("규모");
+                if (!plus.empty()) {
+                    std::string q;
+                    for (const auto& x : plus) q += (q.empty() ? "" : "·") + x;
+                    rows.a.push_back(textRow("   " + letterOf(r) + " 가 나은 점: " + q, "muted"));
+                }
+            }
+        }
+        factor("표적 고객(" + pct(w.wTarget) + ")", [](const site::Ranked& r) { return r.targetPeople; }, true,
+               [](const site::Ranked&, double x) { return withCommas(x) + "명"; }, [](const site::Ranked& r) { return r.target; });
+        factor("경쟁 — 표적 1천 명당 가게(" + pct(w.wComp) + ")", [&](const site::Ranked& r) { return r.compCount >= 0 ? r.compPer : nan; }, false,
+               [](const site::Ranked& r, double x) {
+                   char b[32];
+                   std::snprintf(b, sizeof b, "%.1f곳", x);
+                   return std::string(b) + " (반경 안 " + withCommas(r.compCount) + "곳)";
+               },
+               [&](const site::Ranked& r) { return r.compCount >= 0 ? r.comp : nan; });
+        factor("고객까지 걸어서(" + pct(w.wNear) + ")", [&](const site::Ranked& r) { return r.walk > 0 ? r.walk : nan; }, false,
+               [](const site::Ranked& r, double x) { return std::to_string(static_cast<int>(x + 0.5)) + "분 (평균 " + withCommas(r.avgDist) + " m)"; },
+               [](const site::Ranked& r) { return r.near; });
+        factor("들어가는 기구 — 규모(" + pct(w.wScale) + ")", [&](const site::Ranked& r) { return r.hall >= 0 ? static_cast<double>(r.hall) : nan; }, true,
+               [&](const site::Ranked& r, double x) {
+                   const mj::Value* st = cands[r.index].get("store");
+                   const mj::Value* h = st ? st->get("hall") : nullptr;
+                   return (h ? h->str("name") + " " : std::string()) + withCommas(x) + "대";
+               },
+               [](const site::Ranked& r) { return r.scale; });
+        factor("쓸 수 있는 넓이", [&](const site::Ranked& r) {
+                   const mj::Value* st = cands[r.index].get("store");
+                   return st && st->num("area") > 0 ? st->num("area") : nan;
+               }, true, [](const site::Ranked&, double x) { return withCommas(x) + " m²"; }, none);
+        factor("근무 인원(반경 안 업무시설)", [&](const site::Ranked& r) { return static_cast<double>(site::peopleOf(cands[r.index])); }, true,
+               [](const site::Ranked&, double x) { return withCommas(x) + "명"; }, none);
         // 층 · 대기업은 좋고 나쁨이 없어 ★ 없이
         std::string fl = "층  ", corp = "대기업  ";
         bool anyCorp = false;
@@ -3970,10 +4059,12 @@ namespace {
             const std::string L = what.substr(4);
             const bool on = v && v->b;
             setCompareFlags([&](const std::string& x, bool cur, bool) { return x == L ? on : cur; });
+            startCmpAnim();
         }
         else if (what == "cmpAll" || what == "cmpNone") {
             const bool on = what == "cmpAll";
             setCompareFlags([&](const std::string&, bool, bool) { return on; });
+            if (on) startCmpAnim();
         }
         else if (what.rfind("pick:", 0) == 0) {
             g_ui.sel = what.substr(5);
