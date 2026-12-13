@@ -491,7 +491,7 @@ bool recordsOfA1(const std::vector<ShpFile>& files, const std::vector<std::strin
 }  // namespace
 
 std::vector<Building> buildingsWithin(const std::vector<ShpFile>& files, double cx, double cy, double r,
-                                      const std::atomic<bool>* cancel, std::string* err) {
+                                      const std::atomic<bool>* cancel, std::string* err, bool withShape) {
     std::vector<Building> out;
     const double r2 = r * r;
     for (size_t fi = 0; fi < files.size(); ++fi) {
@@ -507,6 +507,7 @@ std::vector<Building> buildingsWithin(const std::vector<ShpFile>& files, double 
         if ((nx - cx) * (nx - cx) + (ny - cy) * (ny - cy) > r2) continue;
         shp.seekg(100);
         std::vector<std::pair<uint32_t, std::pair<double, double>>> inside;   // 레코드 · 가운데
+        std::vector<std::vector<std::vector<std::pair<double, double>>>> shapes;   // withShape — inside 와 나란히
         std::vector<char> buf;
         size_t pos = 0;
         bool eof = false;
@@ -536,7 +537,28 @@ std::vector<Building> buildingsWithin(const std::vector<ShpFile>& files, double 
             double b[4];
             std::memcpy(b, c + 4, sizeof b);   // 리틀 엔디언
             const double mx = 0.5 * (b[0] + b[2]), my = 0.5 * (b[1] + b[3]);
-            if ((mx - cx) * (mx - cx) + (my - cy) * (my - cy) <= r2) inside.push_back({rec, {mx, my}});
+            if ((mx - cx) * (mx - cx) + (my - cy) * (my - cy) > r2) continue;
+            inside.push_back({rec, {mx, my}});
+            if (!withShape) continue;
+            auto& rings = shapes.emplace_back();
+            if (type % 10 != 5 || len < 44) continue;
+            int32_t np = 0, npt = 0;
+            std::memcpy(&np, c + 36, 4);
+            std::memcpy(&npt, c + 40, 4);
+            if (np <= 0 || npt < 3 || 44 + static_cast<size_t>(np) * 4 + static_cast<size_t>(npt) * 16 > len) continue;
+            for (int32_t k = 0; k < np; ++k) {
+                int32_t s0 = 0, s1 = npt;
+                std::memcpy(&s0, c + 44 + k * 4, 4);
+                if (k + 1 < np) std::memcpy(&s1, c + 44 + (k + 1) * 4, 4);
+                auto& ring = rings.emplace_back();
+                for (int32_t q = std::max(0, s0); q < s1 && q < npt; ++q) {
+                    double xy[2];
+                    std::memcpy(xy, c + 44 + static_cast<size_t>(np) * 4 + static_cast<size_t>(q) * 16, 16);
+                    ring.push_back({xy[0], xy[1]});
+                }
+                if (ring.size() > 1 && ring.front() == ring.back()) ring.pop_back();
+                if (ring.size() < 3) rings.pop_back();
+            }
         }
         if (inside.empty()) continue;
         // 2) 그 레코드만 .dbf 에서
@@ -546,9 +568,10 @@ std::vector<Building> buildingsWithin(const std::vector<ShpFile>& files, double 
         if (!in || !readLayout(in, L, e)) { if (err) *err = files[fi].dbf + ": " + e; continue; }
         const Field *fId = L.get("A1"), *fPnu = L.get("A2"), *fDong = L.get("A4"), *fJibun = L.get("A5"), *fSan = L.get("A6"),
                     *fUse = L.get("A9"), *fFoot = L.get("A12"), *fArea = L.get("A14"), *fName = L.get("A24"),
-                    *fBlock = L.get("A25"), *fFloors = L.get("A26");
+                    *fBlock = L.get("A25"), *fFloors = L.get("A26"), *fHeight = L.get("A16");
         std::vector<char> rbuf(L.recordLen);
-        for (const auto& [rec, c] : inside) {
+        for (size_t ii = 0; ii < inside.size(); ++ii) {
+            const auto& [rec, c] = inside[ii];
             if (rec >= L.count) continue;
             in.seekg(static_cast<std::streamoff>(L.headerLen) + static_cast<std::streamoff>(rec) * static_cast<std::streamoff>(L.recordLen));
             if (!in.read(rbuf.data(), static_cast<std::streamsize>(L.recordLen))) break;
@@ -571,6 +594,8 @@ std::vector<Building> buildingsWithin(const std::vector<ShpFile>& files, double 
             b.cx = c.first;
             b.cy = c.second;
             b.dist = std::hypot(c.first - cx, c.second - cy);
+            if (fHeight) b.height = num(fHeight);
+            if (withShape && ii < shapes.size()) b.rings = std::move(shapes[ii]);
             out.push_back(std::move(b));
         }
     }

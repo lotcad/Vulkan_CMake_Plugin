@@ -76,7 +76,7 @@ std::string findRoadFile(const std::vector<std::string>& folders) {
 }
 
 std::vector<Road> roadsWithin(const std::string& shp, double cx, double cy, double r, int maxClass,
-                              const std::atomic<bool>* cancel, std::string* err) {
+                              const std::vector<RoadDetail>& detail, const std::atomic<bool>* cancel, std::string* err) {
     std::vector<Road> out;
     const fs::path sp = fs::u8path(shp);
     fs::path dp = sp, pp = sp, cp = sp;
@@ -212,8 +212,24 @@ std::vector<Road> roadsWithin(const std::string& shp, double cx, double cy, doub
                 }
             }
         }
-        if (cls > maxClass) continue;
-        for (auto& run : h.runs) out.push_back(Road{cls, name, std::move(run)});
+        if (cls <= maxClass) {
+            for (auto& run : h.runs) out.push_back(Road{cls, name, std::move(run)});
+            continue;
+        }
+        // 작은 길 — 후보지 원 안에 드는 선분만 이어서
+        for (const auto& run : h.runs) {
+            std::vector<std::pair<double, double>> part;
+            for (std::size_t q = 1; q < run.size(); ++q) {
+                bool in = false;
+                for (const auto& dd : detail)
+                    if (segDist(dd.cx, dd.cy, run[q - 1].first, run[q - 1].second, run[q].first, run[q].second) <= dd.r) { in = true; break; }
+                if (in) {
+                    if (part.empty()) part.push_back(run[q - 1]);
+                    part.push_back(run[q]);
+                } else if (!part.empty()) { out.push_back(Road{cls, name, std::move(part)}); part.clear(); }
+            }
+            if (part.size() >= 2) out.push_back(Road{cls, name, std::move(part)});
+        }
     }
     return out;
 }

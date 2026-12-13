@@ -89,10 +89,13 @@ struct Building {
     int floors = 0;         // A26 지상 층수
     double cx = 0, cy = 0;  // 상자 가운데(파일 좌표 m)
     double dist = 0;        // 중심에서 m
+    double height = 0;      // A16 높이 m(0 = 모름)
+    std::vector<std::vector<std::pair<double, double>>> rings;   // withShape 일 때만 — 고리마다 점(파일 좌표 m, 닫는 점 뺌)
 };
 // 상자 가운데가 (cx,cy) 반경 r 안인 건물 — 모든 파일(서울·경기 모두 EPSG:5186 이라 경계를 넘어도 된다)
+// withShape = 윤곽(rings)도 담는다(후보지 지도에서 엔진 열기 없이 실제 모양으로 그릴 때)
 std::vector<Building> buildingsWithin(const std::vector<ShpFile>& files, double cx, double cy, double r,
-                                      const std::atomic<bool>* cancel, std::string* err);
+                                      const std::atomic<bool>* cancel, std::string* err, bool withShape = false);
 
 // UTF-8 ↔ CP949 (macOS·Linux = iconv, Windows = 코드페이지 949)
 std::string utf8ToCp949(const std::string& s);
