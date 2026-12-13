@@ -161,6 +161,7 @@ namespace {
     std::vector<std::size_t> comparedIndices(const std::vector<mj::Value>& cands, const std::vector<site::Ranked>& ranked);
     bool g_keepView = false;      // 패널에서 후보지 인테리어를 고쳐 다시 놓을 땐 시점을 그대로
     void applySolo(bool focus);   // "그 공간만 보기" — 고른 후보지 배치만 남기고 숨김(꺼져 있으면 숨긴 것을 되살리기만)
+    void applyCut(bool focus);    // "위층 잘라 보기" — 고른 후보지 그 층 천장 위를 엔진 실시간 단면으로 잘라 냄(꺼져 있으면 단면을 끄기만)
     std::string g_status;  // 패널 맨 위 알림(마지막 출력의 첫 줄)
 
     void print(const std::string& s) {
@@ -565,6 +566,7 @@ namespace {
         std::set<std::string> cmp;    // ⑤ 비교에 체크한 후보지 글자 — 목록 파일 "compare" 를 syncCompare 가 읽어 둔 것
         std::map<std::string, double> ciLive;   // 끄는 중인 인테리어 슬라이더(ci:…) 값 — 놓으면 목록 파일 custom 에
         bool solo = false;            // 그 공간만 보기
+        bool cut = false;             // 위층 잘라 보기
         double cmpAnim = 1.0;         // ⑤ 비교 분석 막대가 차오르는 정도(0 → 1) — 비교를 바꾸면 0 에서 다시
         std::chrono::steady_clock::time_point cmpAnimStart;
         site::Settings settings;   // 가중치 · 표적 비율 · 가입률(~/.lotcad/site_settings.json)
@@ -1582,6 +1584,7 @@ namespace {
         }
         g_olRelayout = false;
         applySolo(false);   // 그 공간만 보는 중이면 새 배치를 기준으로 다시
+        applyCut(false);    // 위층을 잘라 보는 중이면 새 바닥판 높이로
         g_int.summary = std::to_string(floor) + "층 · " + fp.summary;
         g_siteFloors[a1] = FloorInfo{floor, floors, prog.concept, fp.summary};
         updateCandidateFloor(a1, building);
@@ -2573,6 +2576,67 @@ namespace {
             CAD_SetView(CAD_VIEW_ISOMETRIC);
             CAD_FocusSelected();
             print("[그 공간만] " + g_ui.sel + " " + std::to_string(floor) + "층 배치만 보입니다 — 숨긴 객체 " + std::to_string(n) + "개(끄면 되살림)");
+        }
+    }
+
+    // ── 위층 잘라 보기 ─────────────────────────────────────────────────────
+    // 1층 배치는 그 위 층들(건물 한 덩어리 돌출)에 가려 안 보인다. 엔진 실시간 단면(Z 평면)을 바닥판 + kCutAbove 에 걸어
+    // 그 위를 잘라 낸다 — 숨기지 않으니 건물 벽·이웃 건물·도로는 그대로 둘레에 남는다(모두 같은 높이에서 잘림).
+    // 단면 상태는 탭마다가 아니라 엔진에 하나라, 탭을 바꾸면(패널 다시 그림) 그 탭 배치 높이로 다시 걸거나 없으면 푼다.
+    // 내가 건 것만 푼다(g_cut.on) — 사용자가 section 명령으로 건 단면은 이 기능을 켜지 않으면 건드리지 않는다.
+    constexpr double kCutAbove = 2700.0;   // 칸막이 벽 2.4 m 가 통째로 보이게 그 조금 위(mm)
+    struct CutState { bool on = false; std::string key; uint32_t plate = 0; double z = 0; };
+    CutState g_cut;
+
+    void cutOff() {
+        if (!g_cut.on) return;
+        CAD_SetSection(CAD_SECTION_OFF, 2, 0.0, false, 0.0);
+        g_cut = {};
+    }
+
+    void applyCut(bool focus) {
+        if (!g_ui.cut || g_ui.sel.empty()) { cutOff(); return; }
+        std::vector<mj::Value> reg;
+        std::size_t at = 0;
+        if (!findCandidate(g_ui.sel, reg, at)) { cutOff(); return; }
+        const std::string a1 = reg[at].str("a1");
+        const int floor = std::max(1, static_cast<int>(reg[at].num("floor", 1)));
+        const std::string key = docKey() + "|" + a1 + "|" + std::to_string(floor);
+        if (g_cut.on && g_cut.key == key && !focus) {   // 같은 탭·같은 배치 — 바닥판이 그대로면 다시 찾지 않는다(패널은 자주 다시 그린다)
+            bool ex = false;
+            CAD_GeVec3 mn{}, mx{};
+            if (CAD_ObjectExists(g_cut.plate, &ex) == CAD_OK && ex && CAD_EntityGetExtents(g_cut.plate, &mn, &mx) == CAD_OK &&
+                std::fabs(mn.z + kCutAbove - g_cut.z) < 1.0) return;
+        }
+        uint32_t plate = 0;
+        interiorIdsOf(a1, floor, allObjectIds(), &plate);
+        CAD_GeVec3 mn{}, mx{};
+        if (!plate || CAD_EntityGetExtents(plate, &mn, &mx) != CAD_OK) {
+            cutOff();
+            if (focus) print("[위층 잘라 보기] 이 탭에 " + g_ui.sel + " " + std::to_string(floor) + "층 배치가 없습니다 — 이름을 누르면 가서 놓고 그 위를 자릅니다");
+            return;
+        }
+        const double z = mn.z + kCutAbove;
+        if (!g_cut.on || std::fabs(g_cut.z - z) >= 1.0) {
+            CAD_SetSectionOptions(false, false);   // 화살표 없이, 고른 것만이 아니라 장면 전체를
+            if (CAD_SetSection(CAD_SECTION_PLANE, 2, z, false, 0.0) != CAD_OK) {
+                print("[위층 잘라 보기] 단면을 못 걸었습니다: " + lastError());
+                cutOff();
+                return;
+            }
+        }
+        g_cut.on = true;
+        g_cut.key = key;
+        g_cut.plate = plate;
+        g_cut.z = z;
+        if (focus) {
+            CAD_SetSelection(&plate, 1, CAD_SELECT_REPLACE);
+            CAD_SetView(CAD_VIEW_ISOMETRIC);
+            CAD_FocusSelected();
+            char m[64];
+            std::snprintf(m, sizeof m, "%.1f m", kCutAbove / 1000.0);
+            print("[위층 잘라 보기] " + g_ui.sel + " " + std::to_string(floor) + "층 바닥 위 " + m +
+                  " 부터 위를 잘라 냈습니다 — 건물·이웃은 그대로(같은 높이에서 잘림), 끄면 되돌림");
         }
     }
 
@@ -3909,6 +3973,11 @@ namespace {
             ck.set("v", mj::Value::flag(g_ui.solo));
             add(std::move(ck));
         }
+        {
+            mj::Value ck = row("check", "위층 잘라 보기 — 이 층 천장 위를 잘라 건물·이웃은 그대로 두고 안을 봄", "cut");
+            ck.set("v", mj::Value::flag(g_ui.cut));
+            add(std::move(ck));
+        }
     }
 
     // 후보지 custom 고치기 — fn 이 비운(null·빈 객체) custom 은 지운다
@@ -3929,6 +3998,7 @@ namespace {
     void refreshPanel() {
         if (!g_ui.item || g_ui.drawing) return;
         if (!g_ui.solo && !g_soloHidden.empty()) soloRestoreHere();   // 다른 탭에서 끈 그 공간만 보기 — 이 탭으로 오면 되살린다
+        if (g_ui.cut || g_cut.on) applyCut(false);   // 단면은 탭마다가 아니라 엔진 하나 — 탭을 바꾸면 이 탭 배치 높이로(없으면 끔)
         g_ui.drawing = true;
         const bool busy = g_busy;
         mj::Value rows = mj::Value::array();
@@ -4281,6 +4351,7 @@ namespace {
         g_ui.confirmRm.clear();
         g_ui.ciLive.clear();
         if (g_ui.solo) applySolo(false);
+        if (g_ui.cut) applyCut(false);
     }
 
     void onPanelEvent(int kind, uint32_t id, void*) {
@@ -4345,7 +4416,9 @@ namespace {
             g_ui.ciLive.clear();
             if (g_ui.settings.moveOnPick) focusCandidate(g_ui.sel);   // 끄면 패널만 — 시점은 "건물로 가기"로
             if (g_ui.solo) applySolo(!g_ui.settings.moveOnPick);      // 옮겼으면 시점은 이미 그 건물
+            if (g_ui.cut) applyCut(false);
         }
+        else if (what == "cut" && v) { g_ui.cut = v->b; applyCut(g_ui.cut); if (!g_ui.cut) print("[위층 잘라 보기] 껐습니다 — 단면을 풀었습니다"); }
         else if (what == "solo" && v) { g_ui.solo = v->b; applySolo(g_ui.solo); if (!g_ui.solo) print("[그 공간만] 껐습니다 — 숨긴 것을 되살렸습니다"); }
         else if (what == "mini" && text == "moved") {   // 미니뷰 안에서 끌어 옮김 — 가구만, 바닥·벽·외곽선은 되돌린다
             const uint32_t obj = static_cast<uint32_t>(in.num("obj"));
@@ -4532,6 +4605,8 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
 LOT_PLUGIN_ABI_EXPORT void CAD_PluginUnload(void) {
     g_ui.solo = false;
     soloRestoreHere();   // 그 공간만 보기로 숨긴 것을 되살리고 나간다
+    g_ui.cut = false;
+    cutOff();            // 위층 잘라 보기로 건 단면도 풀고 나간다
     g_cancel = true;
     if (g_worker.joinable()) g_worker.join();
     g_choices.clear();
