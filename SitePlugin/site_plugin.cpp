@@ -4961,13 +4961,6 @@ namespace {
         add(row("sep"));
         add(buttonRow("ie:top", "위에서 보기", true));
         add(buttonRow("ie:iso", "비스듬히 보기", true, true));
-        add(row("sep"));
-        // 확장 예정 안내 (12/14 사용자 요청) — 구상: 배치는 한 덩어리, 디테일은 블록 편집처럼 들어가서, 평면도·입면도
-        add(textRow("확장 예정", "accent"));
-        add(textRow("· 디테일 편집 — 블록 편집처럼 배치 안으로 들어가 CAD 명령(이동·복사·배열·치수)으로 고치기, 밖에서는 한 덩어리", "muted"));
-        add(textRow("· 평면도 · 입면도 — 배치에서 바로 도면으로 뽑기", "muted"));
-        add(textRow("· 실측·기존 도면(DWG·PDF) 불러와 그 위에 배치", "muted"));
-        add(textRow("· 물량 · 견적 — 칸막이 길이·바닥 면적·가구 수량", "muted"));
     }
 
     // 탭을 바꿨으면 — 이 탭에 놓인 고른 후보지 배치가 지금 설정과 다르면(다른 탭에서 고쳤으면) 다시 배치
