@@ -129,6 +129,10 @@ SnapResult snapPlace(const FloorPlan& fp, PlanBox& b, double gap);
 // 벽에 붙이기 — 사방에서 가장 가까운 벽(영역 가장자리·벽 상자) 쪽으로 밀어 붙인다. 붙일 벽이 없으면 false
 bool pushToWall(const FloorPlan& fp, PlanBox& b);
 
+// 평면 ↔ JSON(지역 m, cm 까지) — 후보지 store.plan(고정 반영 전 배치) · 배치안. 보고서가 평면도로 그린다(ox·oy·ax·ay 는 안 남김)
+mj::Value planToJson(const FloorPlan& fp);
+FloorPlan planFromJson(const mj::Value& v);
+
 // 통로 검사 — 입구에서 사람이 걸어 닿을 수 있나(가구 열쇠, 없으면 이름). blocked = 60 cm 길도 없음 · narrow = 가구 사이 80 cm 미만으로만 닿음.
 // entryOk = 입구 둘레에 설 자리가 있음 · checked = 검사함(영역이 너무 넓으면 건너뜀)
 // tight = 마주 보는 가구 사이 60 cm 미만(홀 기구끼리 · 손으로 놓은 가구가 낀 쌍) — 열쇠 쌍과 틈(m)

@@ -1,10 +1,12 @@
 #include "site_report.h"
 
 #include "pdf_doc.h"
+#include "interior_layout.h"
 
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <set>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -367,7 +369,116 @@ namespace {
         }
         void right(double x, double yy, double size, const std::string& s, pdf::Rgb c) { d.text(x - d.textWidth(s, size), yy, size, s, c); }
     };
+
+    // ── 평면도(가상 배치) ── store.plan(고정 반영 전) + 지금 고정 가구 → 통로 검사까지
+    struct PlanView { FloorPlan fp; AisleResult aisle; std::string hallName; bool ok = false; };
+    PlanView planOf(const mj::Value& plan, const mj::Value* custom, int floor, const std::string& hallName) {
+        PlanView pv;
+        pv.fp = planFromJson(plan);
+        if (!pv.fp.ok) return pv;
+        pv.hallName = hallName;
+        if (custom && custom->kind == mj::Value::Object)
+            if (const mj::Value* all = custom->get("pins"); all && all->kind == mj::Value::Object)
+                if (const mj::Value* f = all->get(std::to_string(floor))) applyPins(pv.fp, pinsFromJson(*f), hallName);
+        pv.aisle = checkAisles(pv.fp, hallName);
+        pv.ok = true;
+        return pv;
+    }
+    std::string aisleText(const AisleResult& a) {
+        if (!a.checked) return a.entryOk ? "통로: 구획이 넓어 검사 안 함" : "통로: 입구 둘레에 설 자리 없음";
+        if (a.blocked.empty() && a.narrow.empty() && a.tight.empty()) return "통로: 모든 가구에 걸어서 닿고 기구 사이 60 cm 이상";
+        std::string t = "통로:";
+        if (!a.blocked.empty()) t += " 막힘 " + std::to_string(a.blocked.size()) + "개";
+        if (!a.narrow.empty()) t += " 좁음(80 cm 미만) " + std::to_string(a.narrow.size()) + "개";
+        if (!a.tight.empty()) t += " 틈 60 cm 미만 " + std::to_string(a.tight.size()) + "곳";
+        return t + " (빨간 테두리)";
+    }
+    // (x, y) 왼쪽 위에서 w × h 칸에 맞춰 — u 오른쪽, v 위로. 걸린 가구는 빨간 테두리, 5 m 축척 막대
+    void drawPlan(pdf::Doc& d, const PlanView& pv, double x, double y, double w, double h, bool labels) {
+        const FloorPlan& fp = pv.fp;
+        double mnU = fp.u0, mxU = fp.u1, mnV = fp.v0, mxV = fp.v1;
+        for (const auto& r : fp.ringsLocal)
+            for (const auto& p : r) { mnU = std::min(mnU, p.first); mxU = std::max(mxU, p.first); mnV = std::min(mnV, p.second); mxV = std::max(mxV, p.second); }
+        if (mxU - mnU < 0.5 || mxV - mnV < 0.5) return;
+        const double barH = 14;
+        const double s = std::min(w / (mxU - mnU), (h - barH) / (mxV - mnV));
+        const double ox = x + (w - (mxU - mnU) * s) / 2, oy = y + (h - barH - (mxV - mnV) * s) / 2;
+        auto X = [&](double u) { return ox + (u - mnU) * s; };
+        auto Y = [&](double v) { return oy + (mxV - v) * s; };
+        std::set<std::string> bad;
+        for (const auto& k : pv.aisle.blocked) bad.insert(k);
+        for (const auto& k : pv.aisle.narrow) bad.insert(k);
+        for (const auto& t : pv.aisle.tight) { bad.insert(t.first); bad.insert(t.second); }
+        auto rgb = [](const Rgb3& c) { return pdf::Rgb{c.r, c.g, c.b}; };
+        // 바닥(사용 영역 → 방 바닥) · 벽 · 가구 차례로
+        for (int pass = 0; pass < 4; ++pass)
+            for (const auto& b : fp.boxes) {
+                const bool plate = b.cat == "floor" && b.label == "사용 가능 영역";
+                const int want = plate ? 0 : b.cat == "floor" ? 1 : b.cat == "wall" ? 2 : b.cat == "furn" ? 3 : -1;
+                if (want != pass) continue;
+                const double bx = X(b.u - b.w / 2), by = Y(b.v + b.d / 2), bw = b.w * s, bh = b.d * s;
+                if (b.cat == "wall") { d.rect(bx, by, std::max(bw, 0.6), std::max(bh, 0.6), pdf::Rgb{0.30, 0.31, 0.34}); continue; }
+                d.rect(bx, by, bw, bh, rgb(b.color));
+                if (b.cat == "furn") {
+                    const bool isBad = bad.count(b.key.empty() ? b.label : b.key) > 0;
+                    d.strokeRect(bx, by, bw, bh, isBad ? 1.1 : 0.3, isBad ? pdf::Rgb{0.85, 0.12, 0.12} : pdf::Rgb{0.35, 0.33, 0.30});
+                }
+            }
+        for (const auto& r : fp.ringsLocal)   // 건물 윤곽
+            for (std::size_t k = 0; k < r.size(); ++k) {
+                const auto& a = r[k];
+                const auto& b = r[(k + 1) % r.size()];
+                d.line(X(a.first), Y(a.second), X(b.first), Y(b.second), 0.9, pdf::Rgb{0.15, 0.17, 0.22});
+            }
+        if (labels)
+            for (const auto& t : fp.texts) {
+                if (t.size > 0.5) continue;   // 큰 머리글(층·가게 글)은 빼고 방·홀 이름만
+                const double sz = std::clamp(t.size * s * 0.85, 5.0, 8.0);
+                const double tx = X(t.u), ty = Y(t.v);
+                if (tx < x || tx + d.textWidth(t.text, sz) > x + w + 20) continue;
+                d.text(tx, ty, sz, t.text, pdf::Rgb{0.20, 0.25, 0.45});
+            }
+        // 축척 막대 5 m(좁으면 2 m)
+        const double m = (mxU - mnU) * s > 140 ? 5.0 : 2.0;
+        const double bx = x, by = y + h - 4;
+        d.line(bx, by, bx + m * s, by, 1.2, kInk);
+        d.line(bx, by - 3, bx, by + 1, 0.8, kInk);
+        d.line(bx + m * s, by - 3, bx + m * s, by + 1, 0.8, kInk);
+        d.text(bx + m * s + 4, by + 2, 7, std::to_string(static_cast<int>(m)) + " m", kSub);
+    }
 }  // namespace
+
+// 후보지 custom 을 한 줄로 — 배치안을 견줄 때 무엇을 바꿨나
+std::string customText(const mj::Value* cu, int floor) {
+    if (!cu || cu->kind != mj::Value::Object) return "가게 글대로";
+    std::vector<std::string> t;
+    auto f1 = [](double x) { char b[32]; std::snprintf(b, sizeof b, "%.1f", x); return std::string(b); };
+    if (const mj::Value* o = cu->get("orient"); o && o->kind == mj::Value::Object) {
+        static const char* sides[] = {"짧은 변 ①", "짧은 변 ②", "긴 변 ①", "긴 변 ②"};
+        const int e = static_cast<int>(o->num("entry", -1));
+        if (e >= 0 && e <= 3) t.push_back(std::string("입구 ") + sides[e]);
+        if (o->get("flip") && o->get("flip")->b) t.push_back("방 줄 반대쪽");
+        const int h = static_cast<int>(o->num("hall", 0));
+        if (h == 1) t.push_back("기구 안쪽으로 길게");
+        else if (h == 2) t.push_back("기구 입구와 나란히");
+    }
+    if (cu->get("hallWant")) t.push_back("홀 기구 " + std::to_string(static_cast<int>(cu->num("hallWant"))) + "대");
+    if (cu->get("hallClear")) t.push_back("띄움 " + f1(cu->num("hallClear")) + " m");
+    if (cu->get("roomD")) t.push_back("방 깊이 " + f1(cu->num("roomD")) + " m");
+    if (const mj::Value* ws = cu->get("roomW"); ws && ws->kind == mj::Value::Object)
+        for (const auto& [k, v] : ws->o) t.push_back(k + " 폭 " + f1(v.n) + " m");
+    if (const mj::Value* rs = cu->get("rooms"); rs && rs->kind == mj::Value::Object)
+        for (const auto& [k, v] : rs->o) t.push_back(k + " " + std::to_string(static_cast<int>(v.n)) + "개");
+    if (const mj::Value* l = cu->get("lounge"); l && l->kind == mj::Value::Bool) t.push_back(l->b ? "라운지" : "라운지 없음");
+    if (!cu->str("theme").empty()) t.push_back("분위기 " + cu->str("theme"));
+    if (const mj::Value* all = cu->get("pins"); all && all->kind == mj::Value::Object)
+        if (const mj::Value* f = all->get(std::to_string(floor)); f && f->kind == mj::Value::Object && !f->o.empty())
+            t.push_back("손질 " + std::to_string(f->o.size()) + "개");
+    if (t.empty()) return "가게 글대로";
+    std::string out;
+    for (std::size_t i = 0; i < t.size(); ++i) out += (i ? " · " : "") + t[i];
+    return out;
+}
 
 std::string floorTextOf(const mj::Value& c) {
     const int f = static_cast<int>(c.num("floor"));
@@ -495,6 +606,43 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
             w.para("가게 배치(가상, " + std::to_string(static_cast<int>(store->num("floor"))) + "층" +
                        (store->str("reader") == "claude" ? ", 설정표: Claude 가 읽음" : "") + "): " + store->str("summary"), 9, kInk);
             w.y += 2;
+            const mj::Value* hall = store->get("hall");
+            const std::string hallName = hall ? hall->str("name") : std::string();
+            const int fl = static_cast<int>(store->num("floor", 1));
+            if (const mj::Value* plan = store->get("plan")) {
+                const PlanView pv = planOf(*plan, c.get("custom"), fl, hallName);
+                if (pv.ok) {
+                    w.need(250);
+                    drawPlan(d, pv, kL, w.y + 6, kR - kL, 222, true);
+                    w.y += 232;
+                    w.para(aisleText(pv.aisle) + " · 가상 배치(실제 도면·기둥·입구 위치 모름) · 건물 긴 변을 가로로", 8, kSub);
+                    w.y += 2;
+                }
+            }
+            // 배치안 비교 — 인테리어 편집 탭에서 저장한 안(custom variants)
+            const mj::Value* cu = c.get("custom");
+            const mj::Value* vs = cu && cu->kind == mj::Value::Object ? cu->get("variants") : nullptr;
+            if (vs && vs->kind == mj::Value::Object && !vs->o.empty()) {
+                w.heading("배치안 비교 (" + std::to_string(vs->o.size()) + "안)");
+                const double cw = (kR - kL - 16) / 2, ch = 150;
+                std::size_t k = 0;
+                for (const auto& [name, vv] : vs->o) {
+                    const mj::Value* vp = vv.get("plan");
+                    if (!vp) continue;
+                    const PlanView pv = planOf(*vp, vv.get("custom"), fl, vv.str("hallName", hallName));
+                    if (!pv.ok) continue;
+                    if (k % 2 == 0) { w.need(ch + 64); w.y += 8; }
+                    const double cx = kL + (k % 2) * (cw + 16), top = w.y;
+                    d.text(cx, top + 10, 10, name, kAccent);
+                    drawPlan(d, pv, cx, top + 16, cw, ch, false);
+                    d.text(cx, top + ch + 28, 7.5, w.fit(customText(vv.get("custom"), fl), 7.5, cw), kAccent);
+                    d.text(cx, top + ch + 40, 7.5, w.fit(pv.fp.summary, 7.5, cw), kInk);
+                    d.text(cx, top + ch + 52, 7.5, w.fit(aisleText(pv.aisle), 7.5, cw), kSub);
+                    if (k % 2 == 1) w.y += ch + 56;
+                    ++k;
+                }
+                if (k % 2 == 1) w.y += ch + 56;
+            }
         } else if (!c.str("concept").empty() || !c.str("interior").empty()) {
             w.para("층 배치(가상): " + c.str("concept") + (c.str("interior").empty() ? std::string() : " → " + c.str("interior")), 9, kSub);
             w.y += 2;

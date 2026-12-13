@@ -70,6 +70,8 @@ std::string withCommas(double v);
 // 후보지의 층 — "3/20층" (층을 안 정했으면 "") · 주소 + 층
 std::string floorTextOf(const mj::Value& cand);
 std::string addressWithFloor(const mj::Value& cand);
-std::string nowText(const char* fmt);   // strftime 형식, 지금 시각
+std::string nowText(const char* fmt);
+// 후보지 custom(인테리어 고친 것) 한 줄 — "입구 긴 변 ② · 띄움 0.5 m · 손질 2개"(없으면 "가게 글대로")
+std::string customText(const mj::Value* custom, int floor);   // strftime 형식, 지금 시각
 
 }  // namespace site

@@ -1999,7 +1999,7 @@ namespace {
         site::Pins pins;                // 손으로 고친 가구(그 층)
         site::InteriorProgram prog;     // 가게 글 설정표 + 이 후보지만 고친 것(custom)
     };
-    struct AnalysisOut { bool shapeOk = false; site::BuildingShape shape; site::FloorPlan fp; site::Competition comp; std::string err; };
+    struct AnalysisOut { bool shapeOk = false; site::BuildingShape shape; site::FloorPlan fp, raw; site::Competition comp; std::string err; };   // raw = 고정 반영 전(보고서 평면)
     bool g_shopImportTried = false;
     std::string g_focusAfter;                    // 분석이 끝나면 이 후보지로(패널 층 단추)
     void focusCandidate(const std::string& letter);
@@ -2043,6 +2043,7 @@ namespace {
                     st.set("area", mj::Value::of(std::round(o.fp.usableArea)));
                     st.set("zoned", mj::Value::flag(o.fp.zoned));
                     st.set("summary", mj::Value::of(o.fp.summary));
+                    if (o.raw.ok) st.set("plan", site::planToJson(o.raw));   // 보고서 평면도 — 고정 가구는 그릴 때 custom pins 로
                     c.set("store", std::move(st));
                     line += o.fp.summary;
                 } else {
@@ -2194,6 +2195,7 @@ namespace {
                 else o.shapeOk = site::readBuildingShape(files, items[i].a1, o.shape, &g_cancel, &o.err);
                 if (o.shapeOk && items[i].outline.size() >= 3) o.shape.rings = {items[i].outline};
                 if (o.shapeOk) o.fp = site::layoutFloor(o.shape.rings, items[i].prog);
+                if (o.shapeOk && o.fp.ok) o.raw = o.fp;
                 if (o.shapeOk && o.fp.ok && !items[i].pins.empty())
                     site::applyPins(o.fp, items[i].pins, items[i].prog.hasHall ? items[i].prog.hallUnit.name : std::string());
                 if (!layoutOnly && !classes.empty() && !shops.empty() && items[i].cx != 0)
@@ -4522,7 +4524,8 @@ namespace {
     }
     // 배치 지문 — 후보지 custom(값·분위기·방향·고정) 그대로. 가게 글을 바꾸면 모든 후보지를 다시 배치하므로 넣지 않는다
     std::string layoutPrint(const std::string& a1, const std::string&) {
-        const mj::Value cu = customOfA1(a1);
+        mj::Value cu = customOfA1(a1);
+        if (cu.kind == mj::Value::Object) cu.erase("variants");   // 배치안 목록은 배치를 바꾸지 않는다
         return std::to_string(std::hash<std::string>{}(mj::dump(cu)));
     }
     struct EditTab { uint32_t env = 0; std::string a1, letter, from; int floor = 1; };
@@ -4819,6 +4822,84 @@ namespace {
         setAisleHighlight(g_aisleHl ? hl : std::vector<uint32_t>{});
     }
 
+    // ── 배치안 ── 지금 설정(custom: 값·분위기·방향·방 크기·고정)과 그 배치 평면을 이름 붙여 남기고, 불러오면 그 설정으로 다시 배치.
+    // 보고서는 안마다 평면도·요약·통로를 나란히(custom "variants": {이름: {custom, plan, summary, hallName, savedAt}})
+    mj::Value customCore(const mj::Value* cu) {   // variants 를 뺀 custom
+        mj::Value v = cu && cu->kind == mj::Value::Object ? *cu : mj::Value::object();
+        v.erase("variants");
+        return v;
+    }
+    void addVariantRows(mj::Value& rows, const mj::Value& c) {
+        auto add = [&](mj::Value v) { rows.a.push_back(std::move(v)); };
+        add(textRow("배치안 — 지금 배치를 안으로 남겨 두고 바꿔 가며 견주기 (보고서에 안마다 평면도)", "accent"));
+        const mj::Value* cu = c.get("custom");
+        const mj::Value* vs = cu && cu->kind == mj::Value::Object ? cu->get("variants") : nullptr;
+        const std::string now = mj::dump(customCore(cu));
+        int k = 0;
+        if (vs && vs->kind == mj::Value::Object)
+            for (const auto& [name, vv] : vs->o) {
+                const mj::Value* vc = vv.get("custom");
+                const bool cur = vc && mj::dump(*vc) == now;
+                add(textRow(name + (cur ? " (지금)" : "") + " — " + site::customText(vc, std::max(1, static_cast<int>(c.num("floor", 1)))) + " → " + vv.str("summary"),
+                            cur ? "ok" : "muted"));
+                add(buttonRow(("ie:varLoad:" + std::to_string(k)).c_str(), "불러오기", !g_busy && !cur));
+                add(buttonRow(("ie:varDel:" + std::to_string(k)).c_str(), "지우기", !g_busy, true));
+                ++k;
+            }
+        if (k == 0) add(textRow("남긴 안이 없습니다", "muted"));
+        if (k < 6) add(buttonRow("ie:varSave", "지금 배치를 새 안으로 남기기", !g_busy && c.get("store") && c.get("store")->get("plan")));
+    }
+    void variantAction(const std::string& L, const std::string& k) {
+        std::vector<mj::Value> reg;
+        std::size_t at = 0;
+        if (!findCandidate(L, reg, at)) return;
+        const mj::Value& c = reg[at];
+        const mj::Value* cu = c.get("custom");
+        const mj::Value* vs = cu && cu->kind == mj::Value::Object ? cu->get("variants") : nullptr;
+        if (k == "varSave") {
+            const mj::Value* store = c.get("store");
+            const mj::Value* plan = store ? store->get("plan") : nullptr;
+            if (!plan) { print("[배치안] 배치가 끝난 뒤에 남길 수 있습니다"); return; }
+            int n = 1;
+            while (vs && vs->get("안 " + std::to_string(n))) ++n;
+            const std::string name = "안 " + std::to_string(n);
+            mj::Value e = mj::Value::object();
+            e.set("custom", customCore(cu));
+            e.set("plan", *plan);
+            e.set("summary", mj::Value::of(store->str("summary")));
+            if (const mj::Value* h = store->get("hall")) e.set("hallName", mj::Value::of(h->str("name")));
+            e.set("savedAt", mj::Value::of(site::nowText("%Y-%m-%d %H:%M")));
+            if (editCustom(L, [&](mj::Value& c2) {
+                    mj::Value all = c2.get("variants") && c2.get("variants")->kind == mj::Value::Object ? *c2.get("variants") : mj::Value::object();
+                    all.set(name, std::move(e));
+                    c2.set("variants", std::move(all));
+                }))
+                print("[배치안] " + L + " 지금 배치를 " + name + " 로 남겼습니다 — 값을 바꿔 보고 불러오기로 돌아오세요");
+            return;
+        }
+        const bool load = k.rfind("varLoad:", 0) == 0;
+        const std::size_t i = static_cast<std::size_t>(std::atoi(k.c_str() + (load ? 8 : 7)));
+        if (!vs || vs->kind != mj::Value::Object || i >= vs->o.size()) return;
+        const std::string name = vs->o[i].first;
+        const mj::Value snap = vs->o[i].second.get("custom") ? *vs->o[i].second.get("custom") : mj::Value::object();
+        if (load) {
+            if (editCustom(L, [&](mj::Value& c2) {
+                    mj::Value keep = c2.get("variants") ? *c2.get("variants") : mj::Value::object();
+                    c2 = snap.kind == mj::Value::Object ? snap : mj::Value::object();
+                    c2.set("variants", std::move(keep));
+                })) {
+                print("[배치안] " + L + " " + name + " 을 불러와 다시 배치합니다");
+                startAnalysis(true, L, true);
+            }
+        } else if (editCustom(L, [&](mj::Value& c2) {
+                       if (mj::Value* all = const_cast<mj::Value*>(c2.get("variants")); all && all->kind == mj::Value::Object) {
+                           all->erase(name);
+                           if (all->o.empty()) c2.erase("variants");
+                       }
+                   }))
+            print("[배치안] " + L + " " + name + " 을 지웠습니다");
+    }
+
     void onInteriorTab(void*) {
         if (g_ui.sel.empty()) { print("[인테리어] 패널 ⑤ 에서 후보지를 고르세요"); return; }
         openInteriorTab(g_ui.sel);
@@ -4875,6 +4956,8 @@ namespace {
         }
         add(row("sep"));
         addAisleRows(rows, c.str("a1"), et.floor);
+        add(row("sep"));
+        addVariantRows(rows, c);
         add(row("sep"));
         add(buttonRow("ie:top", "위에서 보기", true));
         add(buttonRow("ie:iso", "비스듬히 보기", true, true));
@@ -5463,6 +5546,7 @@ namespace {
                 }
             }
             else if (k == "aisleHl" && v && v->kind == mj::Value::Bool) g_aisleHl = v->b;
+            else if (k == "varSave" || k.rfind("varLoad:", 0) == 0 || k.rfind("varDel:", 0) == 0) variantAction(L, k);
             else if (k == "aisleSel" && !g_aisleIds.empty()) {
                 std::vector<uint32_t> alive;
                 for (uint32_t id : g_aisleIds) { bool ex = false; if (CAD_ObjectExists(id, &ex) == CAD_OK && ex) alive.push_back(id); }

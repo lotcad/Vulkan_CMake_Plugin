@@ -1125,4 +1125,69 @@ AisleResult checkAisles(const FloorPlan& fp, const std::string& hallName) {
     return out;
 }
 
+// 평면 ↔ JSON(후보지 store.plan · 배치안) — 보고서가 평면도를 그린다. 숫자는 cm 까지
+namespace {
+mj::Value num2(double x) { return mj::Value::of(std::round(x * 100.0) / 100.0); }
+}
+mj::Value planToJson(const FloorPlan& fp) {
+    mj::Value o = mj::Value::object();
+    mj::Value us = mj::Value::array();
+    us.a = {num2(fp.u0), num2(fp.v0), num2(fp.u1), num2(fp.v1)};
+    o.set("usable", std::move(us));
+    mj::Value rings = mj::Value::array();
+    for (const auto& r : fp.ringsLocal) {
+        mj::Value ring = mj::Value::array();
+        for (const auto& pt : r) { ring.a.push_back(num2(pt.first)); ring.a.push_back(num2(pt.second)); }
+        rings.a.push_back(std::move(ring));
+    }
+    o.set("rings", std::move(rings));
+    mj::Value boxes = mj::Value::array();
+    for (const auto& b : fp.boxes) {
+        if (b.cat == "gone") continue;
+        mj::Value e = mj::Value::array();
+        e.a = {mj::Value::of(b.cat), mj::Value::of(b.label), mj::Value::of(b.key), num2(b.u), num2(b.v), num2(b.w), num2(b.d), num2(b.h),
+               num2(b.color.r), num2(b.color.g), num2(b.color.b), mj::Value::of(b.z0)};
+        boxes.a.push_back(std::move(e));
+    }
+    o.set("boxes", std::move(boxes));
+    mj::Value texts = mj::Value::array();
+    for (const auto& t : fp.texts) {
+        mj::Value e = mj::Value::array();
+        e.a = {mj::Value::of(t.text), num2(t.u), num2(t.v), num2(t.size)};
+        texts.a.push_back(std::move(e));
+    }
+    o.set("texts", std::move(texts));
+    o.set("summary", mj::Value::of(fp.summary));
+    o.set("hallPlaced", mj::Value::of(static_cast<double>(fp.hallPlaced)));
+    o.set("area", num2(fp.usableArea));
+    return o;
+}
+FloorPlan planFromJson(const mj::Value& v) {
+    FloorPlan fp;
+    const auto& us = v.arr("usable");
+    if (us.size() < 4) { fp.error = "평면이 없습니다"; return fp; }
+    fp.u0 = us[0].n; fp.v0 = us[1].n; fp.u1 = us[2].n; fp.v1 = us[3].n;
+    for (const auto& r : v.arr("rings")) {
+        Ring ring;
+        for (std::size_t k = 0; k + 1 < r.a.size(); k += 2) ring.emplace_back(r.a[k].n, r.a[k + 1].n);
+        if (ring.size() >= 3) fp.ringsLocal.push_back(std::move(ring));
+    }
+    for (const auto& e : v.arr("boxes")) {
+        if (e.kind != mj::Value::Array || e.a.size() < 11) continue;
+        PlanBox b;
+        b.cat = e.a[0].s; b.label = e.a[1].s; b.key = e.a[2].s;
+        b.u = e.a[3].n; b.v = e.a[4].n; b.w = e.a[5].n; b.d = e.a[6].n; b.h = e.a[7].n;
+        b.color = {e.a[8].n, e.a[9].n, e.a[10].n};
+        if (e.a.size() > 11) b.z0 = e.a[11].n;
+        fp.boxes.push_back(std::move(b));
+    }
+    for (const auto& e : v.arr("texts"))
+        if (e.kind == mj::Value::Array && e.a.size() >= 4) fp.texts.push_back({e.a[0].s, e.a[1].n, e.a[2].n, e.a[3].n});
+    fp.summary = v.str("summary");
+    fp.hallPlaced = static_cast<int>(v.num("hallPlaced"));
+    fp.usableArea = v.num("area");
+    fp.ok = true;
+    return fp;
+}
+
 }  // namespace site
