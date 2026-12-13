@@ -2677,7 +2677,9 @@ namespace {
     // 도로 — 자료 폴더에 오픈스트리트맵 도로(gis_osm_roads_free_1.shp, Geofabrik 한국 자료)가 있으면 종류마다 폭·색 다른 띠 + 큰길 이름(도면층 "도로", roads.cpp).
     // 다시 열면 앞 지도 탭을 닫고 새로. 핀·건물을 누르면 ⑤ 가 그 후보지(누르면 이동이 켜져 있으면 그 건물 탭으로 — selectCandidateFromScene).
     constexpr double kMapOpenMaxM = 3000.0;   // 이보다 넓으면 실제 건물을 열지 않는다(도형 5만 한도 · 무게)
-    constexpr double kMapRoadMaxM = 6000.0;   // 이보다 넓으면 도로를 깔지 않는다
+    // 도로는 범위 제한 없이 — 넓을수록 작은 길부터 빼고(골목·진입로 → 작은 큰길 …) 폭을 키워 보이게
+    int roadMaxClass(double r) { return r <= 3500 ? 6 : r <= 7000 ? 4 : r <= 15000 ? 3 : r <= 40000 ? 2 : 1; }
+    double roadWidthScale(double r) { return std::max(1.0, r / 2500.0); }
     std::string shortAddress(const mj::Value& c);   // 아래 패널
     struct MapCust { std::string a1, name; double people = 0; };
     struct MapArea { bool ok = false; site::ShpFile file; double cx = 0, cy = 0, r = 0; };
@@ -2826,7 +2828,8 @@ namespace {
             for (int cls = 6; cls >= 0; --cls) {
                 std::vector<CAD_GeVec3> pts;
                 std::vector<uint32_t> idx;
-                const double hw = kWidth[cls] / 2, z = 0.05 + (6 - cls) * 0.04;   // 겹치는 곳에서 큰길이 위
+                if (cls > roadMaxClass(area.r)) continue;
+                const double hw = kWidth[cls] * roadWidthScale(area.r) / 2, z = 0.05 + (6 - cls) * 0.04;   // 겹치는 곳에서 큰길이 위
                 auto flush = [&] {
                     if (idx.empty()) return;
                     uint32_t id = 0;
@@ -3049,7 +3052,7 @@ namespace {
             auto outs = std::make_shared<std::vector<MapOut>>(sites.size());
             auto rd = std::make_shared<MapRoads>();
             rd->file = roadFile;
-            if (!roadFile.empty() && area.r <= kMapRoadMaxM) rd->roads = site::roadsWithin(roadFile, area.cx, area.cy, area.r, &g_cancel, &rd->err);
+            if (!roadFile.empty()) rd->roads = site::roadsWithin(roadFile, area.cx, area.cy, area.r, roadMaxClass(area.r), &g_cancel, &rd->err);
             for (std::size_t i = 0; i < sites.size() && !g_cancel; ++i)
                 if (!sites[i].files.empty())
                     (*outs)[i].near = site::buildingsWithin(sites[i].files, sites[i].cx, sites[i].cy, sites[i].radius, &g_cancel, &(*outs)[i].err);

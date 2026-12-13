@@ -75,7 +75,7 @@ std::string findRoadFile(const std::vector<std::string>& folders) {
     return {};
 }
 
-std::vector<Road> roadsWithin(const std::string& shp, double cx, double cy, double r,
+std::vector<Road> roadsWithin(const std::string& shp, double cx, double cy, double r, int maxClass,
                               const std::atomic<bool>* cancel, std::string* err) {
     std::vector<Road> out;
     const fs::path sp = fs::u8path(shp);
@@ -212,6 +212,7 @@ std::vector<Road> roadsWithin(const std::string& shp, double cx, double cy, doub
                 }
             }
         }
+        if (cls > maxClass) continue;
         for (auto& run : h.runs) out.push_back(Road{cls, name, std::move(run)});
     }
     return out;

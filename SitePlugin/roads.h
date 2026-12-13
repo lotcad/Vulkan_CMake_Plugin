@@ -23,8 +23,8 @@ struct Road {
 // 폴더들 아래(두 단계까지)에서 도로 SHP 를 찾는다(gis_osm_roads_free_1.shp — .dbf·.shx 함께). 없으면 빈 말
 std::string findRoadFile(const std::vector<std::string>& folders);
 
-// (cx,cy) 반경 r(m, EPSG:5186) 안의 도로 — 굴은 뺀다. 선 하나가 원을 드나들면 원 안 조각만
-std::vector<Road> roadsWithin(const std::string& shp, double cx, double cy, double r,
+// (cx,cy) 반경 r(m, EPSG:5186) 안의 도로 중 종류가 maxClass 이하 — 굴은 뺀다. 선 하나가 원을 드나들면 원 안 조각만
+std::vector<Road> roadsWithin(const std::string& shp, double cx, double cy, double r, int maxClass,
                               const std::atomic<bool>* cancel, std::string* err);
 
 }  // namespace site
