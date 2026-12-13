@@ -2672,8 +2672,8 @@ namespace {
 
     // ── 후보지 지도 ─────────────────────────────────────────────────────────
     // 모든 후보지를 한 탭("후보지 지도")에 실제 자리대로 — 범위는 모든 후보지의 반경 원을 담는 원. 그 원이 한 건물 자료 파일 안 · 3 km 안이면
-    // 엔진 open 으로 둘레 건물을 실제 모양·높이·용도 색 그대로(강남역 열 때처럼) 열고, 넓게 흩어졌으면 후보지마다 반경 안 건물을
-    // 윤곽대로 돌출(엔진과 같은 높이·용도 색 규칙, 윤곽이 없으면 상자). 도로는 원 전체(넓을수록 큰길만, 후보지 원 안은 골목까지).
+    // 엔진 open 으로 둘레 건물을 실제 모양·높이·용도 색 그대로(강남역 열 때처럼) 열고, 넓게 흩어졌으면 그 원 전체 건물을 플러그인이
+    // 윤곽대로 돌출(엔진과 같은 높이·용도 색 규칙 — 후보지 원 안은 모두, 원 밖은 꼭짓점 한도까지 큰 건물부터). 도로도 원 전체(넓을수록 큰길만, 후보지 원 안은 골목까지).
     // 그 위에 고객 건물(후보지 색, 큰 곳은 이름) · 후보지 건물(순위 색) · 반경 원 · 핀(원기둥) · "1위 A 99점" · 1위에서 거리 · 축척 막대.
     // 도로 — 자료 폴더에 오픈스트리트맵 도로(gis_osm_roads_free_1.shp, Geofabrik 한국 자료)가 있으면 종류마다 폭·색 다른 띠 + 큰길 이름(도면층 "도로", roads.cpp).
     // 다시 열면 앞 지도 탭을 닫고 새로. 핀·건물을 누르면 ⑤ 가 그 후보지(누르면 이동이 켜져 있으면 그 건물 탭으로 — selectCandidateFromScene).
@@ -2692,7 +2692,11 @@ namespace {
         std::vector<site::ShpFile> files;
     };
     struct MapOut { std::vector<site::Building> near; std::string err; };
-    struct MapRoads { std::vector<site::Road> roads; std::string file, err; };
+    struct MapRoads {
+        std::vector<site::Road> roads; std::string file, err;
+        std::vector<site::Building> wide; std::string wideErr;   // 엔진으로 못 열 때 — 지도 범위 전체 건물(윤곽)
+    };
+    constexpr std::size_t kMapWidePoints = 700000;   // 넓은 지도 건물 꼭짓점 한도 — 넘으면 후보지 원 밖은 큰 건물부터 이만큼만
 
     // 지도에서 엔진 열기 없이 그리는 실제 건물 — 엔진(shp_open · gis::buildingHeightM)과 같은 높이·용도 색 규칙
     double mapBuildingHeight(const site::Building& b) {
@@ -2995,6 +2999,55 @@ namespace {
                 ++count;
             }
         } else if (!rd.err.empty()) print("[지도] 도로를 못 읽음 — " + rd.err);
+        // 넓은 지도 — 범위 전체 건물을 윤곽대로(엔진과 같은 높이·용도 색). 후보지 원 안은 모두, 원 밖은 꼭짓점 한도까지 큰 건물부터.
+        // 고객 건물 = 그 후보지 색, 후보지 건물 = 순위 색, 원 안 건물은 그 후보지 글자 딱지(누르면 ⑤ 가 그 후보지)
+        std::map<std::string, double> wideTop;
+        std::size_t wideSkipped = 0;
+        if (!rd.wide.empty() && (real || !area.ok)) {
+            std::map<std::string, std::pair<std::size_t, int>> roleOf;   // A1 → (후보지, 1 고객 · 2 후보지 건물)
+            for (std::size_t i = 0; i < sites.size(); ++i) {
+                for (const auto& cu : sites[i].custs) roleOf[cu.a1] = {i, 1};
+                roleOf[sites[i].a1] = {i, 2};
+            }
+            auto siteAt = [&](double x, double y) -> int {
+                for (std::size_t i = 0; i < sites.size(); ++i)
+                    if (std::hypot(x - sites[i].cx, y - sites[i].cy) <= sites[i].radius) return static_cast<int>(i);
+                return -1;
+            };
+            auto npts = [](const site::Building& b) { std::size_t n = 0; for (const auto& r : b.rings) n += r.size(); return n; };
+            std::vector<std::pair<const site::Building*, int>> keep, outside;   // 건물 · 후보지(-1 = 원 밖)
+            std::size_t used = 0;
+            for (const auto& b : rd.wide) {
+                if (b.rings.empty() || byA1.count(b.a1)) continue;   // 엔진이 이미 연 건물은 두 번 안 그린다
+                const auto rl = roleOf.find(b.a1);
+                const int at = rl != roleOf.end() ? static_cast<int>(rl->second.first) : siteAt(b.cx, b.cy);
+                if (at >= 0) { keep.push_back({&b, at}); used += npts(b); }
+                else outside.push_back({&b, -1});
+            }
+            std::sort(outside.begin(), outside.end(), [](const auto& a, const auto& b) { return a.first->footprint > b.first->footprint; });
+            for (const auto& o : outside) {
+                const std::size_t n = npts(*o.first);
+                if (used + n > kMapWidePoints) { ++wideSkipped; continue; }
+                used += n;
+                keep.push_back(o);
+            }
+            std::map<std::pair<std::string, std::string>, std::vector<const site::Building*>> groups;   // (글자, 색 열쇠)
+            std::map<std::string, site::Rgb3> colOf;
+            for (const auto& [b, at] : keep) {
+                const std::string letter = at >= 0 ? sites[static_cast<std::size_t>(at)].letter : std::string();
+                std::string key = "u:" + b->usage;
+                const auto rl = roleOf.find(b->a1);
+                if (rl != roleOf.end()) {
+                    const site::Rgb3 c = rankColor(sites[rl->second.first].rank);
+                    key = (rl->second.second == 2 ? "s:" : "c:") + sites[rl->second.first].letter;
+                    colOf[key] = rl->second.second == 2 ? c : site::Rgb3{0.55 + c.r * 0.45, 0.55 + c.g * 0.45, 0.55 + c.b * 0.45};
+                    if (rl->second.second == 1) wideTop[b->a1] = mapBuildingHeight(*b);
+                    ++tinted;
+                } else if (!colOf.count(key)) colOf[key] = usageRgb(b->usage);
+                groups[{letter, key}].push_back(b);
+            }
+            for (const auto& [k, v] : groups) prismsMesh(v, colOf[k.second], k.first);
+        } else if (!rd.wideErr.empty()) print("[지도] 범위 건물을 못 읽음 — " + rd.wideErr);
         for (std::size_t i = 0; i < sites.size(); ++i) {
             const auto& m = sites[i];
             const site::Rgb3 col = rankColor(m.rank);
@@ -3007,30 +3060,25 @@ namespace {
                 const double h = std::clamp(std::max(b.floors, 1) * 3.5, 3.0, 200.0);
                 const auto f = custOf.find(b.a1);
                 if (f != custOf.end()) named.push_back({f->second->people, {f->second, &b}});
-                if (!b.rings.empty()) continue;   // 윤곽이 있으면 아래에서 실제 모양으로
                 if (f == custOf.end()) bg.push_back({b.cx, b.cy, half, h});
                 else cust.push_back({b.cx, b.cy, half, h});
             }
             const site::Rgb3 custCol{0.55 + col.r * 0.45, 0.55 + col.g * 0.45, 0.55 + col.b * 0.45};
             std::map<std::string, double> top;   // 실제 건물 지붕 높이(m) — 이름표를 그 위에
             if (real) {
-                for (const auto& cu : m.custs) { double z = 0; if (mark(cu.a1, custCol, m.letter, &z)) top[cu.a1] = z; }
+                for (const auto& cu : m.custs) {
+                    double z = 0;
+                    if (mark(cu.a1, custCol, m.letter, &z)) top[cu.a1] = z;
+                    else if (const auto w = wideTop.find(cu.a1); w != wideTop.end()) top[cu.a1] = w->second;   // 다른 파일이라 덧그린 건물
+                }
                 mark(m.a1, col, m.letter, nullptr);   // 후보지 건물은 순위 색
             } else {
-                // 엔진으로 못 연 범위(넓거나 자료 파일이 다름) — 후보지마다 반경 안 건물을 윤곽대로 돌출(용도 색 · 고객은 후보지 색 · 후보지 건물은 순위 색)
-                std::map<std::string, std::vector<const site::Building*>> byUse;
-                std::vector<const site::Building*> custB, siteB;
-                for (const auto& b : outs[i].near) {
-                    if (b.rings.empty()) continue;
-                    if (b.a1 == m.a1) siteB.push_back(&b);
-                    else if (custOf.count(b.a1)) { custB.push_back(&b); top[b.a1] = mapBuildingHeight(b); }
-                    else byUse[b.usage].push_back(&b);
+                // 넓은 지도는 위에서 범위 전체를 윤곽대로 그렸다(wideTop = 고객 건물 높이). 못 읽었을 때만 상자로
+                for (const auto& cu : m.custs) if (const auto w = wideTop.find(cu.a1); w != wideTop.end()) top[cu.a1] = w->second;
+                if (shaped == 0) {
+                    boxesMesh(bg, {0.58, 0.60, 0.64}, m.letter);
+                    boxesMesh(cust, custCol, m.letter);
                 }
-                for (const auto& [u, v] : byUse) prismsMesh(v, usageRgb(u), m.letter);
-                prismsMesh(custB, custCol, m.letter);
-                prismsMesh(siteB, col, m.letter);
-                boxesMesh(bg, {0.58, 0.60, 0.64}, m.letter);
-                boxesMesh(cust, custCol, m.letter);
             }
             std::sort(named.begin(), named.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             for (std::size_t n = 0; n < named.size() && n < 4; ++n) {
@@ -3090,8 +3138,11 @@ namespace {
             if (CAD_Post(&mapFramePost, nullptr) != CAD_OK) g_mapFrame.clear();
         }
         std::string s = "[지도] 후보지 " + std::to_string(sites.size()) + "곳 — 객체 " + std::to_string(count) + "개" +
-                        (real ? " · 실제 건물 " + withCommas(buildings) + "동(반경 " + kmText(area.r) + ") · 고객·후보지 건물 " + std::to_string(tinted) + "동 색칠"
-                              : shaped ? " · 후보지마다 반경 안 실제 건물 " + withCommas(shaped) + "동(윤곽·높이 — 후보지들이 넓게 흩어져 엔진 열기 대신)"
+                        (real ? " · 실제 건물 " + withCommas(buildings + shaped) + "동(반경 " + kmText(area.r) +
+                                    (shaped ? " — 다른 자료 파일의 " + withCommas(shaped) + "동 덧그림" : std::string()) + ") · 고객·후보지 건물 " +
+                                    std::to_string(tinted) + "동 색칠"
+                              : shaped ? " · 실제 건물 " + withCommas(shaped) + "동(반경 " + kmText(area.r) + " 전체 윤곽·높이 — 후보지들이 넓게 흩어져 엔진 열기 대신" +
+                                             (wideSkipped ? ", 후보지 원 밖 작은 건물 " + withCommas(static_cast<double>(wideSkipped)) + "동 생략" : std::string()) + ")"
                                        : std::string(area.ok ? " · 실제 건물을 못 열어 상자로" : "")) +
                         (roadPieces ? " · 도로 " + kmText(roadKm * 1000.0) : rd.file.empty() ? std::string(" · 도로 자료 없음(gis_osm_roads_free_1.shp 를 자료 폴더에)") : std::string());
         for (std::size_t i = 1; i < sites.size(); ++i) s += " · " + sites[0].letter + "–" + sites[i].letter + " " + kmText(std::hypot(sites[i].cx - sites[0].cx, sites[i].cy - sites[0].cy));
@@ -3150,7 +3201,7 @@ namespace {
             }
         }
         print("[지도] 후보지 " + std::to_string(sites.size()) + "곳 둘레 건물을 읽는 중…" +
-              (area.ok ? " (실제 건물 반경 " + kmText(area.r) + ")" : std::string(" (후보지들이 넓게 흩어져 후보지마다 반경 안 건물을 윤곽대로)")));
+              (area.ok ? " (실제 건물 반경 " + kmText(area.r) + ")" : std::string(" (후보지들이 넓게 흩어져 범위 " + kmText(area.r) + " 전체 건물을 윤곽대로)")));
         const std::string roadFile = site::findRoadFile(loadDirs());
         runInBackground([sites, area, roadFile]() -> Finish {
             auto outs = std::make_shared<std::vector<MapOut>>(sites.size());
@@ -3159,9 +3210,18 @@ namespace {
             std::vector<site::RoadDetail> detail;   // 후보지 원 안은 골목까지
             for (const auto& m : sites) detail.push_back({m.cx, m.cy, m.radius + 100.0});
             if (!roadFile.empty()) rd->roads = site::roadsWithin(roadFile, area.cx, area.cy, area.r, roadMaxClass(area.r), detail, &g_cancel, &rd->err);
+            {   // 범위 전체 건물을 윤곽대로 — 넓게 흩어졌으면 모든 파일, 엔진이 열면 그 파일에 없는 것만(경기처럼 한 시도가 여러 파일로 나뉘어 겹친다)
+                std::vector<site::ShpFile> all;
+                for (const auto& m : sites)
+                    for (const auto& f : m.files)
+                        if ((!area.ok || f.shp != area.file.shp) &&
+                            std::none_of(all.begin(), all.end(), [&](const site::ShpFile& g) { return g.shp == f.shp; }))
+                            all.push_back(f);
+                if (!all.empty()) rd->wide = site::buildingsWithin(all, area.cx, area.cy, area.r, &g_cancel, &rd->wideErr, true);
+            }
             for (std::size_t i = 0; i < sites.size() && !g_cancel; ++i)
                 if (!sites[i].files.empty())
-                    (*outs)[i].near = site::buildingsWithin(sites[i].files, sites[i].cx, sites[i].cy, sites[i].radius, &g_cancel, &(*outs)[i].err, !area.ok);
+                    (*outs)[i].near = site::buildingsWithin(sites[i].files, sites[i].cx, sites[i].cy, sites[i].radius, &g_cancel, &(*outs)[i].err);
                 else (*outs)[i].err = "건물 자료 파일이 없음";
             return [sites, outs, area, rd] { placeMap(sites, *outs, area, *rd); };
         });
