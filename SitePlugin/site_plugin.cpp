@@ -18,7 +18,9 @@
 //              보고서도 그곳만 · 체크는 목록 파일 compare 에 남음 · 장면에서 후보지 건물·배치를 누르면 ⑤ 가 그 후보지를 고름)
 //             ('누르면 이동' 체크 — 켜면 이름을 누를 때 시점도 그 건물로, 끄면 패널만 · 설정 moveOnPick)
 //             (고른 후보지 '인테리어 — 이 후보지만': 홀 가구 수·띄움·방 수·라운지·분위기(바닥·벽 색) → 목록 파일 custom, 그 후보지만 다시 배치
-//              · '그 공간만 보기' — 그 층 배치만 남기고 장면의 나머지를 숨김(탭마다 기억, 끄면 되살림))
+//              · '그 공간만 보기' — 그 층 배치만 남기고 장면의 나머지를 숨김(탭마다 기억, 끄면 되살림)
+//              · 상세 맨 위 미니뷰(엔진 view 줄) — 이 탭에 놓인 그 층 배치만(글·치수·표시선 빼고) 따로 그림. 끌면 돌리기,
+//                가구를 끌면 옮김(바닥판·벽·외곽선을 끌면 되돌림), ⤢ 로 크게)
 //             ('후보지 지도' 단추 — 모든 후보지를 한 탭에: 반경 원·핀·순위·둘레 건물·고객 건물·1위에서 거리·축척. 핀·건물을 누르면 ⑤ 가 그 후보지,
 //              누르면 이동이 켜져 있으면 그 건물 탭으로 — 이미 열린 탭이 있으면 새로 안 열고 그 탭으로)
 //   건물 자료에 없는 주소(새 건물): 상가정보에서 그 주소 가게들의 자리를 찾아 가상 상자(전용면적 크기, 주소 뒤 "85㎡"·"30평")를 세우고 후보지로 쓴다
@@ -1509,6 +1511,11 @@ namespace {
             uint32_t id = 0;
             if (CAD_CreateMesh(pts, 8, kIdx, 36, nullptr, nullptr, &id) != CAD_OK) { ++failed; continue; }
             std::string tag = smallText;
+            if (!first && !b.cat.empty()) {   // 미니뷰에서 끌어 옮길 때 가구만 옮기게(바닥·벽은 제자리로)
+                mj::Value t = small;
+                t.set("cat", mj::Value::of(b.cat));
+                tag = mj::dump(t);
+            }
             if (first) {   // 바닥판 — 업종 설정표와 결과를 남긴다
                 mj::Value full = small;
                 full.set("label", mj::Value::of(label));
@@ -2511,6 +2518,24 @@ namespace {
         g_soloHidden.erase(it);
     }
 
+    // 이 탭에 놓인 그 후보지 그 층 배치(바닥판·벽·가구·외곽선·글) — plate = 바닥판(설정표 꼬리표)
+    // shapesOnly = 미니뷰용: 글·치수·건물 밖 표시선(marker)은 빼고 공간 모양만(맞춤이 그것까지 넓혀 잡지 않게)
+    std::set<uint32_t> interiorIdsOf(const std::string& a1, int floor, const std::vector<uint32_t>& ids, uint32_t* plate, bool shapesOnly = false) {
+        std::set<uint32_t> keep;
+        std::string data;
+        for (uint32_t id : ids) {
+            mj::Value v;
+            if (!tagOf(id, "interior", data) || !mj::parse(data, v) || v.str("a1") != a1 || static_cast<int>(v.num("floor")) != floor) continue;
+            if (shapesOnly) {
+                int32_t kind = -1;
+                if (v.get("marker") || (CAD_GetObjectKind(id, &kind) == CAD_OK && (kind == 5 || kind == 6))) continue;
+            }
+            keep.insert(id);
+            if (plate && v.get("program")) *plate = id;
+        }
+        return keep;
+    }
+
     void applySolo(bool focus) {
         if (!g_ui.solo || g_ui.sel.empty()) { soloRestoreHere(); return; }
         std::vector<mj::Value> reg;
@@ -2519,15 +2544,8 @@ namespace {
         const std::string a1 = reg[at].str("a1");
         const int floor = std::max(1, static_cast<int>(reg[at].num("floor", 1)));
         const auto ids = allObjectIds();
-        std::set<uint32_t> keep;
         uint32_t plate = 0;
-        std::string data;
-        for (uint32_t id : ids) {
-            mj::Value v;
-            if (!tagOf(id, "interior", data) || !mj::parse(data, v) || v.str("a1") != a1 || static_cast<int>(v.num("floor")) != floor) continue;
-            keep.insert(id);
-            if (v.get("program")) plate = id;
-        }
+        const std::set<uint32_t> keep = interiorIdsOf(a1, floor, ids, &plate);
         soloRestoreHere();
         if (keep.empty()) {
             if (focus) print("[그 공간만] 이 탭에 " + g_ui.sel + " " + std::to_string(floor) + "층 배치가 없습니다 — 이름을 누르면 가서 놓고 그것만 보입니다");
@@ -3606,6 +3624,22 @@ namespace {
                     // 고른 후보지 — 보고서 한 장처럼
                     const site::Settings& st = g_ui.settings;
                     add(textRow("후보지 " + L + " — " + std::to_string(k) + "위 · " + withCommas(r.score) + "점", "accent"));
+                    {   // 미니뷰 — 이 탭에 놓인 그 층 배치만 따로 카메라로(장면에서 숨겨도 보임)
+                        const int fl = std::max(1, static_cast<int>(c.num("floor", 1)));
+                        const auto vids = interiorIdsOf(c.str("a1"), fl, allObjectIds(), nullptr, true);
+                        if (!vids.empty()) {
+                            mj::Value vw = row("view", {}, "mini");
+                            mj::Value arr = mj::Value::array();
+                            for (uint32_t id : vids) arr.a.push_back(mj::Value::of(static_cast<double>(id)));
+                            vw.set("ids", std::move(arr));
+                            vw.set("h", mj::Value::of(240.0));
+                            vw.set("dir", mj::Value::of("iso"));
+                            vw.set("move", mj::Value::flag(true));
+                            add(std::move(vw));
+                            add(textRow("끌면 돌리기 · 휠 확대 · 두 번 누르면 맞춤 · 가구를 끌면 옮김(바닥·벽은 제자리) · ⤢ 크게", "muted"));
+                        } else
+                            add(textRow("미니뷰 — 이 탭에 " + L + " " + std::to_string(fl) + "층 배치가 없습니다(이름을 누르면 놓고 여기에 보임)", "muted"));
+                    }
                     if (const mj::Value* vj = c.get("virtual"))
                         add(textRow("건물 자료에 없는 건물 — 상가정보 자리에 세운 가상 상자(" + withCommas(vj->num("w") * vj->num("d")) + " m²)", "warn"));
                     add(textRow(r.reason, "muted"));
@@ -3826,6 +3860,18 @@ namespace {
             if (g_ui.solo) applySolo(!g_ui.settings.moveOnPick);      // 옮겼으면 시점은 이미 그 건물
         }
         else if (what == "solo" && v) { g_ui.solo = v->b; applySolo(g_ui.solo); if (!g_ui.solo) print("[그 공간만] 껐습니다 — 숨긴 것을 되살렸습니다"); }
+        else if (what == "mini" && text == "moved") {   // 미니뷰 안에서 끌어 옮김 — 가구만, 바닥·벽·외곽선은 되돌린다
+            const uint32_t obj = static_cast<uint32_t>(in.num("obj"));
+            std::string data;
+            mj::Value t;
+            const bool ours = tagOf(obj, "interior", data) && mj::parse(data, t);
+            const std::string cat = ours ? t.str("cat") : std::string();
+            if (ours && (cat == "wall" || cat == "floor" || t.get("program") || t.get("outline") || t.get("marker"))) {
+                CAD_Post([](void*) { CAD_Undo(); }, nullptr);
+                print("[미니뷰] 바닥·벽·외곽선은 제자리에 둡니다 — 가구를 끌어 옮기세요(외곽선은 장면에서 그립으로)");
+            } else if (ours)
+                print("[미니뷰] 가구를 옮겼습니다 — 되돌리기(⌘Z)로 되돌림 · 인테리어 값을 바꿔 다시 배치하면 가게 글대로 다시 놓입니다");
+        }
         else if (what.rfind("ci:", 0) == 0 && !g_ui.sel.empty()) {
             const std::string k = what.substr(3), L = g_ui.sel;
             bool changed = false;
