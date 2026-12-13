@@ -2696,7 +2696,9 @@ namespace {
         std::vector<site::Road> roads; std::string file, err;
         std::vector<site::Building> wide; std::string wideErr;   // 엔진으로 못 열 때 — 지도 범위 전체 건물(윤곽)
     };
-    constexpr std::size_t kMapWidePoints = 700000;   // 넓은 지도 건물 꼭짓점 한도 — 넘으면 후보지 원 밖은 큰 건물부터 이만큼만
+    // 넓은 지도 건물 꼭짓점 한도 — 넘으면 후보지 원 밖은 큰 건물부터 이만큼만. 12/13 시험(M 맥 · Vulkan): 서울 남부~용인 반경 17 km
+    // 43만 동 = 열기 15초 · 메모리 +1 GB · 돌리며 초당 85 틱. 그보다 넓으면(서울 전체 등) 원 밖 작은 건물부터 뺀다. 시험용 LOTCAD_SITE_MAP_POINTS(0 = 한도 없음)
+    constexpr std::size_t kMapWidePoints = 4000000;
 
     // 지도에서 엔진 열기 없이 그리는 실제 건물 — 엔진(shp_open · gis::buildingHeightM)과 같은 높이·용도 색 규칙
     double mapBuildingHeight(const site::Building& b) {
@@ -3024,10 +3026,12 @@ namespace {
                 if (at >= 0) { keep.push_back({&b, at}); used += npts(b); }
                 else outside.push_back({&b, -1});
             }
+            std::size_t budget = kMapWidePoints;   // 시험용 LOTCAD_SITE_MAP_POINTS(0 = 한도 없음)
+            if (const char* ev = std::getenv("LOTCAD_SITE_MAP_POINTS")) { const long long v = std::atoll(ev); budget = v > 0 ? static_cast<std::size_t>(v) : SIZE_MAX; }
             std::sort(outside.begin(), outside.end(), [](const auto& a, const auto& b) { return a.first->footprint > b.first->footprint; });
             for (const auto& o : outside) {
                 const std::size_t n = npts(*o.first);
-                if (used + n > kMapWidePoints) { ++wideSkipped; continue; }
+                if (used + n > budget) { ++wideSkipped; continue; }
                 used += n;
                 keep.push_back(o);
             }
