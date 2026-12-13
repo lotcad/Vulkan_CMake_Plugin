@@ -1511,6 +1511,9 @@ namespace {
                                           1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7};
         bool first = true;
         int failed = 0;
+        // 지역(u, v m) ↔ 장면(mm) 짝 — 가구를 옮기면 그 자리를 지역 좌표로 되읽어 고정(pins)으로 남긴다
+        const CAD_GeVec3 f0 = scene(0, 0, 0), fu = scene(1, 0, 0), fv = scene(0, 1, 0);
+        auto num3 = [](double x) { return mj::Value::of(std::round(x * 1000.0) / 1000.0); };
         for (const auto& b : fp.boxes) {
             const double z0 = baseZ + b.z0 * 1000.0, z1 = z0 + std::max(b.h * 1000.0, 5.0);
             const double us[4] = {b.u - b.w / 2, b.u + b.w / 2, b.u + b.w / 2, b.u - b.w / 2};
@@ -1520,9 +1523,25 @@ namespace {
             uint32_t id = 0;
             if (CAD_CreateMesh(pts, 8, kIdx, 36, nullptr, nullptr, &id) != CAD_OK) { ++failed; continue; }
             std::string tag = smallText;
+            std::string objName;
             if (!first && !b.cat.empty()) {   // 미니뷰에서 끌어 옮길 때 가구만 옮기게(바닥·벽은 제자리로)
                 mj::Value t = small;
                 t.set("cat", mj::Value::of(b.cat));
+                mj::Value bx = mj::Value::array();
+                bx.a = {num3(b.u), num3(b.v), num3(b.w), num3(b.d), num3(b.h)};
+                t.set("box", std::move(bx));   // 만들 때 자리(지역 m) — 벽은 맞추기의 장애물, 가구는 옮긴 자리 계산의 기준
+                if (!b.key.empty()) {
+                    t.set("key", mj::Value::of(b.key));
+                    const CAD_GeVec3 c = scene(b.u, b.v, 0.5 * (z0 + z1));
+                    mj::Value c0 = mj::Value::array();
+                    c0.a = {mj::Value::of(c.x), mj::Value::of(c.y), mj::Value::of(c.z)};
+                    t.set("c0", std::move(c0));
+                    mj::Value rgb = mj::Value::array();
+                    rgb.a = {num3(b.color.r), num3(b.color.g), num3(b.color.b)};
+                    t.set("rgb", std::move(rgb));
+                    if (b.pinned) t.set("pinned", mj::Value::flag(true));
+                    objName = b.key + (b.pinned ? " · 고정" : "");
+                }
                 tag = mj::dump(t);
             }
             if (first) {   // 바닥판 — 업종 설정표와 결과를 남긴다
@@ -1535,10 +1554,17 @@ namespace {
                 full.set("notes", std::move(notes));
                 full.set("prevOpacity", mj::Value::of(prevOpacity));
                 full.set("note", mj::Value::of("가상 배치 — 실제 도면 아님"));
+                mj::Value fr = mj::Value::array();
+                fr.a = {mj::Value::of(f0.x), mj::Value::of(f0.y), mj::Value::of(fu.x - f0.x), mj::Value::of(fu.y - f0.y),
+                        mj::Value::of(fv.x - f0.x), mj::Value::of(fv.y - f0.y)};
+                full.set("frame", std::move(fr));
+                mj::Value us = mj::Value::array();
+                us.a = {num3(fp.u0), num3(fp.v0), num3(fp.u1), num3(fp.v1)};
+                full.set("usable", std::move(us));
                 tag = mj::dump(full);
                 first = false;
             }
-            finish(id, b.color, "", tag);
+            finish(id, b.color, objName, tag);
         }
         // 윤곽선(그 층 높이) — 고칠 수 있는 외곽선: 그립으로 끌고(점 넣기 pinsert · 빼기 pdelete) 선택을 풀면 그 모양으로 다시 배치.
         // 딱지에 장면 ↔ 파일 좌표 짝(map)과 지금 점(pts)을 남겨, 바뀐 것을 알아보고 파일 좌표로 되돌린다.
@@ -1682,6 +1708,13 @@ namespace {
         return mj::Value();
     }
 
+    // 후보지 custom 의 "pins": {"층": {가구 열쇠: …}} — 손으로 고친 가구(층마다)
+    site::Pins pinsOf(const mj::Value& custom, int floor) {
+        const mj::Value* all = custom.kind == mj::Value::Object ? custom.get("pins") : nullptr;
+        const mj::Value* f = all && all->kind == mj::Value::Object ? all->get(std::to_string(floor)) : nullptr;
+        return f ? site::pinsFromJson(*f) : site::Pins{};
+    }
+
     // 패널에 보일 가게 글 설정표 — Claude 를 부르지 않는다(받아 둔 것이 있으면 그것, 없으면 낱말 표)
     site::InteriorProgram panelProgram() {
         if (!g_aiLoaded) {
@@ -1712,6 +1745,7 @@ namespace {
         if (!read) return;
         const mj::Value custom = customOfA1(a1);   // 패널 ⑤ 에서 이 후보지만 고친 것
         const site::InteriorProgram mine = withCustom(*read, &custom);
+        const site::Pins pins = pinsOf(custom, floor);   // 손으로 옮긴·돌린·뺀·복제한 가구
         g_int.building = building;
         g_int.a1 = a1;
         g_int.label = label;
@@ -1722,7 +1756,7 @@ namespace {
         print("[층 배치] " + label + " " + std::to_string(floor) + "층 윤곽을 읽는 중…");
         Ring outline;
         loadOutline(a1, floor, outline);   // 사용자가 고친 외곽이 있으면 그 모양으로
-        runInBackground([files = std::move(files), building, a1, label, floor, floors, p = mine, virt, vshape, outline]() -> Finish {
+        runInBackground([files = std::move(files), building, a1, label, floor, floors, p = mine, virt, vshape, outline, pins]() -> Finish {
             auto shape = std::make_shared<site::BuildingShape>(vshape);
             auto err = std::make_shared<std::string>();
             const bool ok = virt || site::readBuildingShape(files, a1, *shape, &g_cancel, err.get());
@@ -1730,6 +1764,7 @@ namespace {
             auto prog = std::make_shared<site::InteriorProgram>(p);
             auto fp = std::make_shared<site::FloorPlan>();
             if (ok) *fp = site::layoutFloor(shape->rings, *prog);
+            if (ok && fp->ok && !pins.empty()) site::applyPins(*fp, pins, prog->hasHall ? prog->hallUnit.name : std::string());
             return [=] {
                 if (!ok) { print("[층 배치] " + *err); return; }
                 if (!fp->ok) { print("[층 배치] " + fp->error); return; }
@@ -1923,6 +1958,7 @@ namespace {
         bool virt = false;              // 건물 자료에 없는 건물 — 가상 상자 윤곽
         site::BuildingShape vshape;
         Ring outline;                   // 사용자가 고친 그 층 외곽(없으면 비움)
+        site::Pins pins;                // 손으로 고친 가구(그 층)
         site::InteriorProgram prog;     // 가게 글 설정표 + 이 후보지만 고친 것(custom)
     };
     struct AnalysisOut { bool shapeOk = false; site::BuildingShape shape; site::FloorPlan fp; site::Competition comp; std::string err; };
@@ -2104,6 +2140,7 @@ namespace {
                 if (it.floors <= 0) it.floors = vs.floors;
             }
             loadOutline(it.a1, it.floor, it.outline);
+            if (const mj::Value* cu = c.get("custom")) it.pins = pinsOf(*cu, it.floor);
             if (!it.a1.empty()) items.push_back(std::move(it));
         }
         if (layoutOnly && items.empty()) { print("[인테리어] " + only + " 가 목록에 없습니다"); return; }
@@ -2119,6 +2156,8 @@ namespace {
                 else o.shapeOk = site::readBuildingShape(files, items[i].a1, o.shape, &g_cancel, &o.err);
                 if (o.shapeOk && items[i].outline.size() >= 3) o.shape.rings = {items[i].outline};
                 if (o.shapeOk) o.fp = site::layoutFloor(o.shape.rings, items[i].prog);
+                if (o.shapeOk && o.fp.ok && !items[i].pins.empty())
+                    site::applyPins(o.fp, items[i].pins, items[i].prog.hasHall ? items[i].prog.hallUnit.name : std::string());
                 if (!layoutOnly && !classes.empty() && !shops.empty() && items[i].cx != 0)
                     o.comp = site::countCompetitors(site::shopFilesFor(shops, items[i].sido.empty() ? "11" : items[i].sido), classes, items[i].cx,
                                                     items[i].cy, items[i].radius, 10, &g_cancel);
@@ -3967,6 +4006,20 @@ namespace {
             ch.set("sel", mj::Value::of(eff.theme));
             add(std::move(ch));
         }
+        {   // 손으로 고친 가구
+            const int fl = std::max(1, static_cast<int>(c.num("floor", 1)));
+            const site::Pins pins = cu ? pinsOf(*cu, fl) : site::Pins{};
+            add(textRow("가구 손질 — 끌어 옮기면 10 cm 격자·벽 붙임·겹치면 비킴으로 맞춰 그 자리에 고정 · 우클릭 = 90° 돌리기·벽에 붙이기·복제·빼기·원래 자리로", "muted"));
+            if (!pins.empty()) {
+                int moved = 0, removed = 0, extra = 0;
+                for (const auto& [k, p] : pins) (p.removed ? removed : p.extra ? extra : moved) += 1;
+                std::string t = std::to_string(fl) + "층 고정 " + std::to_string(moved) + "개";
+                if (extra) t += " · 복제 " + std::to_string(extra) + "개";
+                if (removed) t += " · 뺀 것 " + std::to_string(removed) + "개";
+                add(textRow(t + " — 값을 바꿔 다시 배치해도 남습니다"));
+                add(buttonRow("ci:unpin", "고정 모두 풀기(가게 글 자리로)", !g_busy));
+            }
+        }
         add(buttonRow("ci:reset", "가게 글대로 되돌리기", cu != nullptr && !g_busy));
         {
             mj::Value ck = row("check", "그 공간만 보기 — 이 후보지 배치만 남기고 나머지는 숨김", "solo");
@@ -3993,6 +4046,309 @@ namespace {
         std::string e;
         if (!site::saveCandidates(reg, &e)) { print("[인테리어] " + e); return false; }
         return true;
+    }
+
+    // ── 가구 손질(고정) ────────────────────────────────────────────────────
+    // 본 화면(기즈모·move·rotate)이나 미니뷰에서 가구를 옮기거나 돌리면: 엔진은 객체 변환(T·R)만 바꾼다(꼭짓점은 만든 자리 그대로).
+    // 명령이 끝날 때·선택이 바뀔 때 변환을 딱지의 마지막 값("m", 없으면 단위)과 비교해 옮긴 가구를 찾고,
+    // 지역 좌표로 되읽어 10 cm 격자·사용 영역 안·벽 붙이기(0.3 m)·겹치면 비키기로 맞춘 자리에 다시 놓은 뒤
+    // 후보지 custom "pins" 에 남긴다 — 값(개수·띄움·분위기)을 바꿔 다시 배치해도 그 자리(site::applyPins).
+    // 돌리기는 90° 단위(상자 배치라). 우클릭 메뉴: 90° 돌리기 · 벽에 붙이기 · 복제 · 빼기 · 원래 자리로.
+    struct FurnItem {
+        uint32_t id = 0;
+        mj::Value tag;
+        site::PlanBox box;    // 지금 자리(지역 m)
+        CAD_GeVec3 c0{};      // 만들 때 가운데(장면 mm)
+        CAD_GeMatrix m{}, last{};
+        int quarter = 0;      // 만들 때보다 90° 몇 번 돌았나
+        bool moved = false;
+    };
+    struct FurnGroup {
+        std::string a1;
+        int floor = 0;
+        double f[6] = {0, 0, 1000, 0, 0, 1000};   // 장면 = (f0,f1) + u·(f2,f3) + v·(f4,f5)
+        site::FloorPlan fp;                        // u0..v1 = 사용 영역, boxes = 벽 + 가구(지금 자리)
+        std::vector<FurnItem> furn;                // fp.boxes 의 가구와 같은 차례(key 로 짝)
+    };
+    constexpr double kFurnGap = 0.1;
+    constexpr double kPi = 3.14159265358979323846;   // 놓은 가구와 다른 가구 사이 최소(m) — 벽은 0
+
+    CAD_GeMatrix identityM() { CAD_GeMatrix m{}; m.m[0] = m.m[5] = m.m[10] = m.m[15] = 1.0; return m; }
+    CAD_GeVec3 apply(const CAD_GeMatrix& m, CAD_GeVec3 p) {
+        return {m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z + m.m[12], m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z + m.m[13],
+                m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z + m.m[14]};
+    }
+    std::pair<double, double> toLocal(const FurnGroup& g, double x, double y) {
+        const double a = g.f[2], b = g.f[4], c = g.f[3], d = g.f[5], det = a * d - b * c;
+        const double dx = x - g.f[0], dy = y - g.f[1];
+        if (std::fabs(det) < 1e-12) return {0, 0};
+        return {(d * dx - b * dy) / det, (-c * dx + a * dy) / det};
+    }
+    CAD_GeVec3 toScene(const FurnGroup& g, double u, double v, double z) { return {g.f[0] + u * g.f[2] + v * g.f[4], g.f[1] + u * g.f[3] + v * g.f[5], z}; }
+
+    // 이 탭에 놓인 그 건물·층 배치 → 가구 손질 모음. 바닥판(frame)이 없는 옛 배치면 false
+    bool loadFurnGroup(const std::string& a1, int floor, const std::vector<uint32_t>& ids, FurnGroup& g) {
+        g = FurnGroup{};
+        g.a1 = a1;
+        g.floor = floor;
+        bool framed = false;
+        std::string data;
+        std::vector<std::pair<uint32_t, mj::Value>> mine;   // 바닥판(좌표 짝)을 먼저 읽어야 가구 자리를 지역 좌표로 바꾼다 — id 차례는 믿지 않는다
+        for (uint32_t id : ids) {
+            mj::Value t;
+            if (!tagOf(id, "interior", data) || !mj::parse(data, t) || t.str("a1") != a1 || static_cast<int>(t.num("floor")) != floor) continue;
+            if (t.get("program")) {
+                const auto& fr = t.arr("frame");
+                const auto& us = t.arr("usable");
+                if (fr.size() < 6 || us.size() < 4) continue;
+                for (int k = 0; k < 6; ++k) g.f[k] = fr[k].n;
+                g.fp.u0 = us[0].n; g.fp.v0 = us[1].n; g.fp.u1 = us[2].n; g.fp.v1 = us[3].n;
+                framed = true;
+                continue;
+            }
+            mine.emplace_back(id, std::move(t));
+        }
+        if (!framed) return false;
+        for (auto& [id, t] : mine) {
+            const std::string cat = t.str("cat");
+            const auto& bx = t.arr("box");
+            if (bx.size() < 5 || (cat != "wall" && cat != "furn" && cat != "floor")) continue;
+            site::PlanBox b;
+            b.cat = cat;
+            b.u = bx[0].n; b.v = bx[1].n; b.w = bx[2].n; b.d = bx[3].n; b.h = bx[4].n;
+            b.key = t.str("key");
+            if (b.key.empty()) {
+                if (cat == "furn") b.label = "입구(가정)";   // 열쇠 없는 가구 = 입구 표시(장애물 아님)
+                g.fp.boxes.push_back(b);
+                continue;
+            }
+            const auto& c0 = t.arr("c0");
+            if (c0.size() < 3) continue;
+            FurnItem it;
+            it.id = id;
+            it.c0 = {c0[0].n, c0[1].n, c0[2].n};
+            it.last = identityM();
+            const auto& lm = t.arr("m");
+            if (lm.size() == 16) for (int k = 0; k < 16; ++k) it.last.m[k] = lm[k].n;
+            if (CAD_GetTransform(id, &it.m) != CAD_OK) it.m = it.last;
+            for (int k = 0; k < 16; ++k) {
+                const double tol = (k >= 12 && k <= 14) ? 0.5 : 1e-6;   // 이동 0.5 mm · 회전 성분
+                if (std::fabs(it.m.m[k] - it.last.m[k]) > tol) { it.moved = true; break; }
+            }
+            const double th = std::atan2(it.m.m[1], it.m.m[0]);
+            it.quarter = static_cast<int>(((std::lround(th / (kPi / 2)) % 4) + 4) % 4);
+            const CAD_GeVec3 c = apply(it.m, it.c0);
+            const auto uv = toLocal(g, c.x, c.y);
+            b.label = b.key.substr(0, b.key.find_first_of("#+"));
+            b.u = uv.first; b.v = uv.second;
+            if (it.quarter % 2) std::swap(b.w, b.d);
+            b.pinned = t.get("pinned") != nullptr;
+            it.box = b;
+            it.tag = std::move(t);
+            g.furn.push_back(std::move(it));
+        }
+        for (const auto& it : g.furn) g.fp.boxes.push_back(it.box);
+        return true;
+    }
+    site::PlanBox* boxOf(FurnGroup& g, const std::string& key) {
+        for (auto& b : g.fp.boxes) if (b.key == key) return &b;
+        return nullptr;
+    }
+
+    // 가구 하나를 지역 자리 b(돌림 quarter)에 놓는다 — 변환만 바꾸고 딱지의 마지막 변환·이름을 고친다
+    void placeFurn(FurnGroup& g, FurnItem& it, const site::PlanBox& b, int quarter) {
+        const double a = quarter * kPi / 2, c = std::cos(a), s = std::sin(a);
+        CAD_GeMatrix m = identityM();
+        m.m[0] = c; m.m[1] = s; m.m[4] = -s; m.m[5] = c;
+        const CAD_GeVec3 to = toScene(g, b.u, b.v, it.c0.z);
+        m.m[12] = to.x - (c * it.c0.x - s * it.c0.y);
+        m.m[13] = to.y - (s * it.c0.x + c * it.c0.y);
+        m.m[14] = 0;
+        if (CAD_SetTransform(it.id, m) != CAD_OK) { print("[가구] 자리를 못 바꿨습니다: " + lastError()); return; }
+        it.m = it.last = m;
+        it.quarter = quarter;
+        it.box = b;
+        mj::Value lm = mj::Value::array();
+        for (double x : m.m) lm.a.push_back(mj::Value::of(x));
+        it.tag.set("m", std::move(lm));
+        it.tag.set("pinned", mj::Value::flag(true));
+        CAD_SetPluginTag(it.id, kOwner, "interior", mj::dump(it.tag).c_str());
+        CAD_SetObjectName(it.id, (b.key + " · 고정").c_str());
+        if (site::PlanBox* fb = boxOf(g, b.key)) { *fb = b; fb->pinned = true; }
+    }
+
+    std::string letterOfA1(const std::string& a1) {
+        std::vector<mj::Value> reg;
+        std::string e;
+        if (site::loadCandidates(reg, &e))
+            for (const auto& c : reg) if (c.str("a1") == a1) return c.str("letter");
+        return {};
+    }
+    // 그 후보지·층 pins 를 고쳐 저장
+    bool editPins(const std::string& a1, int floor, const std::function<void(site::Pins&)>& fn) {
+        const std::string L = letterOfA1(a1);
+        if (L.empty()) { print("[가구] 후보지 목록에 없는 건물이라 고정을 남길 수 없습니다"); return false; }
+        return editCustom(L, [&](mj::Value& cu) {
+            site::Pins pins = pinsOf(cu, floor);
+            fn(pins);
+            mj::Value all = cu.get("pins") && cu.get("pins")->kind == mj::Value::Object ? *cu.get("pins") : mj::Value::object();
+            if (pins.empty()) all.erase(std::to_string(floor));
+            else all.set(std::to_string(floor), site::pinsToJson(pins));
+            if (all.o.empty()) cu.erase("pins");
+            else cu.set("pins", std::move(all));
+        });
+    }
+    void pinOf(site::Pins& pins, const site::PlanBox& b) {
+        site::Pin& p = pins[b.key];
+        p.u = b.u; p.v = b.v; p.w = b.w; p.d = b.d;
+        p.removed = false;
+    }
+    std::string meters(double m) { char t[32]; std::snprintf(t, sizeof t, "%.1f m", m); return t; }
+
+    // 옮긴 가구 찾기 — 명령 끝·선택 바뀜·미니뷰 놓기 다음 틱에
+    bool g_furnQueued = false;
+    void checkFurnitureMoves() {
+        g_furnQueued = false;
+        if (g_busy) return;
+        const auto ids = allObjectIds();
+        std::set<std::pair<std::string, int>> groups;
+        std::string data;
+        for (uint32_t id : ids) {
+            mj::Value t;
+            if (tagOf(id, "interior", data) && data.find("\"key\"") != std::string::npos && mj::parse(data, t))
+                groups.insert({t.str("a1"), static_cast<int>(t.num("floor"))});
+        }
+        for (const auto& [a1, floor] : groups) {
+            FurnGroup g;
+            if (!loadFurnGroup(a1, floor, ids, g)) continue;
+            std::vector<std::string> said;
+            bool any = false;
+            for (auto& it : g.furn) {
+                if (!it.moved) continue;
+                site::PlanBox b = it.box;
+                const double u = b.u, v = b.v;
+                const site::SnapResult r = site::snapPlace(g.fp, b, kFurnGap);
+                if (std::getenv("LOTCAD_SITE_FURN_DEBUG")) {
+                    char d[400];
+                    std::snprintf(d, sizeof d, "[가구 디버그] %s 놓은 자리 u=%.3f v=%.3f → 맞춤 u=%.3f v=%.3f w=%.2f d=%.2f q=%d · 영역 %.2f..%.2f × %.2f..%.2f · frame %.1f %.1f %.1f %.1f %.1f %.1f · M t=%.0f,%.0f",
+                                  b.key.c_str(), u, v, b.u, b.v, b.w, b.d, it.quarter, g.fp.u0, g.fp.u1, g.fp.v0, g.fp.v1, g.f[0], g.f[1], g.f[2], g.f[3], g.f[4], g.f[5], it.m.m[12], it.m.m[13]);
+                    print(d);
+                }
+                placeFurn(g, it, b, it.quarter);
+                std::string m = b.key + " 고정";
+                if (r.wall) m += " · 벽에 붙임";
+                if (r.shifted) m += " · 겹쳐서 " + meters(std::hypot(b.u - u, b.v - v)) + " 비킴";
+                if (!r.ok) m += " · 둘레 4 m 안에 빈 곳이 없어 겹친 채 둠";
+                said.push_back(m);
+                any = true;
+            }
+            if (!any) continue;
+            editPins(a1, floor, [&](site::Pins& pins) { for (const auto& it : g.furn) if (it.moved) pinOf(pins, it.box); });
+            std::string s = "[가구] ";
+            for (std::size_t i = 0; i < said.size() && i < 4; ++i) s += (i ? " / " : "") + said[i];
+            if (said.size() > 4) s += " 외 " + std::to_string(said.size() - 4) + "개";
+            print(s + " — 10 cm 격자에 맞춤 · 값을 바꿔 다시 배치해도 이 자리(우클릭 → 원래 자리로)");
+        }
+    }
+    void queueFurnitureCheck() {
+        if (g_furnQueued) return;
+        g_furnQueued = true;
+        CAD_Post([](void*) { checkFurnitureMoves(); }, nullptr);
+    }
+
+    // 우클릭 메뉴 대상 — 고른 가구 하나
+    bool furnTarget(FurnGroup& g, std::size_t& at) {
+        const int32_t n = CAD_GetSelection(nullptr, 0);
+        std::vector<uint32_t> sel(static_cast<std::size_t>(std::max(0, n)));
+        if (n > 0) CAD_GetSelection(sel.data(), static_cast<uint32_t>(n));
+        std::string data;
+        for (uint32_t id : sel) {
+            mj::Value t;
+            if (!tagOf(id, "interior", data) || !mj::parse(data, t)) continue;
+            if (t.str("key").empty()) { print("[가구] 가구에서만 됩니다 — 바닥·벽·외곽선은 외곽선 고치기로"); return false; }
+            if (!loadFurnGroup(t.str("a1"), static_cast<int>(t.num("floor")), allObjectIds(), g)) {
+                print("[가구] 옛 배치라 손질할 수 없습니다 — 인테리어 값을 한 번 바꾸거나 다시 배치하세요");
+                return false;
+            }
+            for (at = 0; at < g.furn.size(); ++at) if (g.furn[at].id == id) return true;
+        }
+        print("[가구] 가구를 하나 고르세요(우클릭 → 메뉴)");
+        return false;
+    }
+    void furnTurnOrPush(bool turn) {
+        if (g_busy) { print("[가구] " + busyText()); return; }
+        FurnGroup g;
+        std::size_t at = 0;
+        if (!furnTarget(g, at)) return;
+        FurnItem& it = g.furn[at];
+        site::PlanBox b = it.box;
+        int q = it.quarter;
+        if (turn) { std::swap(b.w, b.d); q = (q + 1) % 4; }
+        else if (!site::pushToWall(g.fp, b)) { print("[가구] 붙일 벽이 없습니다"); return; }
+        const double u = b.u, v = b.v;
+        const site::SnapResult r = site::snapPlace(g.fp, b, kFurnGap);
+        placeFurn(g, it, b, q);
+        editPins(g.a1, g.floor, [&](site::Pins& pins) { pinOf(pins, it.box); });
+        print("[가구] " + b.key + (turn ? " 90° 돌림" : " 벽에 붙임") + (r.shifted ? " · 겹쳐서 " + meters(std::hypot(b.u - u, b.v - v)) + " 비킴" : std::string()) +
+              (r.ok ? std::string() : " · 빈 곳이 없어 겹친 채 둠") + " — 고정");
+    }
+    void onFurnTurn(void*) { furnTurnOrPush(true); }
+    void onFurnWall(void*) { furnTurnOrPush(false); }
+
+    void relayoutA1(const std::string& a1) {
+        const std::string L = letterOfA1(a1);
+        if (!L.empty()) startAnalysis(true, L, true);
+    }
+    void onFurnCopy(void*) {
+        if (g_busy) { print("[가구] " + busyText()); return; }
+        FurnGroup g;
+        std::size_t at = 0;
+        if (!furnTarget(g, at)) return;
+        const FurnItem& it = g.furn[at];
+        site::PlanBox b = it.box;
+        const std::string label = b.label;
+        site::Pins now = pinsOf(customOfA1(g.a1), g.floor);
+        int n = 1;
+        while (now.count(label + "+" + std::to_string(n))) ++n;
+        b.key = label + "+" + std::to_string(n);
+        b.u += b.w + 0.3;   // 옆에 — 막히면 맞추기가 가까운 빈 곳으로
+        const site::SnapResult r = site::snapPlace(g.fp, b, kFurnGap);
+        if (!r.ok) { print("[가구] " + it.box.key + " 둘레 4 m 안에 복제할 빈 곳이 없습니다"); return; }
+        const auto& rgb = it.tag.arr("rgb");
+        editPins(g.a1, g.floor, [&](site::Pins& pins) {
+            site::Pin& p = pins[b.key];
+            p.u = b.u; p.v = b.v; p.w = b.w; p.d = b.d;
+            p.extra = true;
+            p.label = label;
+            p.h = b.h;
+            if (rgb.size() >= 3) p.color = {rgb[0].n, rgb[1].n, rgb[2].n};
+        });
+        print("[가구] " + it.box.key + " 를 복제했습니다 → " + b.key + " — 다시 배치합니다");
+        relayoutA1(g.a1);
+    }
+    void onFurnRemove(void*) {
+        if (g_busy) { print("[가구] " + busyText()); return; }
+        FurnGroup g;
+        std::size_t at = 0;
+        if (!furnTarget(g, at)) return;
+        const FurnItem it = g.furn[at];
+        const bool extra = it.box.key.find('+') != std::string::npos;
+        editPins(g.a1, g.floor, [&](site::Pins& pins) {
+            if (extra) pins.erase(it.box.key);
+            else { site::Pin& p = pins[it.box.key]; p = site::Pin{}; p.removed = true; }
+        });
+        CAD_DeleteObject(it.id);
+        print("[가구] " + it.box.key + " 를 뺐습니다 — 다시 배치해도 빠진 채(우클릭할 게 없으니 되살리기는 패널 → 고정 모두 풀기)");
+    }
+    void onFurnReset(void*) {
+        if (g_busy) { print("[가구] " + busyText()); return; }
+        FurnGroup g;
+        std::size_t at = 0;
+        if (!furnTarget(g, at)) return;
+        const std::string key = g.furn[at].box.key;
+        editPins(g.a1, g.floor, [&](site::Pins& pins) { pins.erase(key); });
+        print("[가구] " + key + (key.find('+') != std::string::npos ? " (복제) 를 지웁니다" : " 고정을 풀었습니다 — 가게 글대로 다시 배치합니다"));
+        relayoutA1(g.a1);
     }
 
     void refreshPanel() {
@@ -4357,6 +4713,7 @@ namespace {
     void onPanelEvent(int kind, uint32_t id, void*) {
         if (kind == CAD_EVENT_SELECTION_CHANGED || kind == CAD_EVENT_COMMAND_ENDED) {
             checkOutlineEdits();   // 외곽선을 그립·pinsert·pdelete 로 고쳤으면 저장하고 다시 배치
+            queueFurnitureCheck();  // 가구를 옮기거나 돌렸으면 맞춰서 고정(다음 틱 — 엔진 명령 마무리 뒤)
             if (kind == CAD_EVENT_SELECTION_CHANGED) { selectCandidateFromScene(); refreshPanel(); }   // 대상 건물 줄 · 장면에서 누른 후보지
             return;
         }
@@ -4430,12 +4787,26 @@ namespace {
                 CAD_Post([](void*) { CAD_Undo(); }, nullptr);
                 print("[미니뷰] 바닥·벽·외곽선은 제자리에 둡니다 — 가구를 끌어 옮기세요(외곽선은 장면에서 그립으로)");
             } else if (ours)
-                print("[미니뷰] 가구를 옮겼습니다 — 되돌리기(⌘Z)로 되돌림 · 인테리어 값을 바꿔 다시 배치하면 가게 글대로 다시 놓입니다");
+                queueFurnitureCheck();   // 맞춰서 고정 — 값을 바꿔 다시 배치해도 그 자리
         }
         else if (what.rfind("ci:", 0) == 0 && !g_ui.sel.empty()) {
             const std::string k = what.substr(3), L = g_ui.sel;
             bool changed = false;
             if (k == "reset") changed = editCustom(L, [](mj::Value& cu) { cu = mj::Value(); });
+            else if (k == "unpin") {
+                std::vector<mj::Value> reg;
+                std::size_t at = 0;
+                if (findCandidate(L, reg, at)) {
+                    const std::string fl = std::to_string(std::max(1, static_cast<int>(reg[at].num("floor", 1))));
+                    changed = editCustom(L, [&](mj::Value& cu) {
+                        if (mj::Value* all = const_cast<mj::Value*>(cu.get("pins")); all && all->kind == mj::Value::Object) {
+                            all->erase(fl);
+                            if (all->o.empty()) cu.erase("pins");
+                        }
+                    });
+                    if (changed) print("[가구] " + L + " " + fl + "층 고정을 모두 풀었습니다 — 가게 글대로 다시 배치합니다");
+                }
+            }
             else if (v && v->kind == mj::Value::Number && k != "theme") {
                 if (in.get("live")) g_ui.ciLive[what] = v->n;   // 끄는 중 — 놓을 때 저장·배치
                 else {
@@ -4559,11 +4930,17 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     CAD_RegisterCommand("siteoutlinereset", "외곽선 원래대로", &onOutlineReset, nullptr, g_id);
     CAD_RegisterCommand("siteptadd",        "외곽 점 넣기",    &onPointAdd,     nullptr, g_id);
     CAD_RegisterCommand("siteptdel",        "외곽 점 빼기",    &onPointDel,     nullptr, g_id);
+    CAD_RegisterCommand("sitefurnturn",  "가구 90° 돌리기",     &onFurnTurn,   nullptr, g_id);
+    CAD_RegisterCommand("sitefurnwall",  "가구 벽에 붙이기",    &onFurnWall,   nullptr, g_id);
+    CAD_RegisterCommand("sitefurncopy",  "가구 복제",           &onFurnCopy,   nullptr, g_id);
+    CAD_RegisterCommand("sitefurndel",   "가구 빼기",           &onFurnRemove, nullptr, g_id);
+    CAD_RegisterCommand("sitefurnreset", "가구 원래 자리로",    &onFurnReset,  nullptr, g_id);
     // 배치 객체 우클릭 메뉴(엔진 kind 7) · 더블클릭 알림 — 아직 없는 엔진이면 조용히 건너뛴다(명령·그립은 그대로 쓴다)
     {
         bool menu = true;
         const std::string on = std::string(kOwner) + "/interior";
-        const char* items[][2] = {{"외곽선 고치기", "siteoutlineedit"}, {"점 넣기(클릭한 자리)", "siteptadd"},
+        const char* items[][2] = {{"90° 돌리기(가구)", "sitefurnturn"}, {"벽에 붙이기(가구)", "sitefurnwall"}, {"복제(가구)", "sitefurncopy"},
+                                  {"빼기(가구)", "sitefurndel"}, {"원래 자리로(가구 고정 풀기)", "sitefurnreset"}, {"외곽선 고치기", "siteoutlineedit"}, {"점 넣기(클릭한 자리)", "siteptadd"},
                                   {"점 빼기(클릭한 점)", "siteptdel"}, {"원래 윤곽으로", "siteoutlinereset"}};
         for (const auto& it : items) if (CAD_AddUiItem(7, on.c_str(), it[0], it[1], nullptr, g_id, nullptr) != CAD_OK) menu = false;
         uint32_t h = 0;

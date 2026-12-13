@@ -716,8 +716,256 @@ FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& pro
     }
     for (const auto& n : prog.notes) fp.notes.push_back(n);
     if (!prog.theme.empty()) applyTheme(fp, prog.theme);
+    {   // 가구 열쇠 — 이름마다 놓은 차례(같은 가게 글·값이면 같은 가구에 같은 열쇠)
+        std::map<std::string, int> no;
+        for (auto& b : fp.boxes)
+            if (b.cat == "furn" && b.label != "입구(가정)") b.key = b.label + "#" + std::to_string(++no[b.label]);
+    }
     fp.ok = true;
     return fp;
+}
+
+// ── 손으로 고친 가구(고정) · 맞추기 ─────────────────────────────────────────
+
+mj::Value pinsToJson(const Pins& pins) {
+    mj::Value o = mj::Value::object();
+    auto r3 = [](double x) { return mj::Value::of(std::round(x * 1000.0) / 1000.0); };
+    for (const auto& [key, p] : pins) {
+        mj::Value e = mj::Value::object();
+        if (p.removed) e.set("removed", mj::Value::flag(true));
+        else {
+            mj::Value at = mj::Value::array();
+            at.a = {r3(p.u), r3(p.v), r3(p.w), r3(p.d)};
+            e.set("at", std::move(at));
+        }
+        if (p.extra) {
+            e.set("extra", mj::Value::flag(true));
+            e.set("label", mj::Value::of(p.label));
+            e.set("h", r3(p.h));
+            mj::Value c = mj::Value::array();
+            c.a = {r3(p.color.r), r3(p.color.g), r3(p.color.b)};
+            e.set("c", std::move(c));
+        }
+        o.set(key, std::move(e));
+    }
+    return o;
+}
+
+Pins pinsFromJson(const mj::Value& v) {
+    Pins out;
+    if (v.kind != mj::Value::Object) return out;
+    for (const auto& [key, e] : v.o) {
+        if (e.kind != mj::Value::Object || key.empty()) continue;
+        Pin p;
+        p.removed = e.get("removed") && e.get("removed")->kind == mj::Value::Bool && e.get("removed")->b;
+        const auto& at = e.arr("at");
+        if (!p.removed) {
+            if (at.size() < 4) continue;
+            p.u = at[0].n; p.v = at[1].n; p.w = at[2].n; p.d = at[3].n;
+            if (!(p.w > 0.01 && p.d > 0.01) || !std::isfinite(p.u + p.v)) continue;
+        }
+        p.extra = e.get("extra") && e.get("extra")->kind == mj::Value::Bool && e.get("extra")->b;
+        if (p.extra) {
+            p.label = e.str("label", "가구");
+            p.h = std::clamp(e.num("h", 0.75), 0.05, 3.0);
+            const auto& c = e.arr("c");
+            if (c.size() >= 3) p.color = {c[0].n, c[1].n, c[2].n};
+        }
+        out[key] = p;
+    }
+    return out;
+}
+
+namespace {
+
+constexpr double kGrid = 0.1;      // 놓은 가구를 맞추는 격자(m)
+constexpr double kStick = 0.3;     // 벽에서 이만큼 안이면 붙인다(m)
+constexpr double kSearch = 4.0;    // 겹치면 빈 곳을 찾는 반경(m)
+constexpr double kEps = 1e-4;
+
+struct R2 { double u0, v0, u1, v1; };
+R2 rectOf(const PlanBox& b) { return {b.u - b.w / 2, b.v - b.d / 2, b.u + b.w / 2, b.v + b.d / 2}; }
+bool hits(const R2& a, const R2& b, double gap) {
+    return a.u0 < b.u1 + gap - kEps && b.u0 < a.u1 + gap - kEps && a.v0 < b.v1 + gap - kEps && b.v0 < a.v1 + gap - kEps;
+}
+bool isObstacle(const PlanBox& o) { return o.cat == "wall" || (o.cat == "furn" && o.h >= 0.1 && o.label != "입구(가정)"); }
+bool insideArea(const FloorPlan& fp, const R2& r) {
+    return r.u0 >= fp.u0 - kEps && r.u1 <= fp.u1 + kEps && r.v0 >= fp.v0 - kEps && r.v1 <= fp.v1 + kEps;
+}
+// 방 바닥(사용 가능 영역 말고 floor 상자) 중 가운데가 든 것 — 없으면 -1(홀·복도)
+int regionOf(const FloorPlan& fp, double u, double v) {
+    for (std::size_t i = 0; i < fp.boxes.size(); ++i) {
+        const PlanBox& f = fp.boxes[i];
+        if (f.cat != "floor" || f.label == "사용 가능 영역") continue;
+        const R2 r = rectOf(f);
+        if (u > r.u0 && u < r.u1 && v > r.v0 && v < r.v1) return static_cast<int>(i);
+    }
+    return -1;
+}
+// b 를 (u, v) 에 놓을 수 있나 — skip(b, o) 가 참인 상자는 장애물에서 뺀다
+template <class Skip>
+bool freeAt(const FloorPlan& fp, const PlanBox& b, double u, double v, double gap, Skip skip) {
+    PlanBox t = b;
+    t.u = u; t.v = v;
+    const R2 r = rectOf(t);
+    if (!insideArea(fp, r)) return false;
+    for (const PlanBox& o : fp.boxes) {
+        if (&o == &b || !isObstacle(o) || skip(o)) continue;
+        if (hits(r, rectOf(o), o.cat == "wall" ? 0.0 : gap)) return false;
+    }
+    return true;
+}
+// 가까운 빈 곳 — 격자 칸을 거리 차례로. sameRegion = 그 구역(방·홀) 안에서만
+template <class Skip>
+bool nearestFree(const FloorPlan& fp, PlanBox& b, double gap, bool sameRegion, Skip skip) {
+    const int n = static_cast<int>(std::lround(kSearch / kGrid));
+    const int region = sameRegion ? regionOf(fp, b.u, b.v) : -2;
+    double best = 1e300, bu = b.u, bv = b.v;
+    for (int j = -n; j <= n; ++j)
+        for (int i = -n; i <= n; ++i) {
+            const double d2 = static_cast<double>(i * i + j * j);
+            if (d2 >= best || d2 > static_cast<double>(n * n)) continue;
+            const double u = b.u + i * kGrid, v = b.v + j * kGrid;
+            if (region != -2 && regionOf(fp, u, v) != region) continue;
+            if (!freeAt(fp, b, u, v, gap, skip)) continue;
+            best = d2; bu = u; bv = v;
+        }
+    if (best >= 1e300) return false;
+    b.u = bu; b.v = bv;
+    return true;
+}
+// 벽 면들 — 사방(0 = u 작은 쪽 … 3 = v 큰 쪽)마다 b 가 마주 보는 가장 가까운 면의 거리(벽이 b 의 옆 폭과 겹칠 때만)
+void wallGaps(const FloorPlan& fp, const PlanBox& b, double gapOut[4], double faceOut[4]) {
+    const R2 r = rectOf(b);
+    gapOut[0] = r.u0 - fp.u0; faceOut[0] = fp.u0;
+    gapOut[1] = fp.u1 - r.u1; faceOut[1] = fp.u1;
+    gapOut[2] = r.v0 - fp.v0; faceOut[2] = fp.v0;
+    gapOut[3] = fp.v1 - r.v1; faceOut[3] = fp.v1;
+    for (const PlanBox& o : fp.boxes) {
+        if (o.cat != "wall") continue;
+        const R2 w = rectOf(o);
+        const bool spanV = w.v0 < r.v1 - kEps && r.v0 < w.v1 - kEps, spanU = w.u0 < r.u1 - kEps && r.u0 < w.u1 - kEps;
+        if (spanV && w.u1 <= r.u0 + kEps && r.u0 - w.u1 < gapOut[0]) { gapOut[0] = r.u0 - w.u1; faceOut[0] = w.u1; }
+        if (spanV && w.u0 >= r.u1 - kEps && w.u0 - r.u1 < gapOut[1]) { gapOut[1] = w.u0 - r.u1; faceOut[1] = w.u0; }
+        if (spanU && w.v1 <= r.v0 + kEps && r.v0 - w.v1 < gapOut[2]) { gapOut[2] = r.v0 - w.v1; faceOut[2] = w.v1; }
+        if (spanU && w.v0 >= r.v1 - kEps && w.v0 - r.v1 < gapOut[3]) { gapOut[3] = w.v0 - r.v1; faceOut[3] = w.v0; }
+    }
+}
+void stickTo(PlanBox& b, int side, double face) {
+    if (side == 0) b.u = face + b.w / 2;
+    else if (side == 1) b.u = face - b.w / 2;
+    else if (side == 2) b.v = face + b.d / 2;
+    else b.v = face - b.d / 2;
+}
+
+}  // namespace
+
+SnapResult snapPlace(const FloorPlan& fp, PlanBox& b, double gap) {
+    SnapResult res;
+    b.u = std::round(b.u / kGrid) * kGrid;
+    b.v = std::round(b.v / kGrid) * kGrid;
+    // 영역 안으로
+    b.u = std::clamp(b.u, fp.u0 + b.w / 2, std::max(fp.u0 + b.w / 2, fp.u1 - b.w / 2));
+    b.v = std::clamp(b.v, fp.v0 + b.d / 2, std::max(fp.v0 + b.d / 2, fp.v1 - b.d / 2));
+    // 벽 붙이기 — u 쪽·v 쪽 따로 가장 가까운 면 하나씩
+    double g[4], f[4];
+    wallGaps(fp, b, g, f);
+    for (int axis = 0; axis < 2; ++axis) {
+        const int s0 = axis * 2, s1 = s0 + 1;
+        const int s = g[s0] <= g[s1] ? s0 : s1;
+        if (g[s] > -kEps && g[s] < kStick) { stickTo(b, s, f[s]); res.wall = true; }
+    }
+    const auto self = [&](const PlanBox& o) { return !b.key.empty() && o.key == b.key; };
+    if (freeAt(fp, b, b.u, b.v, gap, self)) { res.ok = true; return res; }
+    const double u = b.u, v = b.v;
+    res.ok = nearestFree(fp, b, gap, false, self);
+    res.shifted = res.ok && (std::fabs(b.u - u) > kEps || std::fabs(b.v - v) > kEps);
+    return res;
+}
+
+bool pushToWall(const FloorPlan& fp, PlanBox& b) {
+    double g[4], f[4];
+    wallGaps(fp, b, g, f);
+    int best = -1;
+    for (int s = 0; s < 4; ++s) if (g[s] > -kEps && (best < 0 || g[s] < g[best])) best = s;
+    if (best < 0) return false;
+    stickTo(b, best, f[best]);
+    return true;
+}
+
+void applyPins(FloorPlan& fp, const Pins& pins, const std::string& hallName) {
+    if (pins.empty()) return;
+    auto countHall = [&] {
+        int n = 0;
+        for (const auto& b : fp.boxes) if (b.cat == "furn" && b.label == hallName) ++n;
+        return n;
+    };
+    const int hallBefore = countHall();
+    int pinnedN = 0, removedN = 0, movedN = 0, droppedN = 0, stuckN = 0;
+    // 1) 고정 자리로 · 빼기
+    for (auto& b : fp.boxes) {
+        if (b.key.empty()) continue;
+        const auto it = pins.find(b.key);
+        if (it == pins.end()) continue;
+        const Pin& p = it->second;
+        if (p.removed) { b.cat = "gone"; ++removedN; continue; }
+        b.u = p.u; b.v = p.v;
+        const bool same = std::fabs(b.w - p.w) < 1e-3 && std::fabs(b.d - p.d) < 1e-3;
+        const bool swapped = std::fabs(b.w - p.d) < 1e-3 && std::fabs(b.d - p.w) < 1e-3;
+        if (!same && (swapped || ((p.w > p.d) != (b.w > b.d)))) std::swap(b.w, b.d);
+        b.pinned = true;
+        ++pinnedN;
+    }
+    // 2) 복제한 가구
+    for (const auto& [key, p] : pins) {
+        if (!p.extra || p.removed) continue;
+        PlanBox b;
+        b.cat = "furn";
+        b.label = p.label;
+        b.key = key;
+        b.u = p.u; b.v = p.v; b.w = p.w; b.d = p.d; b.h = p.h;
+        b.color = p.color;
+        b.pinned = true;
+        fp.boxes.push_back(std::move(b));
+        ++pinnedN;
+    }
+    fp.boxes.erase(std::remove_if(fp.boxes.begin(), fp.boxes.end(), [](const PlanBox& b) { return b.cat == "gone"; }), fp.boxes.end());
+    // 3) 고정 가구가 (바뀐) 벽·앞서 놓은 고정 가구에 걸리면 가까운 빈 곳으로 — 고정 아닌 가구는 아직 장애물이 아니다
+    for (std::size_t i = 0; i < fp.boxes.size(); ++i) {
+        PlanBox& b = fp.boxes[i];
+        if (!b.pinned) continue;
+        const auto skip = [&](const PlanBox& o) { return !o.pinned || &o >= &b; };
+        if (freeAt(fp, b, b.u, b.v, 0.0, skip)) continue;
+        if (nearestFree(fp, b, 0.0, false, skip)) ++stuckN;
+    }
+    // 4) 고정 가구와 겹치는(0.3 m 안) 다른 가구 — 같은 구역의 가까운 빈 곳으로, 없으면 뺀다
+    constexpr double kAside = 0.3;
+    for (auto& b : fp.boxes) {
+        if (b.pinned || b.cat != "furn" || b.key.empty()) continue;
+        bool clash = false;
+        for (const auto& o : fp.boxes)
+            if (o.pinned && hits(rectOf(b), rectOf(o), kAside)) { clash = true; break; }
+        if (!clash) continue;
+        const auto skip = [&](const PlanBox& o) { return o.cat == "gone"; };
+        if (nearestFree(fp, b, kAside, true, skip)) ++movedN;
+        else { b.cat = "gone"; ++droppedN; }
+    }
+    fp.boxes.erase(std::remove_if(fp.boxes.begin(), fp.boxes.end(), [](const PlanBox& b) { return b.cat == "gone"; }), fp.boxes.end());
+    // 5) 홀 가구 개수가 바뀌었으면 요약·글을 고쳐 쓴다
+    const int hallAfter = countHall();
+    if (!hallName.empty() && hallAfter != hallBefore) {
+        fp.hallPlaced = hallAfter;
+        const std::string from = hallName + " " + std::to_string(hallBefore), to = hallName + " " + std::to_string(hallAfter);
+        auto fix = [&](std::string& t) { if (const auto at = t.find(from); at != std::string::npos) t.replace(at, from.size(), to); };
+        fix(fp.summary);
+        for (auto& t : fp.texts) fix(t.text);
+    }
+    std::string n = "손으로 고정한 가구 " + std::to_string(pinnedN) + "개";
+    if (removedN) n += " · 뺀 가구 " + std::to_string(removedN) + "개";
+    if (movedN) n += " · 고정 가구에 비켜 옮긴 가구 " + std::to_string(movedN) + "개";
+    if (droppedN) n += " · 자리가 없어 뺀 가구 " + std::to_string(droppedN) + "개";
+    if (stuckN) n += " · 바뀐 벽에 걸려 옮긴 고정 가구 " + std::to_string(stuckN) + "개";
+    fp.notes.push_back(n + " (고정 풀기: 가구 우클릭 → 원래 자리로 · 패널 → 고정 모두 풀기)");
 }
 
 std::vector<std::pair<std::string, std::string>> themeOptions() {

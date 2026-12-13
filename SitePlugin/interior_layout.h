@@ -16,6 +16,7 @@
 
 #include "mini_json.h"
 
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -72,6 +73,8 @@ struct PlanBox {
     double u = 0, v = 0; // 가운데(지역 m)
     double w = 0, d = 0, h = 0, z0 = 0;
     Rgb3 color;
+    std::string key;      // 가구 열쇠 "이름#차례"(리포머#3) — 손으로 고친 자리(고정)를 다시 배치해도 같은 가구에. 입구 표시·바닥·벽은 빈 글
+    bool pinned = false;  // 손으로 놓은 자리(applyPins)
 };
 struct PlanText { std::string text; double u = 0, v = 0, size = 0.35; };
 
@@ -96,6 +99,31 @@ struct FloorPlan {
 
 // rings = 파일 좌표(m) 고리들(짝홀 채우기). 윤곽이 없거나 너무 작으면 ok = false. prog.theme 이 있으면 바닥·벽 색을 그 분위기로
 FloorPlan layoutFloor(const std::vector<std::vector<std::pair<double, double>>>& rings, const InteriorProgram& prog);
+// ── 손으로 고친 가구(고정) ────────────────────────────────────────────────
+// 사용자가 가구를 옮기거나 돌리면 그 자리를 열쇠(PlanBox::key)로 남겨, 값(개수·띄움·분위기)을 바꿔 다시 배치해도 그 자리에 둔다.
+// at = 가운데 u, v · u 방향 길이 w · v 방향 길이 d(돌렸으면 바뀜, 지역 m). removed = 빼기. extra = 복제(열쇠 "이름+n") — 이름·높이·색도 남긴다
+struct Pin {
+    double u = 0, v = 0, w = 0, d = 0;
+    bool removed = false, extra = false;
+    std::string label;
+    double h = 0.75;
+    Rgb3 color;
+};
+using Pins = std::map<std::string, Pin>;
+mj::Value pinsToJson(const Pins& pins);
+Pins pinsFromJson(const mj::Value& v);
+
+// 고정 반영(layoutFloor 다음에) — 고정 가구를 그 자리에(바뀐 벽에 걸리면 가까운 빈 곳으로), 거기 겹치는 다른 가구는 같은 구역(방·홀)의
+// 가까운 빈 곳으로 비키고 자리가 없으면 뺀다. hallName = 홀 가구 이름(요약·글의 개수를 고쳐 쓴다). 알림은 fp.notes 에
+void applyPins(FloorPlan& fp, const Pins& pins, const std::string& hallName);
+
+// 놓은 가구 맞추기 — 10 cm 격자 → 사용 영역 안 → 벽(영역 가장자리·벽 상자)에서 0.3 m 안이면 붙임 → 벽·다른 가구(gap 띄움)와 겹치면
+// 4 m 안의 가장 가까운 빈 곳. fp.boxes 는 장애물(같은 key 는 자기라 뺌). 못 찾으면 ok = false(자리는 격자·벽 맞춤까지만)
+struct SnapResult { bool ok = false, wall = false, shifted = false; };
+SnapResult snapPlace(const FloorPlan& fp, PlanBox& b, double gap);
+// 벽에 붙이기 — 사방에서 가장 가까운 벽(영역 가장자리·벽 상자) 쪽으로 밀어 붙인다. 붙일 벽이 없으면 false
+bool pushToWall(const FloorPlan& fp, PlanBox& b);
+
 // 분위기 — 값 · 이름 (패널 고르기). 바닥판(사용 가능 영역)·방 바닥·벽 색을 바꾼다
 std::vector<std::pair<std::string, std::string>> themeOptions();
 void applyTheme(FloorPlan& fp, const std::string& theme);
