@@ -161,6 +161,10 @@ namespace {
     std::vector<std::size_t> comparedIndices(const std::vector<mj::Value>& cands, const std::vector<site::Ranked>& ranked);
     bool g_keepView = false;      // 패널에서 후보지 인테리어를 고쳐 다시 놓을 땐 시점을 그대로
     void applySolo(bool focus);   // "그 공간만 보기" — 고른 후보지 배치만 남기고 숨김(꺼져 있으면 숨긴 것을 되살리기만)
+    mj::Value customOfA1(const std::string& a1);
+    bool zoomToBounds(CAD_GeVec3 lo, CAD_GeVec3 hi, double margin);
+    std::string layoutPrint(const std::string& a1, const std::string& concept);   // 배치 지문 — 탭마다 놓인 배치가 지금 설정과 같은가
+    bool editEnvTag(uint32_t id, mj::Value& t);   // 인테리어 편집 탭의 외벽(건물 대신)
     void applyCut(bool focus);    // "위층 잘라 보기" — 고른 후보지 그 층 천장 위를 엔진 실시간 단면으로 잘라 냄(꺼져 있으면 단면을 끄기만)
     std::string g_status;  // 패널 맨 위 알림(마지막 출력의 첫 줄)
 
@@ -710,8 +714,11 @@ namespace {
         std::map<std::string, std::vector<uint32_t>> m;
         std::map<std::string, std::string> a;
         std::string buf;
-        for (uint32_t id : allObjectIds())
+        mj::Value t;
+        for (uint32_t id : allObjectIds()) {
             if (readShpAttrs(id, a, buf) && !a["A1"].empty()) m[a["A1"]].push_back(id);
+            else if (editEnvTag(id, t) && !t.str("a1").empty()) m[t.str("a1")].push_back(id);   // 인테리어 편집 탭 외벽
+        }
         return m;
     }
 
@@ -799,6 +806,8 @@ namespace {
     std::vector<uint32_t> sceneIdsOfKey(const std::string& a1) {
         if (a1.empty()) return {};
         if (isVirtualKey(a1)) {
+            mj::Value t;
+            for (uint32_t id : allObjectIds()) if (editEnvTag(id, t) && t.str("a1") == a1) return {id};   // 인테리어 편집 탭
             const uint32_t m = vsiteMarker(a1);
             return m ? std::vector<uint32_t>{m} : std::vector<uint32_t>{};
         }
@@ -824,6 +833,8 @@ namespace {
     }
     // 건물 객체의 지상 층수 — SHP A26 또는 가상 상자(모르면 0)
     int floorsOf(uint32_t id) {
+        mj::Value t;
+        if (editEnvTag(id, t)) return std::max(1, static_cast<int>(t.num("floors", 1)));
         VSite v;
         if (vsiteAt(id, &v)) return v.floors;
         std::map<std::string, std::string> a;
@@ -1483,8 +1494,11 @@ namespace {
             return CAD_GeVec3{mn.x + (p.first - shape.box[0]) * sx, mn.y + (p.second - shape.box[1]) * sy, z};
         };
         const double height = mx.z - mn.z;
-        const double floorH = height > 1000.0 ? height / floors : kDefaultFloorMm;
-        const double baseZ = mn.z + (floor - 1) * floorH + 15.0;   // 바닥판이 건물 면과 겹쳐 깜빡이지 않게 조금 띄움
+        double floorH = height > 1000.0 ? height / floors : kDefaultFloorMm;
+        double baseZ = mn.z + (floor - 1) * floorH + 15.0;   // 바닥판이 건물 면과 겹쳐 깜빡이지 않게 조금 띄움
+        mj::Value envT;
+        const bool editEnv = editEnvTag(building, envT);   // 인테리어 편집 탭 — 외벽은 그 층 하나뿐(바닥 = 외벽 밑)
+        if (editEnv) { floorH = envT.num("floorH", floorH); baseZ = mn.z + 15.0; }
 
         double prevOpacity = -1;
         removeInterior(a1, floor, &prevOpacity);   // 같은 층 다시
@@ -1561,6 +1575,7 @@ namespace {
                 mj::Value us = mj::Value::array();
                 us.a = {num3(fp.u0), num3(fp.v0), num3(fp.u1), num3(fp.v1)};
                 full.set("usable", std::move(us));
+                full.set("cv", mj::Value::of(layoutPrint(a1, {})));
                 tag = mj::dump(full);
                 first = false;
             }
@@ -1601,6 +1616,15 @@ namespace {
             highlightOutline(outlineMade, g_hlKey);
             CAD_SetSelection(outlineMade.data(), static_cast<uint32_t>(outlineMade.size()), CAD_SELECT_REPLACE);
             if (!g_olRelayout && !g_keepView) { CAD_SetView(CAD_VIEW_ISOMETRIC); CAD_FocusSelected(); }
+        } else if (editEnv) {   // 편집 탭 — 아무것도 고르지 않고(바닥판을 끌지 않게) 그 층을 위에서
+            CAD_SetSelection(nullptr, 0, CAD_SELECT_REPLACE);
+            if (!g_keepView && !made.empty()) {
+                CAD_GeVec3 a{}, b{};
+                if (CAD_GetBoundsWorld(made.front(), &a, &b) == CAD_OK) {
+                    CAD_SetView(CAD_VIEW_TOP);
+                    zoomToBounds(a, b, 0.08);
+                }
+            }
         } else if (!made.empty()) {   // 바닥판 하나만 고른다(전부 고르면 손잡이가 가구를 덮는다) — 다시 interior 하면 이 딱지로 건물을 찾는다
             CAD_SetSelection(made.data(), 1, CAD_SELECT_REPLACE);
             if (!g_keepView) {
@@ -1696,6 +1720,11 @@ namespace {
             for (auto& r : p.rooms)
                 if (const mj::Value* n = rs->get(r.label); n && n->kind == mj::Value::Number) r.count = std::clamp(static_cast<int>(std::lround(n->n)), 0, 12);
         p.theme = cu->str("theme", p.theme);
+        if (const mj::Value* o = cu->get("orient"); o && o->kind == mj::Value::Object) {   // 배치 방향(인테리어 편집 탭)
+            p.entrySide = std::clamp(static_cast<int>(std::lround(o->num("entry", -1))), -1, 3);
+            p.roomsFlip = o->get("flip") && o->get("flip")->kind == mj::Value::Bool && o->get("flip")->b;
+            p.hallDir = std::clamp(static_cast<int>(std::lround(o->num("hall", 0))), 0, 2);
+        }
         return p;
     }
 
@@ -3986,11 +4015,41 @@ namespace {
     }
 
     // ⑤ 고른 후보지 — 인테리어를 이 후보지만 내 취향대로(목록 파일 custom). 슬라이더는 놓을 때 저장하고 그 후보지만 다시 배치
-    void addInteriorControls(mj::Value& rows, const mj::Value& c) {
+    // editTab = 인테리어 편집 탭(값·분위기·가구 손질 전부) · 아니면 상권 탭(요약 + [인테리어 편집] + 보기 옵션)
+    void addInteriorControls(mj::Value& rows, const mj::Value& c, bool editTab = false) {
         auto add = [&](mj::Value v) { rows.a.push_back(std::move(v)); };
         const site::InteriorProgram base = panelProgram();
         const mj::Value* cu = c.get("custom");
         const site::InteriorProgram eff = withCustom(base, cu);
+        if (!editTab) {
+            const int fl = std::max(1, static_cast<int>(c.num("floor", 1)));
+            std::string t = "인테리어 — ";
+            if (base.hasHall) {
+                char cl[32];
+                std::snprintf(cl, sizeof cl, "%.1f", eff.hallClear);
+                t += "홀 " + base.hallUnit.name + " " + (eff.hallWant > 0 ? std::to_string(static_cast<int>(eff.hallWant)) + "대" : std::string("들어가는 만큼")) +
+                     " · 띄움 " + cl + " m";
+            }
+            for (std::size_t i = 0; i < eff.rooms.size(); ++i) t += " · " + eff.rooms[i].label + " " + std::to_string(eff.rooms[i].count);
+            if (const mj::Value* o = cu ? cu->get("orient") : nullptr; o && o->kind == mj::Value::Object && !o->o.empty()) t += " · 방향 고침";
+            if (cu) {
+                const site::Pins pins = pinsOf(*cu, fl);
+                if (!pins.empty()) t += " · " + std::to_string(fl) + "층 손질 " + std::to_string(pins.size()) + "개";
+            }
+            add(textRow(t, "muted"));
+            add(buttonRow("ie:open", "인테리어 편집 — 그 층만 새 탭에서(방향·개수·분위기·가구 손질)", !g_busy));
+            {
+                mj::Value ck = row("check", "그 공간만 보기 — 이 후보지 배치만 남기고 나머지는 숨김", "solo");
+                ck.set("v", mj::Value::flag(g_ui.solo));
+                add(std::move(ck));
+            }
+            {
+                mj::Value ck = row("check", "위층 잘라 보기 — 이 층 천장 위를 잘라 건물·이웃은 그대로 두고 안을 봄", "cut");
+                ck.set("v", mj::Value::flag(g_ui.cut));
+                add(std::move(ck));
+            }
+            return;
+        }
         auto live = [&](const std::string& id, double v) {
             const auto f = g_ui.ciLive.find(id);
             return f == g_ui.ciLive.end() ? v : f->second;
@@ -4003,7 +4062,7 @@ namespace {
             sl.set("dec", mj::Value::of(dec));
             add(std::move(sl));
         };
-        add(textRow("인테리어 — 이 후보지만 내 취향대로 (놓으면 다시 배치 · 경쟁 가게는 그대로)", "accent"));
+        add(textRow("개수·띄움 — 이 후보지만 내 취향대로 (놓으면 다시 배치 · 경쟁 가게는 그대로)", "accent"));
         if (!base.hasHall && base.rooms.empty())
             add(textRow("가게 글에서 알아들은 홀·방이 없습니다 — ④ 에서 가게 글을 고치세요", "muted"));
         if (base.hasHall) {
@@ -4045,16 +4104,6 @@ namespace {
             }
         }
         add(buttonRow("ci:reset", "가게 글대로 되돌리기", cu != nullptr && !g_busy));
-        {
-            mj::Value ck = row("check", "그 공간만 보기 — 이 후보지 배치만 남기고 나머지는 숨김", "solo");
-            ck.set("v", mj::Value::flag(g_ui.solo));
-            add(std::move(ck));
-        }
-        {
-            mj::Value ck = row("check", "위층 잘라 보기 — 이 층 천장 위를 잘라 건물·이웃은 그대로 두고 안을 봄", "cut");
-            ck.set("v", mj::Value::flag(g_ui.cut));
-            add(std::move(ck));
-        }
     }
 
     // 후보지 custom 고치기 — fn 이 비운(null·빈 객체) custom 은 지운다
@@ -4212,7 +4261,7 @@ namespace {
     bool editPins(const std::string& a1, int floor, const std::function<void(site::Pins&)>& fn) {
         const std::string L = letterOfA1(a1);
         if (L.empty()) { print("[가구] 후보지 목록에 없는 건물이라 고정을 남길 수 없습니다"); return false; }
-        return editCustom(L, [&](mj::Value& cu) {
+        const bool ok = editCustom(L, [&](mj::Value& cu) {
             site::Pins pins = pinsOf(cu, floor);
             fn(pins);
             mj::Value all = cu.get("pins") && cu.get("pins")->kind == mj::Value::Object ? *cu.get("pins") : mj::Value::object();
@@ -4221,6 +4270,15 @@ namespace {
             if (all.o.empty()) cu.erase("pins");
             else cu.set("pins", std::move(all));
         });
+        // 이 탭 배치는 이미 그 자리 — 지문(cv)만 새로 해서 탭을 오갈 때 이 탭은 다시 배치하지 않게(다른 탭은 낡은 지문이라 다시 배치)
+        uint32_t plate = 0;
+        std::string data;
+        mj::Value t;
+        if (ok && (interiorIdsOf(a1, floor, allObjectIds(), &plate), plate) && tagOf(plate, "interior", data) && mj::parse(data, t) && !t.str("cv").empty()) {
+            t.set("cv", mj::Value::of(layoutPrint(a1, {})));
+            CAD_SetPluginTag(plate, kOwner, "interior", mj::dump(t).c_str());
+        }
+        return ok;
     }
     void pinOf(site::Pins& pins, const site::PlanBox& b) {
         site::Pin& p = pins[b.key];
@@ -4237,11 +4295,21 @@ namespace {
         const auto ids = allObjectIds();
         std::set<std::pair<std::string, int>> groups;
         std::string data;
+        int fixedBack = 0;
         for (uint32_t id : ids) {
             mj::Value t;
-            if (tagOf(id, "interior", data) && data.find("\"key\"") != std::string::npos && mj::parse(data, t))
-                groups.insert({t.str("a1"), static_cast<int>(t.num("floor"))});
+            if (!tagOf(id, "interior", data) || !mj::parse(data, t)) continue;
+            if (data.find("\"key\"") != std::string::npos) groups.insert({t.str("a1"), static_cast<int>(t.num("floor"))});
+            else if (t.str("cat") == "wall" || t.str("cat") == "floor" || t.get("program") || t.get("frame")) {
+                // 벽·바닥·바닥판은 제자리 — 본 화면에서 끌어 옮겼으면(변환이 단위가 아니면) 되돌린다(만든 꼭짓점이 곧 자리)
+                CAD_GeMatrix m{};
+                if (CAD_GetTransform(id, &m) != CAD_OK) continue;
+                bool ident = true;
+                for (int k = 0; k < 16 && ident; ++k) ident = std::fabs(m.m[k] - ((k % 5) == 0 ? 1.0 : 0.0)) < 1e-6;
+                if (!ident && CAD_SetTransform(id, identityM()) == CAD_OK) ++fixedBack;
+            }
         }
+        if (fixedBack) print("[인테리어] 바닥·벽은 제자리에 둡니다 — 가구를 끌어 옮기세요(방 크기는 다음 단계)");
         for (const auto& [a1, floor] : groups) {
             FurnGroup g;
             if (!loadFurnGroup(a1, floor, ids, g)) continue;
@@ -4375,6 +4443,282 @@ namespace {
         relayoutA1(g.a1);
     }
 
+    // ── 인테리어 편집 탭 ──────────────────────────────────────────────────
+    // 상권 화면(둘레 건물·위층)에서 떼어 그 층만 따로 — 새 탭 "A 1층 인테리어" 에 그 층 외벽(반투명, 층 높이 하나)을 세우고
+    // 딱지 "editenv" 로 건물 대신 삼는다(sceneIdsByA1·floorsOf·placeInterior 가 알아본다). 그래서 배치·고정·맞추기·우클릭이 그대로 돌고,
+    // 설정(custom)은 후보지 목록에 남아 상권 탭으로 돌아가면 배치 지문(cv)이 달라진 탭을 다시 배치한다.
+    // 방향: 입구 벽 누르기(siteentry) · 입구 돌리기 · 방 줄 반대쪽 · 홀 기구 방향 — custom "orient"
+    bool editEnvTag(uint32_t id, mj::Value& t) {
+        std::string data;
+        return tagOf(id, "editenv", data) && mj::parse(data, t);
+    }
+    // 배치 지문 — 후보지 custom(값·분위기·방향·고정) 그대로. 가게 글을 바꾸면 모든 후보지를 다시 배치하므로 넣지 않는다
+    std::string layoutPrint(const std::string& a1, const std::string&) {
+        const mj::Value cu = customOfA1(a1);
+        return std::to_string(std::hash<std::string>{}(mj::dump(cu)));
+    }
+    struct EditTab { uint32_t env = 0; std::string a1, letter, from; int floor = 1; };
+    std::string g_editDoc;   // 마지막으로 본 문서 열쇠 — 바뀌면 다시 찾는다
+    EditTab g_edit;
+    bool activeEditTab(EditTab& out) {
+        const std::string key = docKey();
+        bool ex = false;
+        if (key == g_editDoc && (!g_edit.env || (CAD_ObjectExists(g_edit.env, &ex) == CAD_OK && ex))) { out = g_edit; return g_edit.env != 0; }
+        g_editDoc = key;
+        g_edit = EditTab{};
+        mj::Value t;
+        for (uint32_t id : allObjectIds()) {
+            if (!editEnvTag(id, t)) continue;
+            g_edit.env = id;
+            g_edit.a1 = t.str("a1");
+            g_edit.letter = t.str("letter");
+            g_edit.from = t.str("from");
+            g_edit.floor = std::max(1, static_cast<int>(t.num("floor", 1)));
+            break;
+        }
+        out = g_edit;
+        return g_edit.env != 0;
+    }
+    int findDocByTitle(const std::string& title) {
+        char t[512];
+        for (int32_t i = 0; i < CAD_GetDocumentCount(); ++i)
+            if (CAD_GetDocumentTitle(i, t, sizeof t) >= 0 && title == t) return i;
+        return -1;
+    }
+    std::string editTitle(const std::string& L, int floor) { return L + " " + std::to_string(floor) + "층 인테리어"; }
+
+    void makeEditTab(const std::string& L, const std::string& a1, const std::string& label, int floor, int floors, double fh,
+                     const std::string& concept, const std::string& from, const site::BuildingShape& shape) {
+        const std::string title = editTitle(L, floor);
+        int32_t doc = -1;
+        if (CAD_NewDocument(title.c_str(), &doc) != CAD_OK) { print("[인테리어] 새 탭을 못 열었습니다: " + lastError()); return; }
+        // 외벽 — 그 층 하나 높이, 안팎 두 겹(어느 쪽에서 봐도 보이게). 원점 = 건물 상자 가운데(1 m 반올림), 장면 mm
+        const double ox = std::round(0.5 * (shape.box[0] + shape.box[2])), oy = std::round(0.5 * (shape.box[1] + shape.box[3]));
+        std::vector<CAD_GeVec3> pts;
+        std::vector<uint32_t> idx;
+        for (const auto& ring : shape.rings) {
+            for (std::size_t k = 0; k + 1 < ring.size() || (k < ring.size() && ring.size() > 2 && ring.front() != ring.back()); ++k) {
+                const auto& a = ring[k];
+                const auto& b = ring[(k + 1) % ring.size()];
+                if (std::hypot(b.first - a.first, b.second - a.second) < 0.01) continue;
+                const uint32_t i0 = static_cast<uint32_t>(pts.size());
+                pts.push_back({(a.first - ox) * 1000.0, (a.second - oy) * 1000.0, 0});
+                pts.push_back({(b.first - ox) * 1000.0, (b.second - oy) * 1000.0, 0});
+                pts.push_back({(b.first - ox) * 1000.0, (b.second - oy) * 1000.0, fh});
+                pts.push_back({(a.first - ox) * 1000.0, (a.second - oy) * 1000.0, fh});
+                idx.insert(idx.end(), {i0, i0 + 1, i0 + 2, i0, i0 + 2, i0 + 3, i0, i0 + 2, i0 + 1, i0, i0 + 3, i0 + 2});
+            }
+        }
+        uint32_t env = 0;
+        if (pts.size() < 8 || CAD_CreateMesh(pts.data(), static_cast<uint32_t>(pts.size()), idx.data(), static_cast<uint32_t>(idx.size()), nullptr, nullptr, &env) != CAD_OK) {
+            print("[인테리어] 외벽을 못 세웠습니다: " + lastError());
+            return;
+        }
+        CAD_SetColor(env, CAD_Color{0.72, 0.76, 0.82});
+        CAD_SetObjectName(env, (title + " 외벽").c_str());
+        mj::Value t = mj::Value::object();
+        t.set("a1", mj::Value::of(a1));
+        t.set("letter", mj::Value::of(L));
+        t.set("floor", mj::Value::of(static_cast<double>(floor)));
+        t.set("floors", mj::Value::of(static_cast<double>(floors)));
+        t.set("floorH", mj::Value::of(fh));
+        t.set("from", mj::Value::of(from));
+        CAD_SetPluginTag(env, kOwner, "editenv", mj::dump(t).c_str());
+        g_editDoc.clear();
+        g_ui.sel = L;
+        g_ui.solo = false;
+        print("[인테리어] " + title + " — 그 층만 따로 열었습니다. 배치하는 중…");
+        startInterior(env, a1, label, floor, floors, concept);
+    }
+
+    void openInteriorTab(const std::string& L) {
+        if (g_busy) { print("[인테리어] " + busyText()); return; }
+        std::vector<mj::Value> reg;
+        std::size_t at = 0;
+        if (!findCandidate(L, reg, at)) { print("[인테리어] " + L + " 가 목록에 없습니다"); return; }
+        const mj::Value& c = reg[at];
+        const std::string a1 = c.str("a1"), label = c.str("address");
+        const int floor = std::max(1, static_cast<int>(c.num("floor", 1)));
+        int floors = static_cast<int>(c.num("floors"));
+        std::string concept = g_ui.settings.concept;
+        if (const mj::Value* st = c.get("store")) concept = st->str("concept", concept);
+        const std::string title = editTitle(L, floor);
+        if (const int d = findDocByTitle(title); d >= 0) {
+            CAD_ActivateDocument(d);
+            g_ui.sel = L;
+            g_editDoc.clear();
+            print("[인테리어] " + title + " 탭으로");
+            refreshPanel();
+            return;
+        }
+        // 층 높이 — 지금 탭에 그 건물이 있으면 그 높이로, 없으면 3.5 m
+        double fh = kDefaultFloorMm;
+        if (const auto ids = sceneIdsOfKey(a1); !ids.empty()) {
+            CAD_GeVec3 mn{}, mx{};
+            const int fl = floors > 0 ? floors : floorsOf(ids.front());
+            if (CAD_EntityGetExtents(ids.front(), &mn, &mx) == CAD_OK && mx.z - mn.z > 1000.0 && fl > 0) fh = (mx.z - mn.z) / fl;
+            if (floors <= 0) floors = fl;
+        }
+        floors = std::max(floors, floor);
+        char ft[512] = {0};
+        if (CAD_GetDocumentTitle(CAD_GetActiveDocument(), ft, sizeof ft) < 0) ft[0] = 0;
+        const std::string from = ft;
+        if (isVirtualKey(a1)) {
+            site::BuildingShape vs;
+            if (!virtualShapeOf(a1, vs)) { print("[인테리어] 가상 상자 " + L + " 의 자리를 못 찾았습니다"); return; }
+            makeEditTab(L, a1, label, floor, floors, fh, concept, from, vs);
+            return;
+        }
+        auto files = dataFiles("[인테리어]");
+        if (files.empty()) return;
+        print("[인테리어] " + title + " — 건물 윤곽을 읽는 중…");
+        runInBackground([files = std::move(files), L, a1, label, floor, floors, fh, concept, from]() -> Finish {
+            auto shape = std::make_shared<site::BuildingShape>();
+            auto err = std::make_shared<std::string>();
+            const bool ok = site::readBuildingShape(files, a1, *shape, &g_cancel, err.get());
+            return [=] {
+                if (!ok) { print("[인테리어] " + *err); return; }
+                makeEditTab(L, a1, label, floor, floors, fh, concept, from, *shape);
+            };
+        });
+    }
+
+    // 방향 고치기 — custom "orient" 를 바꾸고 다시 배치
+    void editOrient(const std::string& L, const std::function<void(mj::Value&)>& fn) {
+        if (g_busy) { print("[인테리어] " + busyText()); return; }
+        const bool ok = editCustom(L, [&](mj::Value& cu) {
+            mj::Value o = cu.get("orient") && cu.get("orient")->kind == mj::Value::Object ? *cu.get("orient") : mj::Value::object();
+            fn(o);
+            if (o.o.empty()) cu.erase("orient");
+            else cu.set("orient", std::move(o));
+        });
+        if (ok) startAnalysis(true, L, true);
+    }
+    const char* sideName(int s) {
+        switch (s) {
+            case 0: return "짧은 변 ①";
+            case 1: return "짧은 변 ②";
+            case 2: return "긴 변 ①";
+            case 3: return "긴 변 ②";
+            default: return "자동(짧은 변 ①)";
+        }
+    }
+    // 입구 벽 누르기 — 누른 자리에서 가장 가까운 사용 영역 변이 입구 쪽
+    std::string g_entryLetter;
+    void gotEntryPoint(const CAD_EdInputResult* r, void*) {
+        if (!r || r->status != CAD_ED_RESULT_NORMAL) return;
+        std::vector<mj::Value> reg;
+        std::size_t at = 0;
+        if (!findCandidate(g_entryLetter, reg, at)) return;
+        FurnGroup g;
+        const int floor = std::max(1, static_cast<int>(reg[at].num("floor", 1)));
+        if (!loadFurnGroup(reg[at].str("a1"), floor, allObjectIds(), g)) { print("[인테리어] 이 탭에 그 층 배치가 없습니다"); return; }
+        const auto uv = toLocal(g, r->point.x, r->point.y);
+        const double d[4] = {std::fabs(uv.first - g.fp.u0), std::fabs(g.fp.u1 - uv.first), std::fabs(uv.second - g.fp.v0), std::fabs(g.fp.v1 - uv.second)};
+        const int side = static_cast<int>(std::min_element(d, d + 4) - d);
+        print(std::string("[인테리어] 입구 = ") + sideName(side) + " — 다시 배치합니다");
+        editOrient(g_entryLetter, [&](mj::Value& o) { o.set("entry", mj::Value::of(static_cast<double>(side))); });
+    }
+    void onEntryPick(void*) {
+        EditTab et;
+        g_entryLetter = activeEditTab(et) ? et.letter : g_ui.sel;
+        if (g_entryLetter.empty()) { print("[인테리어] 후보지를 고르세요"); return; }
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.onDone = &gotEntryPoint;
+        if (CAD_EdGetPoint("입구로 쓸 벽 가까이 클릭:", &o) != CAD_OK) print("[인테리어] 점을 물을 수 없습니다: " + lastError());
+    }
+
+    void onInteriorTab(void*) {
+        if (g_ui.sel.empty()) { print("[인테리어] 패널 ⑤ 에서 후보지를 고르세요"); return; }
+        openInteriorTab(g_ui.sel);
+    }
+
+    // 편집 탭 패널
+    void addEditPanel(mj::Value& rows, const EditTab& et) {
+        auto add = [&](mj::Value v) { rows.a.push_back(std::move(v)); };
+        std::vector<mj::Value> reg;
+        std::size_t at = 0;
+        if (!findCandidate(et.letter, reg, at)) { add(textRow("이 탭의 후보지 " + et.letter + " 가 목록에 없습니다", "warn")); return; }
+        const mj::Value& c = reg[at];
+        g_ui.sel = et.letter;
+        add(textRow("인테리어 편집 — " + et.letter + " " + std::to_string(et.floor) + "층 · " + c.str("address"), "accent"));
+        add(buttonRow("ie:back", "← 상권 화면으로" + (et.from.empty() ? std::string() : " (" + et.from + ")"), true));
+        if (const mj::Value* store = c.get("store")) add(textRow(store->str("summary"), "muted"));
+        add(row("sep"));
+        const mj::Value* cu = c.get("custom");
+        const mj::Value* o = cu ? cu->get("orient") : nullptr;
+        const int entry = o ? static_cast<int>(o->num("entry", -1)) : -1;
+        const bool flip = o && o->get("flip") && o->get("flip")->b;
+        const int hall = o ? static_cast<int>(o->num("hall", 0)) : 0;
+        add(textRow("배치 방향", "accent"));
+        add(textRow(std::string("입구: ") + sideName(entry) + " · 방 줄: " + (flip ? "반대쪽" : "기본") + " · 홀 기구: " +
+                    (hall == 1 ? "안쪽으로 길게" : hall == 2 ? "입구와 나란히" : "자동"), "muted"));
+        add(buttonRow("ie:entry", "입구 벽 누르기(장면에서)", !g_busy));
+        add(buttonRow("ie:rot", "입구 다음 변으로", !g_busy, true));
+        {
+            mj::Value ck = row("check", "방 줄을 반대쪽 벽으로", "ie:flip");
+            ck.set("v", mj::Value::flag(flip));
+            add(std::move(ck));
+        }
+        {
+            mj::Value ch = row("choice", "홀 기구 방향", "ie:hall");
+            mj::Value opts = mj::Value::array();
+            const char* names[3] = {"자동", "안쪽으로 길게", "입구와 나란히"};
+            for (int i = 0; i < 3; ++i) {
+                mj::Value e = mj::Value::array();
+                e.a = {mj::Value::of(std::to_string(i)), mj::Value::of(names[i])};
+                opts.a.push_back(std::move(e));
+            }
+            ch.set("opts", std::move(opts));
+            ch.set("sel", mj::Value::of(std::to_string(hall)));
+            add(std::move(ch));
+        }
+        if (o) add(buttonRow("ie:orientReset", "방향 자동으로", !g_busy));
+        add(row("sep"));
+        addInteriorControls(rows, c, true);
+        add(row("sep"));
+        add(buttonRow("ie:top", "위에서 보기", true));
+        add(buttonRow("ie:iso", "비스듬히 보기", true, true));
+    }
+
+    // 탭을 바꿨으면 — 이 탭에 놓인 고른 후보지 배치가 지금 설정과 다르면(다른 탭에서 고쳤으면) 다시 배치
+    std::string g_syncDoc;
+    std::string g_placeOnReturn;   // 편집 탭에서 "← 상권 화면으로" — 돌아간 탭에 그 층 배치가 없으면 놓는다
+    void syncLayoutOnTabChange() {
+        const std::string key = docKey();
+        if (key == g_syncDoc || g_busy) return;
+        g_syncDoc = key;
+        EditTab et;
+        const std::string L = activeEditTab(et) ? et.letter : g_ui.sel;
+        std::vector<mj::Value> reg;
+        std::size_t at = 0;
+        if (L.empty() || !findCandidate(L, reg, at)) return;
+        const std::string a1 = reg[at].str("a1");
+        const int floor = std::max(1, static_cast<int>(reg[at].num("floor", 1)));
+        uint32_t plate = 0;
+        interiorIdsOf(a1, floor, allObjectIds(), &plate);
+        mj::Value t;
+        std::string data;
+        const bool place = g_placeOnReturn == L;
+        g_placeOnReturn.clear();
+        if (!plate) {
+            if (place && !sceneIdsOfKey(a1).empty()) {
+                print("[인테리어] 편집한 " + L + " " + std::to_string(floor) + "층 배치를 이 탭에도 놓습니다");
+                CAD_Post([](void*) { if (!g_ui.sel.empty()) startAnalysis(true, g_ui.sel, true); }, nullptr);
+            }
+            return;
+        }
+        if (!tagOf(plate, "interior", data) || !mj::parse(data, t) || t.str("cv").empty()) return;
+        if (t.str("cv") == layoutPrint(a1, {})) return;
+        print("[인테리어] 다른 탭에서 고친 " + L + " 배치를 이 탭에도 — 다시 배치합니다");
+        CAD_Post([](void*) {
+            EditTab e2;
+            const std::string L2 = activeEditTab(e2) ? e2.letter : g_ui.sel;
+            if (!L2.empty()) startAnalysis(true, L2, true);
+        }, nullptr);
+    }
+
     void refreshPanel() {
         if (!g_ui.item || g_ui.drawing) return;
         if (!g_ui.solo && !g_soloHidden.empty()) soloRestoreHere();   // 다른 탭에서 끈 그 공간만 보기 — 이 탭으로 오면 되살린다
@@ -4385,7 +4729,10 @@ namespace {
         auto add = [&](mj::Value v) { rows.a.push_back(std::move(v)); };
         add(textRow("주소 → 주변 고객 → 후보지 → 층 배치", "accent"));
         if (!g_status.empty()) add(textRow(g_status, busy ? "warn" : "muted"));
-        {
+        EditTab editT;
+        const bool editing = activeEditTab(editT);   // 인테리어 편집 탭 — 그 탭 줄만
+        if (editing) addEditPanel(rows, editT);
+        if (!editing) {
             std::vector<mj::Value> reg0;
             std::string e0;
             const std::size_t nCand = site::loadCandidates(reg0, &e0) ? reg0.size() : 0;
@@ -4398,10 +4745,10 @@ namespace {
             tabBtn("tab:find", "① 찾기·고객·배치", "find", false);
             tabBtn("tab:store", "④ 할 가게", "store", true);
             tabBtn("tab:sites", "⑤ 후보지 비교" + (nCand ? " (" + std::to_string(nCand) + ")" : std::string()), "sites", true);
+            add(row("sep"));
         }
-        add(row("sep"));
 
-        if (g_ui.tab == "find") {
+        if (!editing && g_ui.tab == "find") {
         add(textRow("① 주소 + 층 (예: 역삼동 737 3층, 해운대구 우동 1234 2/15층 카페)"));
         add(textRow("자료: " + (g_importing ? std::string("새 지역 푸는 중…") : g_dataSummary), g_importing ? "warn" : "muted"));
         add(fieldRow("addr", "주소 (Enter = 찾기)", g_ui.addr));
@@ -4475,7 +4822,7 @@ namespace {
         }
         }   // find
 
-        if (g_ui.tab == "store") {
+        if (!editing && g_ui.tab == "store") {
         add(textRow("④ 할 가게 — 모든 후보지에 같이 배치 · 경쟁 가게"));
         add(fieldRow("store", "가게 (Enter = 분석)", g_ui.settings.concept));
         add(buttonRow("analyze", "모든 후보지에 배치·분석", !busy));
@@ -4506,7 +4853,7 @@ namespace {
                         "muted"));
         }
         }   // store
-        if (g_ui.tab == "sites") {
+        if (!editing && g_ui.tab == "sites") {
         add(textRow("⑤ 후보지 (점수 차례) — 체크 = 비교에 넣기 · 이름 = 그 후보지로 가서 자세히 · 장면에서 건물·배치를 눌러도 됩니다"));
         {
             std::vector<mj::Value> cands;
@@ -4735,6 +5082,12 @@ namespace {
     }
 
     void onPanelEvent(int kind, uint32_t id, void*) {
+        if (kind == CAD_EVENT_DOCUMENT_ACTIVATED || kind == CAD_EVENT_DOCUMENT_CLOSED) {   // 탭 바꿈 — 편집 탭인지 다시 보고, 다른 탭에서 고친 배치면 다시 배치
+            g_editDoc.clear();
+            syncLayoutOnTabChange();
+            refreshPanel();
+            return;
+        }
         if (kind == CAD_EVENT_SELECTION_CHANGED || kind == CAD_EVENT_COMMAND_ENDED) {
             checkOutlineEdits();   // 외곽선을 그립·pinsert·pdelete 로 고쳤으면 저장하고 다시 배치
             queueFurnitureCheck();  // 가구를 옮기거나 돌렸으면 맞춰서 고정(다음 틱 — 엔진 명령 마무리 뒤)
@@ -4855,6 +5208,61 @@ namespace {
             }
             if (changed) startAnalysis(true, L, true);
         }
+        else if (what == "ie:open" && !g_ui.sel.empty()) openInteriorTab(g_ui.sel);
+        else if (what.rfind("ie:", 0) == 0) {   // 인테리어 편집 탭
+            EditTab et;
+            const bool inEdit = activeEditTab(et);
+            const std::string L = inEdit ? et.letter : g_ui.sel;
+            const std::string k = what.substr(3);
+            if (k == "back") {
+                if (inEdit) g_placeOnReturn = et.letter;
+                int d = inEdit && !et.from.empty() ? findDocByTitle(et.from) : -1;
+                if (d < 0)   // 처음 탭이 닫혔으면 — 인테리어가 아닌 첫 탭
+                    for (int32_t i = 0; i < CAD_GetDocumentCount() && d < 0; ++i) {
+                        char t[512];
+                        if (CAD_GetDocumentTitle(i, t, sizeof t) >= 0 && std::string(t).find("인테리어") == std::string::npos) d = i;
+                    }
+                if (d >= 0) CAD_ActivateDocument(d);
+                else print("[인테리어] 돌아갈 상권 탭이 없습니다");
+            }
+            else if (L.empty()) print("[인테리어] 후보지를 고르세요");
+            else if (k == "entry") onEntryPick(nullptr);
+            else if (k == "rot") {
+                std::vector<mj::Value> reg;
+                std::size_t at = 0;
+                int cur = 0;
+                if (findCandidate(L, reg, at))
+                    if (const mj::Value* cu = reg[at].get("custom"))
+                        if (const mj::Value* o = cu->get("orient")) cur = std::max(0, static_cast<int>(o->num("entry", 0)));
+                static const int next[4] = {3, 2, 0, 1};   // 짧은①→긴②→짧은②→긴①→짧은① (시계 방향으로 한 변씩)
+                const int nx = next[cur & 3];
+                print(std::string("[인테리어] 입구 = ") + sideName(nx));
+                editOrient(L, [&](mj::Value& o) { if (nx == 0) o.erase("entry"); else o.set("entry", mj::Value::of(static_cast<double>(nx))); });
+            }
+            else if (k == "flip" && v && v->kind == mj::Value::Bool)
+                editOrient(L, [&](mj::Value& o) { if (v->b) o.set("flip", mj::Value::flag(true)); else o.erase("flip"); });
+            else if (k == "hall" && v) {
+                int h = std::atoi(text.c_str());
+                if (v->kind == mj::Value::Number) h = static_cast<int>(v->n);
+                else if (v->kind == mj::Value::String) h = std::atoi(v->s.c_str());
+                h = std::clamp(h, 0, 2);
+                editOrient(L, [&](mj::Value& o) { if (h == 0) o.erase("hall"); else o.set("hall", mj::Value::of(static_cast<double>(h))); });
+            }
+            else if (k == "orientReset") editOrient(L, [](mj::Value& o) { o = mj::Value::object(); });
+            else if (k == "top" || k == "iso") {
+                std::vector<mj::Value> reg;
+                std::size_t at = 0;
+                uint32_t plate = 0;
+                if (findCandidate(L, reg, at))
+                    interiorIdsOf(reg[at].str("a1"), std::max(1, static_cast<int>(reg[at].num("floor", 1))), allObjectIds(), &plate);
+                CAD_GeVec3 a{}, b{};
+                CAD_SetView(k == "top" ? CAD_VIEW_TOP : CAD_VIEW_ISOMETRIC);
+                if (plate && CAD_GetBoundsWorld(plate, &a, &b) == CAD_OK) {
+                    if (k == "iso") b.z += 2700.0;
+                    zoomToBounds(a, b, 0.08);
+                }
+            }
+        }
         else if (what == "go") focusCandidate(g_ui.sel);
         else if (what == "map") startMap();
         else if (what == "rm") {
@@ -4959,6 +5367,8 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     CAD_RegisterCommand("sitefurncopy",  "가구 복제",           &onFurnCopy,   nullptr, g_id);
     CAD_RegisterCommand("sitefurndel",   "가구 빼기",           &onFurnRemove, nullptr, g_id);
     CAD_RegisterCommand("sitefurnreset", "가구 원래 자리로",    &onFurnReset,  nullptr, g_id);
+    CAD_RegisterCommand("siteentry",     "입구 벽 고르기",      &onEntryPick,  nullptr, g_id);
+    CAD_RegisterCommand("siteinterior",  "인테리어 편집 탭",    &onInteriorTab, nullptr, g_id);
     // 배치 객체 우클릭 메뉴(엔진 kind 7) · 더블클릭 알림 — 아직 없는 엔진이면 조용히 건너뛴다(명령·그립은 그대로 쓴다)
     {
         bool menu = true;
@@ -4986,7 +5396,8 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     if (CAD_AddUiItem(4, "right", "상권", nullptr, nullptr, g_id, &g_ui.item) != CAD_OK) {
         g_ui.item = 0;
         std::printf("[SitePlugin] 패널을 못 만들었습니다: %s\n", lastError().c_str());
-    } else if (CAD_AddEventListener(CAD_EVENT_PLUGIN_PANEL_INPUT | CAD_EVENT_SELECTION_CHANGED | CAD_EVENT_COMMAND_ENDED, &onPanelEvent, nullptr, g_id,
+    } else if (CAD_AddEventListener(CAD_EVENT_PLUGIN_PANEL_INPUT | CAD_EVENT_SELECTION_CHANGED | CAD_EVENT_COMMAND_ENDED | CAD_EVENT_DOCUMENT_ACTIVATED |
+                                        CAD_EVENT_DOCUMENT_CLOSED, &onPanelEvent, nullptr, g_id,
                                     &g_ui.listener) != CAD_OK) {
         std::printf("[SitePlugin] 패널 입력을 못 듣습니다: %s\n", lastError().c_str());
     }

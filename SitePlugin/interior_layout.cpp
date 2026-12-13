@@ -449,12 +449,14 @@ void addFurn(FloorPlan& fp, const Furn& f, double cu, double cv, bool rotated) {
 }
 
 // 직사각형에 가구를 격자로 — 놓은 수
-int packGrid(FloorPlan& fp, Rect r, const Furn& f, double clear, int want) {
+int packGrid(FloorPlan& fp, Rect r, const Furn& f, double clear, int want, int dir = 0) {
     const double W = r.u1 - r.u0, D = r.v1 - r.v0;
     if (W <= 0 || D <= 0) return 0;
     int bestN = 0, bestNu = 0;
     bool bestRot = false;
     for (int o = 0; o < 2; ++o) {
+        // dir 1 = 긴 변(w)을 u(입구 → 안쪽)로 · 2 = v 로(입구와 나란히). 가구 w 가 d 보다 짧으면 반대로 본다
+        if (dir != 0) { const bool longU = (o == 0) == (f.w >= f.d); if (longU != (dir == 1)) continue; }
         const double w = o ? f.d : f.w, d = o ? f.w : f.d;
         const int nu = static_cast<int>(std::floor((W + clear) / (w + clear) + 1e-9));
         const int nv = static_cast<int>(std::floor((D + clear) / (d + clear) + 1e-9));
@@ -538,6 +540,12 @@ FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& pro
     }
     fp.u0 = u0; fp.v0 = v0; fp.u1 = u1; fp.v1 = v1;
     fp.ringsLocal = toLocal(rings, fp.ox, fp.oy, fp.ax, fp.ay);
+    // 배치 방향 — 기준 모양(입구 = u 작은 끝, 방 줄 = v 큰 쪽)으로 배치한 뒤 사용 영역의 대칭(돌리기·뒤집기)으로 옮긴다.
+    // 입구가 긴 변(v 쪽)이면 기준 직사각형을 90° 돌려(가로·세로 바꿔) 배치한다
+    const int entry = prog.entrySide >= 0 && prog.entrySide <= 3 ? prog.entrySide : 0;
+    const bool flip = prog.roomsFlip, quarter = entry >= 2;
+    const double cu = 0.5 * (u0 + u1), cv = 0.5 * (v0 + v1), hu = 0.5 * (u1 - u0), hv = 0.5 * (v1 - v0);
+    if (quarter) { u0 = cu - hv; u1 = cu + hv; v0 = cv - hu; v1 = cv + hu; }
     double W = u1 - u0, D = v1 - v0;
 
     // 바닥(사용 가능 영역)
@@ -691,7 +699,7 @@ FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& pro
         }
         int left = hallWant;
         for (const auto& a : areas) {
-            const int n = packGrid(fp, a, prog.hallUnit, prog.hallClear, hallWant > 0 ? left : 0);
+            const int n = packGrid(fp, a, prog.hallUnit, prog.hallClear, hallWant > 0 ? left : 0, prog.hallDir);
             fp.hallPlaced += n;
             if (hallWant > 0) { left -= n; if (left <= 0) break; }
         }
@@ -716,6 +724,24 @@ FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& pro
     }
     for (const auto& n : prog.notes) fp.notes.push_back(n);
     if (!prog.theme.empty()) applyTheme(fp, prog.theme);
+    {   // 기준 모양 → 고른 방향(입구 쪽·방 줄 쪽)
+        auto place = [&](double& u, double& v) {
+            const double pu = u - cu, pv = v - cv;
+            double au = pu, av = pv;
+            switch (entry) {
+                case 0: au = pu; av = flip ? -pv : pv; break;
+                case 1: au = -pu; av = flip ? pv : -pv; break;
+                case 2: av = pu; au = flip ? pv : -pv; break;
+                default: av = -pu; au = flip ? -pv : pv; break;
+            }
+            u = cu + au;
+            v = cv + av;
+        };
+        if (entry != 0 || flip) {
+            for (auto& b : fp.boxes) { place(b.u, b.v); if (quarter) std::swap(b.w, b.d); }
+            for (auto& t : fp.texts) place(t.u, t.v);
+        }
+    }
     {   // 가구 열쇠 — 이름마다 놓은 차례(같은 가게 글·값이면 같은 가구에 같은 열쇠)
         std::map<std::string, int> no;
         for (auto& b : fp.boxes)

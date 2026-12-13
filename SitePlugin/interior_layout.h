@@ -48,6 +48,11 @@ struct InteriorProgram {
     std::vector<RoomSpec> rooms;
     bool lounge = false;
     Furn counter;           // 리셉션 카운터(카페는 바)
+    // 배치 방향(후보지 custom "orient" — 사용 영역 직사각형 기준): 입구 쪽 -1 자동(= 0) · 0 u 작은 끝 · 1 u 큰 끝 · 2 v 작은 쪽 · 3 v 큰 쪽,
+    // 방 줄은 입구에서 보아 왼쪽 벽이 기본(roomsFlip = 반대쪽), 홀 가구 0 자동 · 1 입구에서 안쪽으로 길게 · 2 입구와 나란히
+    int entrySide = -1;
+    bool roomsFlip = false;
+    int hallDir = 0;
     std::string theme;      // 분위기(바닥·벽 색) — "" 기본 · light · dark · white · concrete (JSON 에는 안 남김 — 후보지 custom 에)
     std::vector<std::string> notes;   // 못 알아들은 것 등
     std::string source = "keywords"; // 누가 읽었나: keywords(낱말 표) · claude
