@@ -162,6 +162,7 @@ namespace {
     bool g_keepView = false;      // 패널에서 후보지 인테리어를 고쳐 다시 놓을 땐 시점을 그대로
     void applySolo(bool focus);   // "그 공간만 보기" — 고른 후보지 배치만 남기고 숨김(꺼져 있으면 숨긴 것을 되살리기만)
     mj::Value customOfA1(const std::string& a1);
+    bool g_editFirstFit = false;   // 인테리어 편집 탭을 막 열었다 — 첫 배치만 위에서 맞춘다
     bool zoomToBounds(CAD_GeVec3 lo, CAD_GeVec3 hi, double margin);
     std::string layoutPrint(const std::string& a1, const std::string& concept);   // 배치 지문 — 탭마다 놓인 배치가 지금 설정과 같은가
     bool editEnvTag(uint32_t id, mj::Value& t);   // 인테리어 편집 탭의 외벽(건물 대신)
@@ -1544,6 +1545,7 @@ namespace {
                 mj::Value bx = mj::Value::array();
                 bx.a = {num3(b.u), num3(b.v), num3(b.w), num3(b.d), num3(b.h)};
                 t.set("box", std::move(bx));   // 만들 때 자리(지역 m) — 벽은 맞추기의 장애물, 가구는 옮긴 자리 계산의 기준
+                if (b.key.empty() && !b.label.empty()) t.set("label", mj::Value::of(b.label));   // 방 바닥 = 방 이름 · 칸막이(끌면 방 크기)
                 if (!b.key.empty()) {
                     t.set("key", mj::Value::of(b.key));
                     const CAD_GeVec3 c = scene(b.u, b.v, 0.5 * (z0 + z1));
@@ -1611,14 +1613,15 @@ namespace {
                 finish(id, {0.10, 0.12, 0.35}, "", smallText);
         }
         if (prevOpacity > 0.3) CAD_SetObjectOpacity(building, 0.25);
-        const bool editing = !outlineMade.empty() && g_hlKey == outlineKey(a1, floor);
+        const bool editing = !editEnv && !outlineMade.empty() && g_hlKey == outlineKey(a1, floor);
         if (editing) {   // 외곽을 보는·고치는 중 — 외곽선을 강조하고 골라 둔다(바로 그립). 고친 뒤 다시 놓을 땐 보기를 그대로
             highlightOutline(outlineMade, g_hlKey);
             CAD_SetSelection(outlineMade.data(), static_cast<uint32_t>(outlineMade.size()), CAD_SELECT_REPLACE);
             if (!g_olRelayout && !g_keepView) { CAD_SetView(CAD_VIEW_ISOMETRIC); CAD_FocusSelected(); }
-        } else if (editEnv) {   // 편집 탭 — 아무것도 고르지 않고(바닥판을 끌지 않게) 그 층을 위에서
+        } else if (editEnv) {   // 편집 탭 — 아무것도 고르지 않고(바닥판을 끌지 않게) 처음 열 때만 그 층을 위에서(다시 배치할 땐 보던 시점 그대로)
             CAD_SetSelection(nullptr, 0, CAD_SELECT_REPLACE);
-            if (!g_keepView && !made.empty()) {
+            if (g_editFirstFit && !made.empty()) {
+                g_editFirstFit = false;
                 CAD_GeVec3 a{}, b{};
                 if (CAD_GetBoundsWorld(made.front(), &a, &b) == CAD_OK) {
                     CAD_SetView(CAD_VIEW_TOP);
@@ -1720,6 +1723,12 @@ namespace {
             for (auto& r : p.rooms)
                 if (const mj::Value* n = rs->get(r.label); n && n->kind == mj::Value::Number) r.count = std::clamp(static_cast<int>(std::lround(n->n)), 0, 12);
         p.theme = cu->str("theme", p.theme);
+        // 방 크기(인테리어 편집 탭 — 칸막이 끌기·슬라이더): 깊이는 방 줄 하나라 모든 방에, 폭은 방 이름마다
+        if (const mj::Value* d = cu->get("roomD"); d && d->kind == mj::Value::Number)
+            for (auto& r : p.rooms) r.d = std::clamp(d->n, 1.8, 8.0);
+        if (const mj::Value* ws = cu->get("roomW"); ws && ws->kind == mj::Value::Object)
+            for (auto& r : p.rooms)
+                if (const mj::Value* w = ws->get(r.label); w && w->kind == mj::Value::Number) r.w = std::clamp(w->n, 1.2, 10.0);
         if (const mj::Value* o = cu->get("orient"); o && o->kind == mj::Value::Object) {   // 배치 방향(인테리어 편집 탭)
             p.entrySide = std::clamp(static_cast<int>(std::lround(o->num("entry", -1))), -1, 3);
             p.roomsFlip = o->get("flip") && o->get("flip")->kind == mj::Value::Bool && o->get("flip")->b;
@@ -4071,6 +4080,12 @@ namespace {
         }
         for (std::size_t i = 0; i < base.rooms.size() && i < eff.rooms.size(); ++i)
             slider("ci:room:" + base.rooms[i].label, base.rooms[i].label + " 수", eff.rooms[i].count, 0, 6, 0);
+        if (!eff.rooms.empty()) {   // 방 크기 — 칸막이를 끌어도 여기로
+            double rowD = 0;
+            for (const auto& r : eff.rooms) rowD = std::max(rowD, r.d);
+            slider("ci:roomD", "방 깊이 m (앞 칸막이를 끌어도 됨)", rowD, 1.8, 6.0, 1);
+            for (const auto& r : eff.rooms) slider("ci:roomW:" + r.label, r.label + " 폭 m (옆 칸막이)", r.w, 1.2, 8.0, 1);
+        }
         {
             mj::Value ck = row("check", "라운지(대기 소파)", "ci:lounge");
             ck.set("v", mj::Value::flag(eff.lounge));
@@ -4191,6 +4206,7 @@ namespace {
             b.u = bx[0].n; b.v = bx[1].n; b.w = bx[2].n; b.d = bx[3].n; b.h = bx[4].n;
             b.key = t.str("key");
             if (b.key.empty()) {
+                b.label = t.str("label");
                 if (cat == "furn") b.label = "입구(가정)";   // 열쇠 없는 가구 = 입구 표시(장애물 아님)
                 g.fp.boxes.push_back(b);
                 continue;
@@ -4287,6 +4303,53 @@ namespace {
     }
     std::string meters(double m) { char t[32]; std::snprintf(t, sizeof t, "%.1f m", m); return t; }
 
+    // 칸막이를 끌었으면 — 옮긴 거리(벽에 수직)만큼 방 크기를 바꿔 custom 에 남기고 다시 배치. 방을 못 찾으면 false(되돌림)
+    void relayoutA1(const std::string& a1);
+    bool roomWallMoved(const mj::Value& t, const CAD_GeMatrix& m, const std::vector<uint32_t>& ids) {
+        const std::string a1 = t.str("a1");
+        const int floor = static_cast<int>(t.num("floor"));
+        const auto& bx = t.arr("box");
+        FurnGroup g;
+        if (bx.size() < 5 || !loadFurnGroup(a1, floor, ids, g)) return false;
+        const double wu = bx[0].n, wv = bx[1].n, ww = bx[2].n, wd = bx[3].n;
+        const auto p0 = toLocal(g, g.f[0], g.f[1]), p1 = toLocal(g, g.f[0] + m.m[12], g.f[1] + m.m[13]);
+        const double du = p1.first - p0.first, dv = p1.second - p0.second;
+        const bool normalV = ww >= wd;   // 긴 변이 u 면 수직은 v
+        const double s = normalV ? dv : du;
+        if (std::fabs(s) < 0.05) return false;
+        const site::PlanBox* room = nullptr;
+        for (const auto& b : g.fp.boxes)
+            if (b.cat == "floor" && !b.label.empty() && b.label != "사용 가능 영역" && std::fabs(wu - b.u) < b.w / 2 && std::fabs(wv - b.v) < b.d / 2) { room = &b; break; }
+        if (!room) return false;
+        const double toRoom = normalV ? room->v - wv : room->u - wu;
+        const double delta = -s * (toRoom > 0 ? 1.0 : -1.0);   // 방 가운데 쪽으로 밀면 작아진다
+        // 방 폭은 기준 배치의 u — 입구가 긴 변(2·3)이면 실제 v
+        const mj::Value cu0 = customOfA1(a1);
+        const mj::Value* o = cu0.kind == mj::Value::Object ? cu0.get("orient") : nullptr;
+        const bool quarter = o && o->num("entry", -1) >= 2;
+        const bool widthAxisV = quarter;
+        const bool isWidth = normalV == widthAxisV;
+        const double now = normalV ? room->d : room->w;
+        const double want = std::round((now + delta) * 10.0) / 10.0;
+        const std::string L = letterOfA1(a1);
+        if (L.empty()) return false;
+        const std::string label = room->label;
+        const bool ok = editCustom(L, [&](mj::Value& cu) {
+            if (isWidth) {
+                mj::Value ws = cu.get("roomW") && cu.get("roomW")->kind == mj::Value::Object ? *cu.get("roomW") : mj::Value::object();
+                ws.set(label, mj::Value::of(std::clamp(want, 1.2, 10.0)));
+                cu.set("roomW", std::move(ws));
+            } else cu.set("roomD", mj::Value::of(std::clamp(want, 1.8, 8.0)));
+        });
+        if (!ok) return false;
+        char msg[200];
+        std::snprintf(msg, sizeof msg, "[인테리어] %s %.1f → %.1f m — 칸막이를 끈 만큼 방 크기를 바꿔 다시 배치합니다",
+                      (isWidth ? label + " 폭" : std::string("방 깊이")).c_str(), now, std::clamp(want, isWidth ? 1.2 : 1.8, isWidth ? 10.0 : 8.0));
+        print(msg);
+        relayoutA1(a1);
+        return true;
+    }
+
     // 옮긴 가구 찾기 — 명령 끝·선택 바뀜·미니뷰 놓기 다음 틱에
     bool g_furnQueued = false;
     void checkFurnitureMoves() {
@@ -4296,20 +4359,25 @@ namespace {
         std::set<std::pair<std::string, int>> groups;
         std::string data;
         int fixedBack = 0;
+        bool resized = false;
         for (uint32_t id : ids) {
             mj::Value t;
             if (!tagOf(id, "interior", data) || !mj::parse(data, t)) continue;
             if (data.find("\"key\"") != std::string::npos) groups.insert({t.str("a1"), static_cast<int>(t.num("floor"))});
             else if (t.str("cat") == "wall" || t.str("cat") == "floor" || t.get("program") || t.get("frame")) {
-                // 벽·바닥·바닥판은 제자리 — 본 화면에서 끌어 옮겼으면(변환이 단위가 아니면) 되돌린다(만든 꼭짓점이 곧 자리)
+                // 벽·바닥·바닥판은 제자리 — 본 화면에서 끌어 옮겼으면(변환이 단위가 아니면) 되돌린다(만든 꼭짓점이 곧 자리).
+                // 방 칸막이는 옮긴 거리만큼 방 크기를 바꿔 다시 배치(앞벽 = 방 줄 깊이 · 옆벽 = 그 방 이름의 폭)
                 CAD_GeMatrix m{};
                 if (CAD_GetTransform(id, &m) != CAD_OK) continue;
                 bool ident = true;
                 for (int k = 0; k < 16 && ident; ++k) ident = std::fabs(m.m[k] - ((k % 5) == 0 ? 1.0 : 0.0)) < 1e-6;
-                if (!ident && CAD_SetTransform(id, identityM()) == CAD_OK) ++fixedBack;
+                if (ident) continue;
+                if (!resized && t.str("cat") == "wall" && t.str("label") == "칸막이" && roomWallMoved(t, m, ids)) { resized = true; continue; }
+                if (CAD_SetTransform(id, identityM()) == CAD_OK) ++fixedBack;
             }
         }
-        if (fixedBack) print("[인테리어] 바닥·벽은 제자리에 둡니다 — 가구를 끌어 옮기세요(방 크기는 다음 단계)");
+        if (resized) return;   // 다시 배치하는 중 — 가구는 다시 놓인 뒤에
+        if (fixedBack) print("[인테리어] 바닥·벽은 제자리에 둡니다 — 가구를 끌어 옮기세요(방 크기는 칸막이를 끌어서)");
         for (const auto& [a1, floor] : groups) {
             FurnGroup g;
             if (!loadFurnGroup(a1, floor, ids, g)) continue;
@@ -4525,6 +4593,7 @@ namespace {
         t.set("from", mj::Value::of(from));
         CAD_SetPluginTag(env, kOwner, "editenv", mj::dump(t).c_str());
         g_editDoc.clear();
+        g_editFirstFit = true;
         g_ui.sel = L;
         g_ui.solo = false;
         print("[인테리어] " + title + " — 그 층만 따로 열었습니다. 배치하는 중…");
@@ -4629,6 +4698,127 @@ namespace {
         if (CAD_EdGetPoint("입구로 쓸 벽 가까이 클릭:", &o) != CAD_OK) print("[인테리어] 점을 물을 수 없습니다: " + lastError());
     }
 
+    // ── 가구 넣기(목록) ── 패널 단추 → 장면에서 놓을 곳 클릭 → 맞춰서(격자·벽 붙임·겹치면 비킴) 고정 가구로 더함(열쇠 "이름+n")
+    struct PalItem { std::string name; double w, d, h; site::Rgb3 c; };
+    std::vector<PalItem> paletteFor(const site::InteriorProgram& p) {
+        std::vector<PalItem> v;
+        if (p.hasHall) v.push_back({p.hallUnit.name, p.hallUnit.w, p.hallUnit.d, p.hallUnit.h, p.hallUnit.color});
+        const PalItem fixed[] = {{"소파", 2.0, 0.85, 0.8, {0.42, 0.55, 0.70}},   {"티 테이블", 1.0, 0.5, 0.45, {0.80, 0.70, 0.55}},
+                                 {"테이블", 1.2, 0.8, 0.73, {0.80, 0.70, 0.55}}, {"의자", 0.45, 0.45, 0.85, {0.35, 0.35, 0.38}},
+                                 {"베드", 0.7, 1.9, 0.75, {0.97, 0.95, 0.92}},   {"관리 기기", 0.5, 0.5, 1.2, {0.55, 0.60, 0.68}},
+                                 {"락커", 1.2, 0.45, 1.8, {0.62, 0.68, 0.74}},   {"벤치", 1.2, 0.35, 0.45, {0.75, 0.62, 0.45}},
+                                 {"수납장", 1.2, 0.45, 1.8, {0.85, 0.82, 0.76}}, {"화분", 0.5, 0.5, 1.2, {0.30, 0.55, 0.32}}};
+        for (const auto& f : fixed)
+            if (std::none_of(v.begin(), v.end(), [&](const PalItem& e) { return e.name == f.name; })) v.push_back(f);
+        return v;
+    }
+    std::string g_palLetter;
+    PalItem g_palItem{};
+    void gotPalettePoint(const CAD_EdInputResult* r, void*) {
+        if (!r || r->status != CAD_ED_RESULT_NORMAL) return;
+        std::vector<mj::Value> reg;
+        std::size_t at = 0;
+        if (!findCandidate(g_palLetter, reg, at)) return;
+        const std::string a1 = reg[at].str("a1");
+        const int floor = std::max(1, static_cast<int>(reg[at].num("floor", 1)));
+        FurnGroup g;
+        if (!loadFurnGroup(a1, floor, allObjectIds(), g)) { print("[가구] 이 탭에 그 층 배치가 없습니다"); return; }
+        const auto uv = toLocal(g, r->point.x, r->point.y);
+        site::PlanBox b;
+        b.cat = "furn";
+        b.label = g_palItem.name;
+        b.u = uv.first; b.v = uv.second; b.w = g_palItem.w; b.d = g_palItem.d; b.h = g_palItem.h;
+        b.color = g_palItem.c;
+        const site::Pins now = pinsOf(customOfA1(a1), floor);
+        int n = 1;
+        while (now.count(b.label + "+" + std::to_string(n))) ++n;
+        b.key = b.label + "+" + std::to_string(n);
+        if (b.u < g.fp.u0 - 1.0 || b.u > g.fp.u1 + 1.0 || b.v < g.fp.v0 - 1.0 || b.v > g.fp.v1 + 1.0) { print("[가구] 사용 영역 밖입니다 — 바닥판 안을 누르세요"); return; }
+        const site::SnapResult sr = site::snapPlace(g.fp, b, kFurnGap);
+        if (!sr.ok) { print("[가구] 그 둘레 4 m 안에 " + b.label + " 를 둘 빈 곳이 없습니다"); return; }
+        editPins(a1, floor, [&](site::Pins& pins) {
+            site::Pin& p = pins[b.key];
+            p.u = b.u; p.v = b.v; p.w = b.w; p.d = b.d;
+            p.extra = true;
+            p.label = b.label;
+            p.h = b.h;
+            p.color = b.color;
+        });
+        print("[가구] " + b.key + " 를 넣었습니다" + (sr.wall ? " · 벽에 붙임" : "") + (sr.shifted ? " · 겹쳐서 가까운 빈 곳으로" : "") + " — 다시 배치합니다");
+        relayoutA1(a1);
+    }
+    void startPalette(const std::string& L, const PalItem& it) {
+        if (g_busy) { print("[가구] " + busyText()); return; }
+        g_palLetter = L;
+        g_palItem = it;
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.onDone = &gotPalettePoint;
+        const std::string q = it.name + " 놓을 곳 클릭:";
+        if (CAD_EdGetPoint(q.c_str(), &o) != CAD_OK) print("[가구] 점을 물을 수 없습니다: " + lastError());
+    }
+
+    // ── 통로 검사 ── 이 탭의 그 층 배치(지금 자리)로. 막힘·좁음 가구를 강조(이 탭에서만, 끌 수 있음)
+    bool g_aisleHl = true;
+    std::vector<uint32_t> g_aisleIds;   // 마지막 검사에서 걸린 가구(이 탭)
+    std::map<std::string, std::vector<uint32_t>> g_aisleHlIds;   // 문서 열쇠 → 내가 강조한 가구
+    void setAisleHighlight(const std::vector<uint32_t>& ids) {
+        auto& old = g_aisleHlIds[docKey()];
+        std::vector<uint32_t> alive;
+        for (uint32_t id : old) { bool ex = false; if (CAD_ObjectExists(id, &ex) == CAD_OK && ex) alive.push_back(id); }
+        if (alive == ids) return;
+        if (!alive.empty()) CAD_SetHighlight(alive.data(), static_cast<uint32_t>(alive.size()), false);
+        const CAD_Status st = ids.empty() ? CAD_OK : CAD_SetHighlight(ids.data(), static_cast<uint32_t>(ids.size()), true);
+        if (std::getenv("LOTCAD_SITE_FURN_DEBUG"))
+            std::printf("[SitePlugin] [통로 디버그] 강조 %zu개 → %d · 지금 강조 %d개\n", ids.size(), static_cast<int>(st), CAD_GetHighlight(nullptr, 0));
+        old = ids;
+    }
+    void addAisleRows(mj::Value& rows, const std::string& a1, int floor) {
+        auto add = [&](mj::Value v) { rows.a.push_back(std::move(v)); };
+        FurnGroup g;
+        add(textRow("통로 — 입구에서 걸어 닿기 (60 cm 길도 없음 = 막힘 · 80 cm 미만으로만 = 좁음) · 기구 사이 틈", "accent"));
+        if (!loadFurnGroup(a1, floor, allObjectIds(), g)) { add(textRow("배치가 놓인 뒤에 봅니다", "muted")); setAisleHighlight({}); return; }
+        const site::InteriorProgram prog = panelProgram();
+        const site::AisleResult r = site::checkAisles(g.fp, prog.hasHall ? prog.hallUnit.name : std::string());
+        std::vector<uint32_t> hl;
+        auto idsOf = [&](const std::vector<std::string>& keys) {
+            for (const auto& k : keys) for (const auto& it : g.furn) if (it.box.key == k) hl.push_back(it.id);
+        };
+        auto list = [](const std::vector<std::string>& v) {
+            std::string t;
+            for (std::size_t i = 0; i < v.size() && i < 6; ++i) t += (i ? ", " : "") + v[i];
+            if (v.size() > 6) t += " 외 " + std::to_string(v.size() - 6) + "개";
+            return t;
+        };
+        if (!r.checked) add(textRow(r.entryOk ? "구획이 너무 넓어 건너뜁니다" : "입구 둘레에 설 자리가 없습니다 — 입구 쪽 가구를 비우세요", r.entryOk ? "muted" : "warn"));
+        else if (r.blocked.empty() && r.narrow.empty() && r.tight.empty()) add(textRow("모든 가구에 걸어서 닿고, 기구 사이도 60 cm 이상입니다", "ok"));
+        else {
+            if (!r.blocked.empty()) add(textRow("막힘 " + std::to_string(r.blocked.size()) + "개: " + list(r.blocked), "warn"));
+            if (!r.narrow.empty()) add(textRow("좁음 " + std::to_string(r.narrow.size()) + "개: " + list(r.narrow), "muted"));
+            if (!r.tight.empty()) {
+                std::vector<std::string> pairs, keys;
+                for (std::size_t i = 0; i < r.tight.size(); ++i) {
+                    pairs.push_back(r.tight[i].first + "–" + r.tight[i].second + " " + std::to_string(static_cast<int>(std::lround(r.tightGap[i] * 100))) + " cm");
+                    keys.push_back(r.tight[i].first);
+                    keys.push_back(r.tight[i].second);
+                }
+                add(textRow("틈 60 cm 미만 " + std::to_string(r.tight.size()) + "곳: " + list(pairs), "warn"));
+                idsOf(keys);
+            }
+            if (r.blocked.empty() && r.narrow.empty()) add(textRow("걸어서는 모든 가구에 닿습니다", "muted"));
+            idsOf(r.blocked);
+            idsOf(r.narrow);
+            std::sort(hl.begin(), hl.end());
+            hl.erase(std::unique(hl.begin(), hl.end()), hl.end());
+        }
+        mj::Value ck = row("check", "막힘·좁음·좁은 틈 가구 강조(하늘색 테두리)", "ie:aisleHl");
+        ck.set("v", mj::Value::flag(g_aisleHl));
+        add(std::move(ck));
+        g_aisleIds = hl;
+        if (!hl.empty()) add(buttonRow("ie:aisleSel", "문제 가구 " + std::to_string(hl.size()) + "개 고르기(노랑으로 보기)", true));
+        setAisleHighlight(g_aisleHl ? hl : std::vector<uint32_t>{});
+    }
+
     void onInteriorTab(void*) {
         if (g_ui.sel.empty()) { print("[인테리어] 패널 ⑤ 에서 후보지를 고르세요"); return; }
         openInteriorTab(g_ui.sel);
@@ -4677,6 +4867,14 @@ namespace {
         if (o) add(buttonRow("ie:orientReset", "방향 자동으로", !g_busy));
         add(row("sep"));
         addInteriorControls(rows, c, true);
+        add(row("sep"));
+        {   // 가구 넣기
+            add(textRow("가구 넣기 — 누르고 장면에서 놓을 곳 클릭 (격자·벽 붙임·겹치면 비킴 · 우클릭으로 돌리기·빼기)", "accent"));
+            const auto pal = paletteFor(withCustom(panelProgram(), c.get("custom")));
+            for (std::size_t i = 0; i < pal.size(); ++i) add(buttonRow(("ie:add:" + std::to_string(i)).c_str(), "+ " + pal[i].name, !g_busy, i % 3 != 0));
+        }
+        add(row("sep"));
+        addAisleRows(rows, c.str("a1"), et.floor);
         add(row("sep"));
         add(buttonRow("ie:top", "위에서 보기", true));
         add(buttonRow("ie:iso", "비스듬히 보기", true, true));
@@ -5160,7 +5358,8 @@ namespace {
             mj::Value t;
             const bool ours = tagOf(obj, "interior", data) && mj::parse(data, t);
             const std::string cat = ours ? t.str("cat") : std::string();
-            if (ours && (cat == "wall" || cat == "floor" || t.get("program") || t.get("outline") || t.get("marker"))) {
+            if (ours && cat == "wall" && t.str("label") == "칸막이") queueFurnitureCheck();   // 칸막이 — 끈 만큼 방 크기
+            else if (ours && (cat == "wall" || cat == "floor" || t.get("program") || t.get("outline") || t.get("marker"))) {
                 CAD_Post([](void*) { CAD_Undo(); }, nullptr);
                 print("[미니뷰] 바닥·벽·외곽선은 제자리에 둡니다 — 가구를 끌어 옮기세요(외곽선은 장면에서 그립으로)");
             } else if (ours)
@@ -5194,7 +5393,12 @@ namespace {
                             mj::Value rooms = cu.get("rooms") && cu.get("rooms")->kind == mj::Value::Object ? *cu.get("rooms") : mj::Value::object();
                             rooms.set(k.substr(5), mj::Value::of(std::round(x)));
                             cu.set("rooms", std::move(rooms));
-                        } else if (k == "hallWant") cu.set("hallWant", mj::Value::of(std::round(x)));
+                        } else if (k.rfind("roomW:", 0) == 0) {
+                            mj::Value ws = cu.get("roomW") && cu.get("roomW")->kind == mj::Value::Object ? *cu.get("roomW") : mj::Value::object();
+                            ws.set(k.substr(6), mj::Value::of(std::round(x * 10) / 10));
+                            cu.set("roomW", std::move(ws));
+                        } else if (k == "roomD") cu.set("roomD", mj::Value::of(std::round(x * 10) / 10));
+                        else if (k == "hallWant") cu.set("hallWant", mj::Value::of(std::round(x)));
                         else if (k == "hallClear") cu.set("hallClear", mj::Value::of(std::round(x * 10) / 10));
                     });
                 }
@@ -5249,6 +5453,21 @@ namespace {
                 editOrient(L, [&](mj::Value& o) { if (h == 0) o.erase("hall"); else o.set("hall", mj::Value::of(static_cast<double>(h))); });
             }
             else if (k == "orientReset") editOrient(L, [](mj::Value& o) { o = mj::Value::object(); });
+            else if (k.rfind("add:", 0) == 0) {
+                std::vector<mj::Value> reg;
+                std::size_t at = 0;
+                if (findCandidate(L, reg, at)) {
+                    const auto pal = paletteFor(withCustom(panelProgram(), reg[at].get("custom")));
+                    const std::size_t i = static_cast<std::size_t>(std::atoi(k.c_str() + 4));
+                    if (i < pal.size()) startPalette(L, pal[i]);
+                }
+            }
+            else if (k == "aisleHl" && v && v->kind == mj::Value::Bool) g_aisleHl = v->b;
+            else if (k == "aisleSel" && !g_aisleIds.empty()) {
+                std::vector<uint32_t> alive;
+                for (uint32_t id : g_aisleIds) { bool ex = false; if (CAD_ObjectExists(id, &ex) == CAD_OK && ex) alive.push_back(id); }
+                if (!alive.empty()) CAD_SetSelection(alive.data(), static_cast<uint32_t>(alive.size()), CAD_SELECT_REPLACE);
+            }
             else if (k == "top" || k == "iso") {
                 std::vector<mj::Value> reg;
                 std::size_t at = 0;

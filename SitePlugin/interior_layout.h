@@ -129,6 +129,17 @@ SnapResult snapPlace(const FloorPlan& fp, PlanBox& b, double gap);
 // 벽에 붙이기 — 사방에서 가장 가까운 벽(영역 가장자리·벽 상자) 쪽으로 밀어 붙인다. 붙일 벽이 없으면 false
 bool pushToWall(const FloorPlan& fp, PlanBox& b);
 
+// 통로 검사 — 입구에서 사람이 걸어 닿을 수 있나(가구 열쇠, 없으면 이름). blocked = 60 cm 길도 없음 · narrow = 가구 사이 80 cm 미만으로만 닿음.
+// entryOk = 입구 둘레에 설 자리가 있음 · checked = 검사함(영역이 너무 넓으면 건너뜀)
+// tight = 마주 보는 가구 사이 60 cm 미만(홀 기구끼리 · 손으로 놓은 가구가 낀 쌍) — 열쇠 쌍과 틈(m)
+struct AisleResult {
+    bool checked = false, entryOk = true;
+    std::vector<std::string> blocked, narrow;
+    std::vector<std::pair<std::string, std::string>> tight;
+    std::vector<double> tightGap;
+};
+AisleResult checkAisles(const FloorPlan& fp, const std::string& hallName);
+
 // 분위기 — 값 · 이름 (패널 고르기). 바닥판(사용 가능 영역)·방 바닥·벽 색을 바꾼다
 std::vector<std::pair<std::string, std::string>> themeOptions();
 void applyTheme(FloorPlan& fp, const std::string& theme);

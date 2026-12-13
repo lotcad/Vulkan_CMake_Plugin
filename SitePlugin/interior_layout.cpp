@@ -1014,4 +1014,115 @@ void applyTheme(FloorPlan& fp, const std::string& theme) {
     }
 }
 
+// 통로 검사 — 사용 영역을 5 cm 격자로 칠하고, 사람 폭(지나갈 너비의 반)만큼 벽·가구를 부풀려 막은 뒤 입구에서 너비 우선으로 퍼진다.
+// 가구 둘레(부풀린 테두리 바로 바깥 15 cm)에 닿는 칸이 하나도 없으면 그 너비로는 갈 수 없는 가구.
+// 60 cm(벽·가구 모두) → 막힘 · 80 cm(가구 사이 — 벽·문은 60 cm 그대로, 방 문 0.9 m 를 좁다고 하지 않게) → 좁음
+AisleResult checkAisles(const FloorPlan& fp, const std::string& hallName) {
+    AisleResult out;
+    constexpr double g = 0.05;
+    const double W = fp.u1 - fp.u0, D = fp.v1 - fp.v0;
+    if (W <= 0.5 || D <= 0.5) return out;
+    const int nu = static_cast<int>(std::ceil(W / g)), nv = static_cast<int>(std::ceil(D / g));
+    if (static_cast<long long>(nu) * nv > 4000000) return out;   // 아주 넓은 구획은 건너뛴다
+    std::vector<R2> walls, furn;
+    std::vector<const PlanBox*> furnBox;
+    R2 entry{0, 0, 0, 0};
+    bool hasEntry = false;
+    for (const auto& b : fp.boxes) {
+        if (b.cat == "furn" && b.label == "입구(가정)") { entry = rectOf(b); hasEntry = true; continue; }
+        if (!isObstacle(b)) continue;
+        if (b.cat == "wall") walls.push_back(rectOf(b));
+        else { furn.push_back(rectOf(b)); furnBox.push_back(&b); }
+    }
+    auto dist = [](const R2& r, double u, double v) {
+        const double du = std::max({r.u0 - u, 0.0, u - r.u1}), dv = std::max({r.v0 - v, 0.0, v - r.v1});
+        return std::hypot(du, dv);
+    };
+    auto pass = [&](double rWall, double rFurn, std::vector<char>& reach) {
+        std::vector<char> blocked(static_cast<std::size_t>(nu) * nv, 0);
+        auto cu = [&](int i) { return fp.u0 + (i + 0.5) * g; };
+        auto cvv = [&](int j) { return fp.v0 + (j + 0.5) * g; };
+        auto paint = [&](const R2& r, double rad) {
+            const int i0 = std::max(0, static_cast<int>(std::floor((r.u0 - rad - fp.u0) / g))), i1 = std::min(nu - 1, static_cast<int>(std::ceil((r.u1 + rad - fp.u0) / g)));
+            const int j0 = std::max(0, static_cast<int>(std::floor((r.v0 - rad - fp.v0) / g))), j1 = std::min(nv - 1, static_cast<int>(std::ceil((r.v1 + rad - fp.v0) / g)));
+            for (int j = j0; j <= j1; ++j)
+                for (int i = i0; i <= i1; ++i)
+                    if (dist(r, cu(i), cvv(j)) < rad) blocked[static_cast<std::size_t>(j) * nu + i] = 1;
+        };
+        for (int j = 0; j < nv; ++j)
+            for (int i = 0; i < nu; ++i) {
+                const double u = cu(i), v = cvv(j);
+                if (u - fp.u0 < rWall || fp.u1 - u < rWall || v - fp.v0 < rWall || fp.v1 - v < rWall) blocked[static_cast<std::size_t>(j) * nu + i] = 1;
+            }
+        for (const auto& r : walls) paint(r, rWall);
+        for (const auto& r : furn) paint(r, rFurn);
+        // 출발 — 입구 표시(없으면 u0 끝 가운데)에서 가장 가까운 빈 칸(2 m 안)
+        const double su = hasEntry ? 0.5 * (entry.u0 + entry.u1) : fp.u0, sv = hasEntry ? 0.5 * (entry.v0 + entry.v1) : 0.5 * (fp.v0 + fp.v1);
+        int start = -1;
+        double bestD = 2.0;
+        for (int j = 0; j < nv; ++j)
+            for (int i = 0; i < nu; ++i) {
+                if (blocked[static_cast<std::size_t>(j) * nu + i]) continue;
+                const double d = std::hypot(cu(i) - su, cvv(j) - sv);
+                if (d < bestD) { bestD = d; start = j * nu + i; }
+            }
+        reach.assign(blocked.size(), 0);
+        if (start < 0) return false;
+        std::vector<int> q{start};
+        reach[static_cast<std::size_t>(start)] = 1;
+        for (std::size_t h = 0; h < q.size(); ++h) {
+            const int c = q[h], i = c % nu, j = c / nu;
+            const int nb[4][2] = {{i - 1, j}, {i + 1, j}, {i, j - 1}, {i, j + 1}};
+            for (const auto& n : nb) {
+                if (n[0] < 0 || n[0] >= nu || n[1] < 0 || n[1] >= nv) continue;
+                const std::size_t k = static_cast<std::size_t>(n[1]) * nu + n[0];
+                if (blocked[k] || reach[k]) continue;
+                reach[k] = 1;
+                q.push_back(static_cast<int>(k));
+            }
+        }
+        return true;
+    };
+    auto reachable = [&](const std::vector<char>& reach, const R2& r, double rad) {
+        const double band = rad + 0.15;
+        const int i0 = std::max(0, static_cast<int>(std::floor((r.u0 - band - fp.u0) / g))), i1 = std::min(nu - 1, static_cast<int>(std::ceil((r.u1 + band - fp.u0) / g)));
+        const int j0 = std::max(0, static_cast<int>(std::floor((r.v0 - band - fp.v0) / g))), j1 = std::min(nv - 1, static_cast<int>(std::ceil((r.v1 + band - fp.v0) / g)));
+        for (int j = j0; j <= j1; ++j)
+            for (int i = i0; i <= i1; ++i)
+                if (reach[static_cast<std::size_t>(j) * nu + i] && dist(r, fp.u0 + (i + 0.5) * g, fp.v0 + (j + 0.5) * g) <= band) return true;
+        return false;
+    };
+    std::vector<char> a, b;
+    out.entryOk = pass(0.28, 0.28, a);
+    if (!out.entryOk) return out;
+    pass(0.28, 0.38, b);
+    for (std::size_t k = 0; k < furn.size(); ++k) {
+        const std::string name = furnBox[k]->key.empty() ? furnBox[k]->label : furnBox[k]->key;
+        if (!reachable(a, furn[k], 0.28)) out.blocked.push_back(name);
+        else if (!reachable(b, furn[k], 0.38)) out.narrow.push_back(name);
+    }
+    // 가구 사이 틈 — 홀 기구끼리, 또는 손으로 놓은(고정·넣은) 가구가 낀 쌍이 마주 보며(겹침 0.2 m 이상) 60 cm 보다 가까우면
+    for (std::size_t a2 = 0; a2 < furn.size(); ++a2)
+        for (std::size_t b2 = a2 + 1; b2 < furn.size(); ++b2) {
+            const PlanBox& A = *furnBox[a2];
+            const PlanBox& B = *furnBox[b2];
+            const bool handA = A.pinned || A.key.find('+') != std::string::npos, handB = B.pinned || B.key.find('+') != std::string::npos;
+            const bool hallPair = !hallName.empty() && A.label == hallName && B.label == hallName;
+            if (!hallPair && !handA && !handB) continue;
+            const R2& ra = furn[a2];
+            const R2& rb = furn[b2];
+            const double gu = std::max(ra.u0, rb.u0) - std::min(ra.u1, rb.u1);   // 양수 = 틈, 음수 = 겹친 길이
+            const double gv = std::max(ra.v0, rb.v0) - std::min(ra.v1, rb.v1);
+            double gap = -1;
+            if (gu > 0.005 && gv < -0.2) gap = gu;
+            else if (gv > 0.005 && gu < -0.2) gap = gv;
+            if (gap > 0 && gap < 0.6 - 1e-6) {
+                out.tight.push_back({A.key.empty() ? A.label : A.key, B.key.empty() ? B.label : B.key});
+                out.tightGap.push_back(gap);
+            }
+        }
+    out.checked = true;
+    return out;
+}
+
 }  // namespace site
