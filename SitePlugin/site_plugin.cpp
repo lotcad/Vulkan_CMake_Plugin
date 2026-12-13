@@ -21,7 +21,8 @@
 //              · '그 공간만 보기' — 그 층 배치만 남기고 장면의 나머지를 숨김(탭마다 기억, 끄면 되살림)
 //              · 상세 맨 위 미니뷰(엔진 view 줄) — 이 탭에 놓인 그 층 배치만(글·치수·표시선 빼고) 따로 그림. 끌면 돌리기,
 //                가구를 끌면 옮김(바닥판·벽·외곽선을 끌면 되돌림), ⤢ 로 크게)
-//             ('후보지 지도' 단추 — 모든 후보지를 한 탭에: 반경 원·핀·순위·둘레 건물·고객 건물·1위에서 거리·축척. 핀·건물을 누르면 ⑤ 가 그 후보지,
+//             ('후보지 지도' 단추 — 모든 후보지를 한 탭에: 반경 원·핀·순위·둘레 건물·고객 건물·1위에서 거리·축척. 둘레 건물은 한 자료 파일 ·
+//              3 km 안이면 엔진 open 으로 실제 모양·높이·용도 색 그대로(강남역 열 때처럼), 아니면 상자. 핀·건물을 누르면 ⑤ 가 그 후보지,
 //              누르면 이동이 켜져 있으면 그 건물 탭으로 — 이미 열린 탭이 있으면 새로 안 열고 그 탭으로)
 //   건물 자료에 없는 주소(새 건물): 상가정보에서 그 주소 가게들의 자리를 찾아 가상 상자(전용면적 크기, 주소 뒤 "85㎡"·"30평")를 세우고 후보지로 쓴다
 //             (점수 = 표적 고객 35 · 가까움 20 · 규모 15 → 100점, 경쟁·영업은 상가정보가 없어 뺌 — site_report)
@@ -51,6 +52,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2571,15 +2575,42 @@ namespace {
 
     constexpr const char* kMapTitle = "후보지 지도";
 
-    // 그 후보지 건물(가상 상자)이 있는 다른 탭으로 — 나중에 연 탭부터. 없으면 지금 탭 그대로 -1
+    // 지도 탭 알아보기 — 실제 건물을 엔진 open 으로 열면 탭 이름이 SHP 파일 이름이 되어(후보지 탭과 같은 이름) 이름만으로는 모른다.
+    // 지도 제목 글 객체 하나에 이번 실행의 표(g_mapNonce)를 딱지로 남겨 두고, 탭을 켜서 그 객체가 있는지로 본다.
+    std::string g_mapNonce;
+    uint32_t g_mapMarker = 0;
+    bool activeIsMap() {
+        char t[512];
+        const int32_t cur = CAD_GetActiveDocument();
+        if (cur >= 0 && CAD_GetDocumentTitle(cur, t, sizeof t) >= 0 && std::string(t) == kMapTitle) return true;
+        bool ok = false;
+        std::string data;
+        if (!g_mapMarker || CAD_ObjectExists(g_mapMarker, &ok) != CAD_OK || !ok || !tagOf(g_mapMarker, "map", data)) return false;
+        return !g_mapNonce.empty() && data.find(g_mapNonce) != std::string::npos;
+    }
+    bool docIsMap(int32_t i) {
+        char t[512];
+        if (CAD_GetDocumentTitle(i, t, sizeof t) >= 0 && std::string(t) == kMapTitle) return true;
+        if (!g_mapMarker) return false;
+        const int32_t cur = CAD_GetActiveDocument();
+        if (i != cur && CAD_ActivateDocument(i) != CAD_OK) return false;
+        const bool m = activeIsMap();
+        if (i != cur) CAD_ActivateDocument(cur);
+        return m;
+    }
+    int findMapDoc() {
+        for (int32_t i = CAD_GetDocumentCount() - 1; i >= 0; --i) if (docIsMap(i)) return i;
+        return -1;
+    }
+
+    // 그 후보지 건물(가상 상자)이 있는 다른 탭으로 — 나중에 연 탭부터(지도 탭은 빼고). 없으면 지금 탭 그대로 -1
     int docWith(const std::string& a1) {
         const int32_t cur = CAD_GetActiveDocument(), n = CAD_GetDocumentCount();
         if (a1.empty() || n <= 1) return -1;
-        char t[512];
         for (int32_t i = n - 1; i >= 0; --i) {
             if (i == cur) continue;
-            if (CAD_GetDocumentTitle(i, t, sizeof t) >= 0 && std::string(t) == kMapTitle) continue;
             if (CAD_ActivateDocument(i) != CAD_OK) continue;
+            if (activeIsMap()) continue;
             if (!sceneIdsOfKey(a1).empty()) return i;
         }
         CAD_ActivateDocument(cur);
@@ -2594,7 +2625,7 @@ namespace {
         const mj::Value c = reg[at];
         const std::string a1 = c.str("a1"), label = c.str("address");
         const int floor = static_cast<int>(c.num("floor"));
-        auto ids = sceneIdsOfKey(a1);
+        auto ids = activeIsMap() ? std::vector<uint32_t>{} : sceneIdsOfKey(a1);   // 지도 탭의 건물은 배치할 자리가 아니다
         if (ids.empty() && docWith(a1) >= 0) ids = sceneIdsOfKey(a1);   // 그 후보지가 열린 탭이 있으면 그 탭으로(탭이 쌓이지 않게)
         if (ids.empty() && c.get("virtual")) {
             if (g_busy) { print("[후보지] " + busyText()); return; }
@@ -2637,13 +2668,16 @@ namespace {
     }
 
     // ── 후보지 지도 ─────────────────────────────────────────────────────────
-    // 모든 후보지를 한 탭("후보지 지도")에 실제 자리대로: 반경 안 건물(회색 상자, 높이 = 층수) · 고객 건물(후보지 색, 큰 곳은 이름) ·
-    // 반경 원 · 핀(원기둥, 순위 색) · "1위 A 99점" · 1위에서 다른 곳까지 거리 · 축척 막대. 다시 열면 지도만 새로 그린다.
-    // 핀·건물을 누르면 ⑤ 가 그 후보지(누르면 이동이 켜져 있으면 그 건물 탭으로 — selectCandidateFromScene).
+    // 모든 후보지를 한 탭("후보지 지도")에 실제 자리대로. 후보지들이 한 건물 자료 파일 안 · 둘레 3 km 안이면 엔진 open 으로
+    // 그 둘레 건물을 실제 모양·높이·용도 색 그대로(강남역 열 때처럼) 열고, 아니면 반경 안 건물을 상자(높이 = 층수)로 그린다.
+    // 그 위에 고객 건물(후보지 색, 큰 곳은 이름) · 후보지 건물(순위 색) · 반경 원 · 핀(원기둥) · "1위 A 99점" · 1위에서 거리 · 축척 막대.
+    // 다시 열면 앞 지도 탭을 닫고 새로. 핀·건물을 누르면 ⑤ 가 그 후보지(누르면 이동이 켜져 있으면 그 건물 탭으로 — selectCandidateFromScene).
+    constexpr double kMapOpenMaxM = 3000.0;   // 이보다 넓으면 실제 건물을 열지 않는다(도형 5만 한도 · 무게)
     std::string shortAddress(const mj::Value& c);   // 아래 패널
     struct MapCust { std::string a1, name; double people = 0; };
+    struct MapArea { bool ok = false; site::ShpFile file; double cx = 0, cy = 0, r = 0; };
     struct MapSite {
-        std::string letter, label, sido;
+        std::string letter, label, sido, a1;
         int rank = 0;
         double score = 0, target = 0, cx = 0, cy = 0, radius = 500;
         std::vector<MapCust> custs;
@@ -2656,14 +2690,6 @@ namespace {
         return c[(std::max(rank, 1) - 1) % 6];
     }
 
-    int findDocByTitle(const std::string& title) {
-        const int32_t n = CAD_GetDocumentCount();
-        char t[512];
-        for (int32_t i = 0; i < n; ++i)
-            if (CAD_GetDocumentTitle(i, t, sizeof t) >= 0 && title == t) return i;
-        return -1;
-    }
-
     std::string kmText(double m) {
         char b[32];
         if (m < 1000) std::snprintf(b, sizeof b, "%.0f m", m);
@@ -2671,25 +2697,59 @@ namespace {
         return b;
     }
 
-    void placeMap(const std::vector<MapSite>& sites, const std::vector<MapOut>& outs) {
-        int doc = findDocByTitle(kMapTitle);
-        if (doc >= 0) {
-            if (CAD_ActivateDocument(doc) != CAD_OK) { print("[지도] 지도 탭으로 못 갔습니다: " + lastError()); return; }
-            std::string data;
-            for (uint32_t id : allObjectIds()) if (tagOf(id, "map", data)) CAD_DeleteObject(id);
-        } else {
-            int32_t made = -1;
-            if (CAD_NewDocument(kMapTitle, &made) != CAD_OK) { print("[지도] 새 탭을 못 열었습니다: " + lastError()); return; }
+    std::vector<uint32_t> g_mapFrame;
+    int g_mapFrameTicks = 0;
+    void mapFramePost(void*) {
+        if (g_mapFrame.empty()) return;
+        if (g_mapFrameTicks > 0 && --g_mapFrameTicks > 0) { if (CAD_Post(&mapFramePost, nullptr) != CAD_OK) g_mapFrame.clear(); return; }
+        if (g_mapFrameTicks == 0 && activeIsMap()) {   // 고르고 맞추기 — 맞추기도 다음 틱에 되므로 선택은 두 틱 뒤에 푼다
+            CAD_SetSelection(g_mapFrame.data(), static_cast<uint32_t>(g_mapFrame.size()), CAD_SELECT_REPLACE);
+            CAD_FocusSelected();
+            g_mapFrameTicks = -2;
+            if (CAD_Post(&mapFramePost, nullptr) != CAD_OK) g_mapFrame.clear();
+            return;
         }
+        if (g_mapFrameTicks < -1) { ++g_mapFrameTicks; if (CAD_Post(&mapFramePost, nullptr) == CAD_OK) return; }
+        if (g_mapFrameTicks < 0 && activeIsMap()) CAD_SetSelection(nullptr, 0, CAD_SELECT_REPLACE);
+        g_mapFrame.clear();
+    }
+
+    // 엔진 쪽에 탭 이름 바꾸기가 있으면 쓴다(없는 엔진에서도 플러그인이 올라가게 이름으로 찾는다)
+    void renameActiveDoc(const char* title) {
+#ifndef _WIN32
+        using Fn = CAD_Status (*)(int32_t, const char*);
+        static Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "CAD_SetDocumentTitle"));
+        if (fn) fn(CAD_GetActiveDocument(), title);
+#else
+        (void)title;
+#endif
+    }
+
+    void placeMap(const std::vector<MapSite>& sites, const std::vector<MapOut>& outs, const MapArea& area) {
+        // 앞 지도 탭은 닫고 새로(실제 건물은 열 때 범위가 정해진다 — 후보지가 바뀌면 범위도 바뀐다)
+        if (const int old = findMapDoc(); old >= 0) CAD_CloseDocument(old);
+        int32_t made = -1;
+        if (CAD_NewDocument(kMapTitle, &made) != CAD_OK) { print("[지도] 새 탭을 못 열었습니다: " + lastError()); return; }
         g_ui.solo = false;   // 지도는 숨기지 않는다
-        // 원점 = 후보지 가운데(100 m 단위) · 장면 mm
+        // 실제 건물 — 빈 새 탭에 엔진 open(중심을 1 m 로 반올림해 원점으로 둔다)
+        bool real = false;
+        int buildings = 0;
+        if (area.ok && openAround(area.file, area.cx, area.cy, area.r, "[지도]")) {
+            if (CAD_GetActiveDocument() != made) CAD_CloseDocument(made);   // 빈 탭을 못 쓰고 새 탭을 열었으면 빈 탭은 닫는다
+            buildings = std::max(0, CAD_GetObjectIds(nullptr, 0));
+            real = buildings > 0;
+            if (real) renameActiveDoc(kMapTitle);
+        }
+        // 원점 = 실제 건물이면 엔진과 같게(열기 중심 1 m), 아니면 후보지 가운데(100 m 단위) · 장면 mm
         double ox = 0, oy = 0, x0 = 1e18, y0 = 1e18, x1 = -1e18, y1 = -1e18;
         for (const auto& m : sites) {
             ox += m.cx / sites.size(); oy += m.cy / sites.size();
             x0 = std::min(x0, m.cx - m.radius); y0 = std::min(y0, m.cy - m.radius);
             x1 = std::max(x1, m.cx + m.radius); y1 = std::max(y1, m.cy + m.radius);
         }
-        ox = std::round(ox / 100) * 100; oy = std::round(oy / 100) * 100;
+        if (real) { ox = std::round(area.cx); oy = std::round(area.cy); }
+        else { ox = std::round(ox / 100) * 100; oy = std::round(oy / 100) * 100; }
+        const auto byA1 = real ? sceneIdsByA1() : std::map<std::string, std::vector<uint32_t>>{};
         auto P = [&](double x, double y, double z) { return CAD_GeVec3{(x - ox) * 1000.0, (y - oy) * 1000.0, z * 1000.0}; };
         const double span = std::max(x1 - x0, y1 - y0);
         const double txt = std::max(40.0, span / 32.0);       // 이름표 높이(m) — 멀리 떨어져도 보이게
@@ -2698,6 +2758,7 @@ namespace {
         if (CAD_FindLayer("후보지 지도", &layer) != CAD_OK && CAD_CreateLayer("후보지 지도", &layer) != CAD_OK) layer = 0;
         CAD_BeginTransaction("후보지 지도");
         int count = 0;
+        std::vector<uint32_t> frame;   // 시점을 맞출 것(원 · 핀 · 축척 막대 — 긴 제목 글은 빼고) — 실제 건물 전체보다 좁게
         auto finish = [&](uint32_t id, const site::Rgb3& c, const std::string& letter) {
             CAD_SetColor(id, CAD_Color{c.r, c.g, c.b});
             if (layer) CAD_SetObjectLayer(id, layer);
@@ -2706,9 +2767,27 @@ namespace {
             CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
             ++count;
         };
-        auto text = [&](double x, double y, double z, const std::string& s, double h, const site::Rgb3& c, const std::string& letter) {
+        auto text = [&](double x, double y, double z, const std::string& s, double h, const site::Rgb3& c, const std::string& letter) -> uint32_t {
             uint32_t id = 0;
-            if (CAD_CreateText(P(x, y, z), s.c_str(), h * 1000.0, nullptr, &id) == CAD_OK) finish(id, c, letter);
+            if (CAD_CreateText(P(x, y, z), s.c_str(), h * 1000.0, nullptr, &id) == CAD_OK) { finish(id, c, letter); return id; }
+            return 0;
+        };
+        // 엔진이 연 실제 건물에 색·딱지만(도면층 = 용도 그대로) — 누르면 ⑤ 가 그 후보지
+        int tinted = 0;
+        auto mark = [&](const std::string& a1, const site::Rgb3& c, const std::string& letter, double* topM) {
+            const auto it = byA1.find(a1);
+            if (it == byA1.end()) return false;
+            mj::Value t = mj::Value::object();
+            t.set("letter", mj::Value::of(letter));
+            t.set("building", mj::Value::flag(true));
+            for (uint32_t id : it->second) {
+                CAD_SetColor(id, CAD_Color{c.r, c.g, c.b});
+                CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
+                CAD_GeVec3 lo{}, hi{};
+                if (topM && CAD_GetBoundsWorld(id, &lo, &hi) == CAD_OK) *topM = std::max(*topM, hi.z / 1000.0);
+                ++tinted;
+            }
+            return true;
         };
         // 상자 여럿 → 메시 하나
         struct Box { double x, y, half, h; };
@@ -2742,17 +2821,25 @@ namespace {
                 if (f == custOf.end()) bg.push_back({b.cx, b.cy, half, h});
                 else { cust.push_back({b.cx, b.cy, half, h}); named.push_back({f->second->people, {f->second, &b}}); }
             }
-            boxesMesh(bg, {0.58, 0.60, 0.64}, m.letter);
-            boxesMesh(cust, {0.55 + col.r * 0.45, 0.55 + col.g * 0.45, 0.55 + col.b * 0.45}, m.letter);
+            const site::Rgb3 custCol{0.55 + col.r * 0.45, 0.55 + col.g * 0.45, 0.55 + col.b * 0.45};
+            std::map<std::string, double> top;   // 실제 건물 지붕 높이(m) — 이름표를 그 위에
+            if (real) {
+                for (const auto& cu : m.custs) { double z = 0; if (mark(cu.a1, custCol, m.letter, &z)) top[cu.a1] = z; }
+                mark(m.a1, col, m.letter, nullptr);   // 후보지 건물은 순위 색
+            } else {
+                boxesMesh(bg, {0.58, 0.60, 0.64}, m.letter);
+                boxesMesh(cust, custCol, m.letter);
+            }
             std::sort(named.begin(), named.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             for (std::size_t n = 0; n < named.size() && n < 4; ++n) {
                 const auto* b = named[n].second.second;
-                text(b->cx, b->cy, std::clamp(std::max(b->floors, 1) * 3.5, 3.0, 200.0) + 5,
+                const auto tz = top.find(b->a1);
+                text(b->cx, b->cy, (tz != top.end() && tz->second > 0 ? tz->second : std::clamp(std::max(b->floors, 1) * 3.5, 3.0, 200.0)) + 5,
                      named[n].second.first->name + " · " + withCommas(named[n].second.first->people) + "명", txt * 0.4, {0.95, 0.88, 0.62}, m.letter);
             }
             uint32_t id = 0;
-            if (CAD_CreateCircle(P(m.cx, m.cy, 1.0), m.radius * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) finish(id, col, m.letter);
-            if (CAD_CreateCylinder(P(m.cx, m.cy, 0), pinR * 1000.0, pinH * 1000.0, nullptr, &id) == CAD_OK) finish(id, col, m.letter);
+            if (CAD_CreateCircle(P(m.cx, m.cy, 1.0), m.radius * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) { finish(id, col, m.letter); frame.push_back(id); }
+            if (CAD_CreateCylinder(P(m.cx, m.cy, 0), pinR * 1000.0, pinH * 1000.0, nullptr, &id) == CAD_OK) { finish(id, col, m.letter); frame.push_back(id); }
             // 이름표는 원 오른쪽 바깥(건물과 안 겹치게) + 핀 옆에 글자 하나
             text(m.cx + m.radius + txt * 0.4, m.cy + txt * 0.1, 0, std::to_string(m.rank) + "위 " + m.letter + " · " + withCommas(m.score) + "점", txt * 1.6, col, m.letter);
             text(m.cx + m.radius + txt * 0.4, m.cy - txt * 0.9, 0, m.label + " · 표적 " + withCommas(m.target) + "명 · 반경 " + kmText(m.radius), txt * 0.6,
@@ -2776,16 +2863,33 @@ namespace {
             const double bx = x0, by = y0 - txt * 2.5;
             CAD_GeVec3 seg[4] = {P(bx, by + txt * 0.4, 0), P(bx, by, 0), P(bx + bar, by, 0), P(bx + bar, by + txt * 0.4, 0)};
             uint32_t id = 0;
-            if (CAD_CreatePolyline(seg, 4, false, nullptr, &id) == CAD_OK) finish(id, {0.80, 0.80, 0.86}, "");
+            if (CAD_CreatePolyline(seg, 4, false, nullptr, &id) == CAD_OK) { finish(id, {0.80, 0.80, 0.86}, ""); frame.push_back(id); }
             text(bx + bar + txt * 0.4, by, 0, kmText(bar), txt * 0.5, {0.80, 0.80, 0.86}, "");
-            text(x0, y1 + txt * 1.5, 0, "후보지 지도 — 점수 차례 (핀·건물을 누르면 ⑤ 가 그 후보지 · '누르면 이동'이 켜져 있으면 그 건물 탭으로)", txt * 0.6,
-                 {0.85, 0.88, 0.95}, "");
+            const uint32_t title = text(x0, y1 + txt * 1.5, 0, "후보지 지도 — 점수 차례 (핀·건물을 누르면 ⑤ 가 그 후보지 · '누르면 이동'이 켜져 있으면 그 건물 탭으로)", txt * 0.6,
+                                        {0.85, 0.88, 0.95}, "");
+            if (title) {   // 이 탭이 지도라는 표(activeIsMap)
+                if (g_mapNonce.empty()) g_mapNonce = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+                mj::Value t = mj::Value::object();
+                t.set("letter", mj::Value::of(""));
+                t.set("mapdoc", mj::Value::of(g_mapNonce));
+                CAD_SetPluginTag(title, kOwner, "map", mj::dump(t).c_str());
+                g_mapMarker = title;
+            }
         }
         CAD_EndTransaction();
         CAD_SetSelection(nullptr, 0, CAD_SELECT_REPLACE);
-        CAD_SetView(CAD_VIEW_TOP);
+        CAD_SetView(real ? CAD_VIEW_ISOMETRIC : CAD_VIEW_TOP);
+        // 실제 건물이면 원들에 맞춘다(전체 보기는 둘레 건물까지라 후보지가 작다). 3개 이상 골라야 핀 누름으로 안 읽힌다(selectCandidateFromScene)
+        // 엔진 open 이 다음 틱에 전체 보기를 예약해 두므로 몇 틱 뒤에(mapFramePost)
         CAD_ZoomExtents();
-        std::string s = "[지도] 후보지 " + std::to_string(sites.size()) + "곳 — 객체 " + std::to_string(count) + "개";
+        if (real && frame.size() >= 3) {
+            g_mapFrame = frame;
+            g_mapFrameTicks = 3;
+            if (CAD_Post(&mapFramePost, nullptr) != CAD_OK) g_mapFrame.clear();
+        }
+        std::string s = "[지도] 후보지 " + std::to_string(sites.size()) + "곳 — 객체 " + std::to_string(count) + "개" +
+                        (real ? " · 실제 건물 " + withCommas(buildings) + "동(반경 " + kmText(area.r) + ") · 고객·후보지 건물 " + std::to_string(tinted) + "동 색칠"
+                              : std::string(area.ok ? " · 실제 건물을 못 열어 상자로" : ""));
         for (std::size_t i = 1; i < sites.size(); ++i) s += " · " + sites[0].letter + "–" + sites[i].letter + " " + kmText(std::hypot(sites[i].cx - sites[0].cx, sites[i].cy - sites[0].cy));
         print(s);
         refreshPanel();
@@ -2808,6 +2912,7 @@ namespace {
             MapSite m;
             m.letter = c.str("letter");
             m.label = shortAddress(c);
+            m.a1 = c.str("a1");
             m.rank = k;
             m.score = r.score;
             m.target = r.targetPeople;
@@ -2822,14 +2927,33 @@ namespace {
             sites.push_back(std::move(m));
         }
         if (sites.empty()) { print("[지도] 자리를 아는 후보지가 없습니다(예전 목록)"); return; }
-        print("[지도] 후보지 " + std::to_string(sites.size()) + "곳 둘레 건물을 읽는 중…");
-        runInBackground([sites]() -> Finish {
+        // 실제 건물을 열 범위 — 모든 후보지가 같은 파일 안 · 원들을 담는 원이 3 km 이하일 때
+        MapArea area;
+        {
+            double x0 = 1e18, y0 = 1e18, x1 = -1e18, y1 = -1e18;
+            for (const auto& m : sites) {
+                x0 = std::min(x0, m.cx - m.radius); y0 = std::min(y0, m.cy - m.radius);
+                x1 = std::max(x1, m.cx + m.radius); y1 = std::max(y1, m.cy + m.radius);
+            }
+            area.cx = (x0 + x1) / 2; area.cy = (y0 + y1) / 2;
+            for (const auto& m : sites) area.r = std::max(area.r, std::hypot(m.cx - area.cx, m.cy - area.cy) + m.radius);
+            area.r = std::ceil((area.r + 200.0) / 50.0) * 50.0;   // 원 바깥 200 m 까지
+            for (const auto& f : sites.front().files) {
+                bool all = true;
+                for (const auto& m : sites)
+                    all = all && std::any_of(m.files.begin(), m.files.end(), [&](const site::ShpFile& g) { return g.shp == f.shp; });
+                if (all) { area.file = f; area.ok = area.r <= kMapOpenMaxM; break; }
+            }
+        }
+        print("[지도] 후보지 " + std::to_string(sites.size()) + "곳 둘레 건물을 읽는 중…" +
+              (area.ok ? " (실제 건물 반경 " + kmText(area.r) + ")" : std::string(" (넓거나 자료 파일이 달라 상자로 그림)")));
+        runInBackground([sites, area]() -> Finish {
             auto outs = std::make_shared<std::vector<MapOut>>(sites.size());
             for (std::size_t i = 0; i < sites.size() && !g_cancel; ++i)
                 if (!sites[i].files.empty())
                     (*outs)[i].near = site::buildingsWithin(sites[i].files, sites[i].cx, sites[i].cy, sites[i].radius, &g_cancel, &(*outs)[i].err);
                 else (*outs)[i].err = "건물 자료 파일이 없음";
-            return [sites, outs] { placeMap(sites, *outs); };
+            return [sites, outs, area] { placeMap(sites, *outs, area); };
         });
     }
 
