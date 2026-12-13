@@ -45,6 +45,7 @@
 #include "interior_layout.h"
 #include "mini_json.h"
 #include "regions.h"
+#include "roads.h"
 #include "shops.h"
 #include "shp_search.h"
 #include "site_report.h"
@@ -2673,8 +2674,10 @@ namespace {
     // 모든 후보지를 한 탭("후보지 지도")에 실제 자리대로. 후보지들이 한 건물 자료 파일 안 · 둘레 3 km 안이면 엔진 open 으로
     // 그 둘레 건물을 실제 모양·높이·용도 색 그대로(강남역 열 때처럼) 열고, 아니면 반경 안 건물을 상자(높이 = 층수)로 그린다.
     // 그 위에 고객 건물(후보지 색, 큰 곳은 이름) · 후보지 건물(순위 색) · 반경 원 · 핀(원기둥) · "1위 A 99점" · 1위에서 거리 · 축척 막대.
+    // 도로 — 자료 폴더에 오픈스트리트맵 도로(gis_osm_roads_free_1.shp, Geofabrik 한국 자료)가 있으면 종류마다 폭·색 다른 띠 + 큰길 이름(도면층 "도로", roads.cpp).
     // 다시 열면 앞 지도 탭을 닫고 새로. 핀·건물을 누르면 ⑤ 가 그 후보지(누르면 이동이 켜져 있으면 그 건물 탭으로 — selectCandidateFromScene).
     constexpr double kMapOpenMaxM = 3000.0;   // 이보다 넓으면 실제 건물을 열지 않는다(도형 5만 한도 · 무게)
+    constexpr double kMapRoadMaxM = 6000.0;   // 이보다 넓으면 도로를 깔지 않는다
     std::string shortAddress(const mj::Value& c);   // 아래 패널
     struct MapCust { std::string a1, name; double people = 0; };
     struct MapArea { bool ok = false; site::ShpFile file; double cx = 0, cy = 0, r = 0; };
@@ -2686,6 +2689,7 @@ namespace {
         std::vector<site::ShpFile> files;
     };
     struct MapOut { std::vector<site::Building> near; std::string err; };
+    struct MapRoads { std::vector<site::Road> roads; std::string file, err; };
 
     site::Rgb3 rankColor(int rank) {
         static const site::Rgb3 c[] = {{0.95, 0.68, 0.10}, {0.20, 0.55, 0.95}, {0.30, 0.72, 0.38}, {0.90, 0.35, 0.35}, {0.62, 0.45, 0.88}, {0.15, 0.70, 0.72}};
@@ -2727,7 +2731,7 @@ namespace {
 #endif
     }
 
-    void placeMap(const std::vector<MapSite>& sites, const std::vector<MapOut>& outs, const MapArea& area) {
+    void placeMap(const std::vector<MapSite>& sites, const std::vector<MapOut>& outs, const MapArea& area, const MapRoads& rd) {
         // 앞 지도 탭은 닫고 새로(실제 건물은 열 때 범위가 정해진다 — 후보지가 바뀌면 범위도 바뀐다)
         if (const int old = findMapDoc(); old >= 0) CAD_CloseDocument(old);
         int32_t made = -1;
@@ -2809,6 +2813,96 @@ namespace {
             if (CAD_CreateMesh(pts.data(), static_cast<uint32_t>(pts.size()), idx.data(), static_cast<uint32_t>(idx.size()), nullptr, nullptr, &id) == CAD_OK)
                 finish(id, c, letter);
         };
+        // 도로 — 종류마다 폭 있는 띠(땅에 깐 메시, 큰길일수록 조금 위·밝게) + 큰길 이름 몇 개를 길 방향으로. 도면층 "도로"(끄고 켤 수 있다)
+        int roadPieces = 0;
+        double roadKm = 0;
+        if (!rd.roads.empty()) {
+            uint32_t roadLayer = 0;
+            if (CAD_FindLayer("도로", &roadLayer) != CAD_OK && CAD_CreateLayer("도로", &roadLayer) != CAD_OK) roadLayer = 0;
+            static const double kWidth[7] = {22, 16, 13, 10, 6, 4, 1.8};
+            static const site::Rgb3 kCol[7] = {{0.78, 0.64, 0.36}, {0.70, 0.68, 0.60}, {0.60, 0.60, 0.60}, {0.52, 0.52, 0.54},
+                                               {0.40, 0.41, 0.44}, {0.33, 0.34, 0.37}, {0.30, 0.36, 0.33}};
+            const double cut = area.r * area.r;
+            for (int cls = 6; cls >= 0; --cls) {
+                std::vector<CAD_GeVec3> pts;
+                std::vector<uint32_t> idx;
+                const double hw = kWidth[cls] / 2, z = 0.05 + (6 - cls) * 0.04;   // 겹치는 곳에서 큰길이 위
+                auto flush = [&] {
+                    if (idx.empty()) return;
+                    uint32_t id = 0;
+                    if (CAD_CreateMesh(pts.data(), static_cast<uint32_t>(pts.size()), idx.data(), static_cast<uint32_t>(idx.size()), nullptr, nullptr, &id) == CAD_OK) {
+                        CAD_SetColor(id, CAD_Color{kCol[cls].r, kCol[cls].g, kCol[cls].b});
+                        if (roadLayer) CAD_SetObjectLayer(id, roadLayer);
+                        mj::Value t = mj::Value::object();
+                        t.set("letter", mj::Value::of(""));
+                        t.set("road", mj::Value::flag(true));
+                        CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
+                        ++count;
+                        ++roadPieces;
+                    }
+                    pts.clear();
+                    idx.clear();
+                };
+                for (const auto& r : rd.roads) {
+                    if (r.cls != cls) continue;
+                    for (std::size_t q = 1; q < r.pts.size(); ++q) {
+                        double ax = r.pts[q - 1].first, ay = r.pts[q - 1].second, bx = r.pts[q].first, by = r.pts[q].second;
+                        const double L = std::hypot(bx - ax, by - ay);
+                        if (L < 0.05) continue;
+                        if (std::pow((ax + bx) / 2 - area.cx, 2) + std::pow((ay + by) / 2 - area.cy, 2) > cut) continue;   // 원 밖 조각은 뺀다
+                        roadKm += L / 1000.0;
+                        const double ux = (bx - ax) / L, uy = (by - ay) / L, nx = -uy * hw, ny = ux * hw;
+                        ax -= ux * hw; ay -= uy * hw; bx += ux * hw; by += uy * hw;   // 꺾인 곳 틈을 메우게 양 끝을 반 폭 늘림
+                        const uint32_t b0 = static_cast<uint32_t>(pts.size());
+                        pts.push_back(P(ax + nx, ay + ny, z));
+                        pts.push_back(P(ax - nx, ay - ny, z));
+                        pts.push_back(P(bx - nx, by - ny, z));
+                        pts.push_back(P(bx + nx, by + ny, z));
+                        for (uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) idx.push_back(b0 + k);
+                        if (pts.size() > 60000) flush();
+                    }
+                }
+                flush();
+            }
+            // 큰길 이름 — 같은 이름의 길이를 모아 긴 차례로 10개, 그 이름의 가장 긴 선분 가운데에 길 방향으로
+            struct Named { double len = 0, best = 0, mx = 0, my = 0, ang = 0; int cls = 9; };
+            std::map<std::string, Named> names;
+            for (const auto& r : rd.roads) {
+                if (r.name.empty() || r.cls > 3) continue;
+                auto& n = names[r.name];
+                n.cls = std::min(n.cls, r.cls);
+                for (std::size_t q = 1; q < r.pts.size(); ++q) {
+                    const double ax = r.pts[q - 1].first, ay = r.pts[q - 1].second, bx = r.pts[q].first, by = r.pts[q].second;
+                    const double mx = (ax + bx) / 2, my = (ay + by) / 2;
+                    if (std::pow(mx - area.cx, 2) + std::pow(my - area.cy, 2) > cut * 0.8) continue;
+                    const double L = std::hypot(bx - ax, by - ay);
+                    n.len += L;
+                    if (L > n.best) { n.best = L; n.mx = mx; n.my = my; n.ang = std::atan2(by - ay, bx - ax); }
+                }
+            }
+            std::vector<std::pair<double, const std::pair<const std::string, Named>*>> order;
+            for (const auto& kv : names) if (kv.second.best > 0) order.push_back({kv.second.len * (kv.second.cls <= 1 ? 2.0 : 1.0), &kv});
+            std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            const double rh = std::max(10.0, txt * 0.28);
+            for (std::size_t k = 0; k < order.size() && k < 10; ++k) {
+                const auto& [nm, n] = *order[k].second;
+                double ang = n.ang;
+                if (ang > 1.5708) ang -= 3.14159265358979;   // 글이 거꾸로 서지 않게
+                if (ang < -1.5708) ang += 3.14159265358979;
+                const double w = rh * 0.9 * static_cast<double>(nm.size()) / 3.0;   // 대충 한 글자 = 3바이트 ≈ 높이 0.9
+                const double sx = n.mx - std::cos(ang) * w / 2 + std::sin(ang) * rh / 2, sy = n.my - std::sin(ang) * w / 2 - std::cos(ang) * rh / 2;
+                uint32_t id = 0;
+                if (CAD_CreateText(P(sx, sy, 0.6), nm.c_str(), rh * 1000.0, nullptr, &id) != CAD_OK) continue;
+                if (std::fabs(ang) > 1e-3) CAD_EntityRotate(&id, 1, P(sx, sy, 0.6), CAD_GeVec3{0, 0, 1}, ang);
+                CAD_SetColor(id, CAD_Color{0.92, 0.90, 0.80});
+                if (roadLayer) CAD_SetObjectLayer(id, roadLayer);
+                mj::Value t = mj::Value::object();
+                t.set("letter", mj::Value::of(""));
+                t.set("road", mj::Value::flag(true));
+                CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
+                ++count;
+            }
+        } else if (!rd.err.empty()) print("[지도] 도로를 못 읽음 — " + rd.err);
         for (std::size_t i = 0; i < sites.size(); ++i) {
             const auto& m = sites[i];
             const site::Rgb3 col = rankColor(m.rank);
@@ -2891,7 +2985,8 @@ namespace {
         }
         std::string s = "[지도] 후보지 " + std::to_string(sites.size()) + "곳 — 객체 " + std::to_string(count) + "개" +
                         (real ? " · 실제 건물 " + withCommas(buildings) + "동(반경 " + kmText(area.r) + ") · 고객·후보지 건물 " + std::to_string(tinted) + "동 색칠"
-                              : std::string(area.ok ? " · 실제 건물을 못 열어 상자로" : ""));
+                              : std::string(area.ok ? " · 실제 건물을 못 열어 상자로" : "")) +
+                        (roadPieces ? " · 도로 " + kmText(roadKm * 1000.0) : rd.file.empty() ? std::string(" · 도로 자료 없음(gis_osm_roads_free_1.shp 를 자료 폴더에)") : std::string());
         for (std::size_t i = 1; i < sites.size(); ++i) s += " · " + sites[0].letter + "–" + sites[i].letter + " " + kmText(std::hypot(sites[i].cx - sites[0].cx, sites[i].cy - sites[0].cy));
         print(s);
         refreshPanel();
@@ -2949,13 +3044,17 @@ namespace {
         }
         print("[지도] 후보지 " + std::to_string(sites.size()) + "곳 둘레 건물을 읽는 중…" +
               (area.ok ? " (실제 건물 반경 " + kmText(area.r) + ")" : std::string(" (넓거나 자료 파일이 달라 상자로 그림)")));
-        runInBackground([sites, area]() -> Finish {
+        const std::string roadFile = site::findRoadFile(loadDirs());
+        runInBackground([sites, area, roadFile]() -> Finish {
             auto outs = std::make_shared<std::vector<MapOut>>(sites.size());
+            auto rd = std::make_shared<MapRoads>();
+            rd->file = roadFile;
+            if (!roadFile.empty() && area.r <= kMapRoadMaxM) rd->roads = site::roadsWithin(roadFile, area.cx, area.cy, area.r, &g_cancel, &rd->err);
             for (std::size_t i = 0; i < sites.size() && !g_cancel; ++i)
                 if (!sites[i].files.empty())
                     (*outs)[i].near = site::buildingsWithin(sites[i].files, sites[i].cx, sites[i].cy, sites[i].radius, &g_cancel, &(*outs)[i].err);
                 else (*outs)[i].err = "건물 자료 파일이 없음";
-            return [sites, outs, area] { placeMap(sites, *outs, area); };
+            return [sites, outs, area, rd] { placeMap(sites, *outs, area, *rd); };
         });
     }
 

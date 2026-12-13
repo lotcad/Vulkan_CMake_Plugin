@@ -212,6 +212,7 @@ std::vector<ShpFile> findShpFiles(const std::vector<std::string>& folders) {
             std::string ext = it->path().extension().u8string();
             for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (ext != ".shp") continue;
+            if (it->path().filename().u8string().rfind("gis_osm_", 0) == 0) continue;   // 오픈스트리트맵(도로 등 — roads.cpp)은 건물 자료가 아니다
             ShpFile f;
             f.shp = it->path().u8string();
             f.dbf = sibling(it->path(), ".dbf");
