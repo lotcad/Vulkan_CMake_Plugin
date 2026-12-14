@@ -3081,6 +3081,83 @@ namespace {
 #endif
     }
 
+    // 반경 원 경계 띠 — 원 둘레에 납작한 고리 메시(좌표 mm, 중심선 = 반경). 굵기 = 기본 폭 × 설정 ringWidth(12/15 "선도 조절할 수 있게").
+    // 띠 딱지 map {letter, kind band, f}: f = 만든 때의 배수 — 지도 탭에 올 때 설정과 다르면 다시 만든다
+    uint32_t makeRingBand(double cx, double cy, double z, double r, double w, const CAD_Color& c) {
+        w = std::min(w, r * 0.5);
+        if (w <= 0) return 0;
+        const double rIn = r - w / 2, rOut = r + w / 2;
+        constexpr int kSeg = 96;
+        std::vector<CAD_GeVec3> pts;
+        std::vector<uint32_t> idx;
+        for (int k = 0; k < kSeg; ++k) {
+            const double t = 2 * 3.14159265358979 * k / kSeg;
+            pts.push_back({cx + rIn * std::cos(t), cy + rIn * std::sin(t), z});
+            pts.push_back({cx + rOut * std::cos(t), cy + rOut * std::sin(t), z});
+            const uint32_t a = 2 * k, b = 2 * k + 1, cc = 2 * ((k + 1) % kSeg), d = cc + 1;
+            for (uint32_t v : {a, b, d, a, d, cc}) idx.push_back(v);
+        }
+        uint32_t id = 0;
+        if (CAD_CreateMesh(pts.data(), static_cast<uint32_t>(pts.size()), idx.data(), static_cast<uint32_t>(idx.size()), nullptr, nullptr, &id) != CAD_OK) return 0;
+        CAD_SetColor(id, c);
+        return id;
+    }
+    void tagRingBand(uint32_t id, const std::string& letter, double f) {
+        mj::Value t = mj::Value::object();
+        t.set("letter", mj::Value::of(letter));
+        t.set("kind", mj::Value::of("band"));
+        t.set("f", mj::Value::of(f));
+        CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
+    }
+    // 지금 지도 탭의 띠를 설정 굵기로 — force 가 아니면 띠가 이미 그 굵기일 때 건너뜀(탭에 올 때)
+    void applyRingWidth(bool force) {
+        if (!activeIsMap()) return;
+        const double f = g_ui.settings.ringWidth;
+        struct Ring { uint32_t id; std::string letter; double bw; };
+        std::vector<Ring> rings;
+        std::vector<uint32_t> bands;
+        int same = 0;
+        std::string data;
+        for (uint32_t id : allObjectIds()) {
+            if (!tagOf(id, "map", data)) continue;
+            mj::Value v;
+            if (!mj::parse(data, v)) continue;
+            const std::string kind = v.str("kind");
+            if (kind == "ring") rings.push_back({id, v.str("letter"), v.num("bw", 0)});
+            else if (kind == "band") { bands.push_back(id); if (std::fabs(v.num("f", -1) - f) < 1e-6) ++same; }
+        }
+        if (rings.empty()) return;
+        if (!force && (f <= 0 ? bands.empty() : (same == static_cast<int>(rings.size()) && bands.size() == rings.size()))) return;
+        uint32_t deco = 0;
+        if (CAD_FindLayer(kMapDecoLayer, &deco) != CAD_OK && CAD_CreateLayer(kMapDecoLayer, &deco) != CAD_OK) deco = 0;
+        CAD_BeginTransaction("원 굵기");
+        if (deco) CAD_SetLayerLocked(deco, false);
+        if (!bands.empty()) CAD_EntityErase(bands.data(), static_cast<uint32_t>(bands.size()));
+        int made = 0;
+        if (f > 0) {
+            for (const auto& rg : rings) {
+                CAD_GeVec3 mn{}, mx{};
+                if (CAD_EntityGetExtents(rg.id, &mn, &mx) != CAD_OK) continue;
+                const double r = (mx.x - mn.x) / 2;
+                const double bw = rg.bw > 0 ? rg.bw : r * 0.05;   // 굵기 조절 전에 만든 지도 — 반경 5 %
+                CAD_Color col{0.9, 0.7, 0.2};
+                CAD_GetColor(rg.id, &col);
+                const uint32_t id = makeRingBand((mn.x + mx.x) / 2, (mn.y + mx.y) / 2, mn.z - 200.0, r, bw * f, col);   // 원(1 m)보다 조금 아래
+                if (!id) continue;
+                if (deco) CAD_SetObjectLayer(id, deco);
+                tagRingBand(id, rg.letter, f);
+                ++made;
+            }
+        }
+        if (deco) CAD_SetLayerLocked(deco, true);
+        CAD_EndTransaction();
+        if (force) {
+            char buf[16];
+            std::snprintf(buf, sizeof buf, "%.1f", f);
+            print(f > 0 ? std::string("[지도] 원 굵기 ×") + buf + " — 띠 " + std::to_string(made) + "개" : std::string("[지도] 원 굵기 0 — 가는 선만"));
+        }
+    }
+
     // 지도 투명도(12/14 사용자 — 콤보 대신 슬라이더 하나) — 1 = 지도 그대로 · 낮추면 배경 건물·도로가 비쳐(현황판처럼) 후보지·고객 건물·원·핀·글이 도드라짐.
     // 바꾸기 전 불투명도를 남겨 두고 1 로 돌리면 되돌린다. 지도를 새로 만들면(표 g_mapNonce 가 바뀌면) 남긴 것은 버린다
     double g_mapAlpha = 1.0;
@@ -3493,24 +3570,25 @@ namespace {
                 t.set("kind", mj::Value::of(kind));
                 CAD_SetPluginTag(oid, kOwner, "map", mj::dump(t).c_str());
             };
-            if (CAD_CreateCircle(P(m.cx, m.cy, 1.0), m.radius * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) { finish(id, col, m.letter); kindTag(id, "ring"); frame.push_back(id); }
-            // 경계 띠 — 원은 화면에서 1 px 라 멀리서 안 보였다. 원 둘레에 순위 색 납작한 고리(폭 = 반경 5 % · 지도 폭/250 중 큰 것,
-            // 반경 15 % 넘지 않게)를 원보다 조금 아래(강조 면보다 위)에. 잠긴 꾸밈 도면층 — 누름은 원·아래 건물이 받는다(12/15 "동그라미 경계 두께")
-            {
-                const double w = std::min(std::max({m.radius * 0.05, span / 250.0, 5.0}), m.radius * 0.15);
-                const double rIn = m.radius - w / 2, rOut = m.radius + w / 2;
-                constexpr int kSeg = 96;
-                std::vector<CAD_GeVec3> pts;
-                std::vector<uint32_t> idx;
-                for (int k = 0; k < kSeg; ++k) {
-                    const double t = 2 * 3.14159265358979 * k / kSeg;
-                    pts.push_back(P(m.cx + rIn * std::cos(t), m.cy + rIn * std::sin(t), 0.8));
-                    pts.push_back(P(m.cx + rOut * std::cos(t), m.cy + rOut * std::sin(t), 0.8));
-                    const uint32_t a = 2 * k, b = 2 * k + 1, c = 2 * ((k + 1) % kSeg), d = c + 1;
-                    for (uint32_t v : {a, b, d, a, d, c}) idx.push_back(v);
-                }
-                if (CAD_CreateMesh(pts.data(), static_cast<uint32_t>(pts.size()), idx.data(), static_cast<uint32_t>(idx.size()), nullptr, nullptr, &id) == CAD_OK)
+            // 경계 띠 — 원은 화면에서 1 px 라 멀리서 안 보였다. 원 둘레에 순위 색 납작한 고리(기본 폭 = 반경 5 % · 지도 폭/250 · 5 m 중 큰 것,
+            // 반경 15 % 넘지 않게 × 설정 '원 굵기')를 원보다 조금 아래(강조 면보다 위)에. 잠긴 꾸밈 도면층 — 누름은 원·아래 건물이 받는다
+            // (12/15 "동그라미 경계 두께" · "선도 조절할 수 있게"). 기본 폭은 원 딱지 bw(mm)에 — 굵기를 바꿀 때 다시 만든다(applyRingWidth)
+            const double bw = std::min(std::max({m.radius * 0.05, span / 250.0, 5.0}), m.radius * 0.15) * 1000.0;
+            if (CAD_CreateCircle(P(m.cx, m.cy, 1.0), m.radius * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) {
+                finish(id, col, m.letter);
+                mj::Value t = mj::Value::object();
+                t.set("letter", mj::Value::of(m.letter));
+                t.set("kind", mj::Value::of("ring"));
+                t.set("bw", mj::Value::of(bw));
+                CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
+                frame.push_back(id);
+            }
+            if (const double f = g_ui.settings.ringWidth; f > 0) {
+                const CAD_GeVec3 c = P(m.cx, m.cy, 0.8);
+                if ((id = makeRingBand(c.x, c.y, c.z, m.radius * 1000.0, bw * f, CAD_Color{col.r, col.g, col.b}))) {
                     finish(id, col, m.letter, false, true);
+                    tagRingBand(id, m.letter, f);
+                }
             }
             // 핀 = 땅에서 올라가는 가는 바늘(선, 누름 대상 아님) + 높이 뜬 머리(구, 누르면 그 후보지). 굵은 원기둥은 반투명이어도
             // 후보지 건물을 덮어 전체 지도에서 건물이 안 보였다(12/14 "핀 투명했음" · 12/15 "전체지도로도 보게 하고 싶은데 핀때문에 건물이 안보여서요")
@@ -6066,6 +6144,14 @@ namespace {
                     sl.set("dec", mj::Value::of(2.0));
                     add(std::move(sl));
                 }
+                {   // 원 굵기 — 후보지 지도 반경 원의 경계 띠(12/15 사용자 "선도 조절할 수 있게")
+                    mj::Value sl = tipped(row("slider", "원 굵기", "ringWidth"), "후보지 지도 반경 원의 경계 띠 — 1 = 기본, 0 = 가는 선만, 3 = 세 배 (놓으면 바뀜)");
+                    sl.set("v", mj::Value::of(g_ui.settings.ringWidth));
+                    sl.set("min", mj::Value::of(0.0));
+                    sl.set("max", mj::Value::of(3.0));
+                    sl.set("dec", mj::Value::of(1.0));
+                    add(std::move(sl));
+                }
                 add(buttonRow("cmpAll", "전부 비교", cands.size() > 1));
                 add(buttonRow("cmpNone", "비교 비우기", !g_ui.cmp.empty(), true));
                 addCompare(rows, cands, ranked);
@@ -6292,7 +6378,7 @@ namespace {
         if (kind == CAD_EVENT_DOCUMENT_ACTIVATED || kind == CAD_EVENT_DOCUMENT_CLOSED) {   // 탭 바꿈 — 편집 탭인지 다시 보고, 다른 탭에서 고친 배치면 다시 배치
             g_editDoc.clear();
             syncLayoutOnTabChange();
-            if (kind == CAD_EVENT_DOCUMENT_ACTIVATED) applyMapTone();   // 지도 탭으로 오면 고른 지도 색
+            if (kind == CAD_EVENT_DOCUMENT_ACTIVATED) { applyMapTone(); applyRingWidth(false); }   // 지도 탭으로 오면 고른 지도 색
             refreshPanel();
             return;
         }
@@ -6392,6 +6478,13 @@ namespace {
             if (g_ui.settings.moveOnPick) focusCandidate(g_ui.sel);   // 끄면 패널만 — 시점은 "건물로 가기"로
             if (g_ui.solo) applySolo(!g_ui.settings.moveOnPick);      // 옮겼으면 시점은 이미 그 건물
             if (g_ui.cut) applyCut(false);
+        }
+        else if (what == "ringWidth" && v && v->kind == mj::Value::Number) {
+            if (in.get("live")) return;   // 끄는 중엔 건너뛰고 놓을 때 한 번
+            g_ui.settings.ringWidth = std::clamp(std::round(v->n * 10) / 10, 0.0, 3.0);
+            saveSettingsOrSay("[지도]");
+            if (activeIsMap()) applyRingWidth(true);
+            else print("[지도] 원 굵기 — 후보지 지도 탭에서 바뀝니다");
         }
         else if (what == "mapAlpha" && v && v->kind == mj::Value::Number) {
             if (in.get("live")) return;   // 끄는 중엔 건너뛰고 놓을 때 한 번(배경 객체가 수천 개)

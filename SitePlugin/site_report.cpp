@@ -86,6 +86,7 @@ Settings loadSettings() {
     s.industry = v.str("industry");
     if (const mj::Value* u = v.get("useClaude"); u && u->kind == mj::Value::Bool) s.useClaude = u->b;
     if (const mj::Value* u = v.get("moveOnPick"); u && u->kind == mj::Value::Bool) s.moveOnPick = u->b;
+    s.ringWidth = std::clamp(v.num("ringWidth", s.ringWidth), 0.0, 3.0);
     s.audience.sex = std::clamp(static_cast<int>(v.num("audienceSex", s.audience.sex)), 0, 2);
     s.audience.ageMin = std::clamp(static_cast<int>(v.num("audienceAgeMin", s.audience.ageMin)), 0, 100);
     s.audience.ageMax = std::clamp(static_cast<int>(v.num("audienceAgeMax", s.audience.ageMax)), s.audience.ageMin, 110);
@@ -107,6 +108,7 @@ bool saveSettings(const Settings& s, std::string* err) {
     v.set("industry", mj::Value::of(s.industry));
     v.set("useClaude", mj::Value::flag(s.useClaude));
     v.set("moveOnPick", mj::Value::flag(s.moveOnPick));
+    v.set("ringWidth", mj::Value::of(s.ringWidth));
     v.set("audienceSex", mj::Value::of(static_cast<double>(s.audience.sex)));
     v.set("audienceAgeMin", mj::Value::of(static_cast<double>(s.audience.ageMin)));
     v.set("audienceAgeMax", mj::Value::of(static_cast<double>(s.audience.ageMax)));
