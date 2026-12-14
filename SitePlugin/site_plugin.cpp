@@ -567,6 +567,7 @@ namespace {
         double radius = 500;
         std::string floorText = "1";
         std::string sel, confirmRm;   // ⑤ 고른 후보지 글자 · 빼기를 한 번 누른 후보지(두 번 눌러야 뺀다)
+        std::vector<std::string> candOrder;   // ⑤ 후보지 리스트 줄 차례 → 글자(줄을 누르면 번호가 옴)
         std::string tab;              // 위 탭: "find"(①②③) · "store"(④) · "sites"(⑤) — 빈 글이면 후보지가 있으면 sites
         std::set<std::string> cmp;    // ⑤ 비교에 체크한 후보지 글자 — 목록 파일 "compare" 를 syncCompare 가 읽어 둔 것
         std::map<std::string, double> ciLive;   // 끄는 중인 인테리어 슬라이더(ci:…) 값 — 놓으면 목록 파일 custom 에
@@ -3794,6 +3795,11 @@ namespace {
         if (same) v.set("same", mj::Value::flag(true));
         return v;
     }
+    // 툴팁 — 버튼·체크·슬라이더 글은 짧게, 설명은 마우스를 올리면(엔진이 "tip" 을 그리면)
+    mj::Value tipped(mj::Value v, const std::string& tip) {
+        v.set("tip", mj::Value::of(tip));
+        return v;
+    }
     mj::Value fieldRow(const char* id, const std::string& s, const std::string& value, double w = 0) {
         mj::Value v = row("field", s, id);
         v.set("v", mj::Value::of(value));
@@ -4049,12 +4055,12 @@ namespace {
             }
             add(textRow(t, "muted"));
             {
-                mj::Value ck = row("check", "그 공간만 보기 — 이 후보지 배치만 남기고 나머지는 숨김", "solo");
+                mj::Value ck = tipped(row("check", "그 공간만 보기", "solo"), "이 후보지 배치만 남기고 나머지는 숨김");
                 ck.set("v", mj::Value::flag(g_ui.solo));
                 add(std::move(ck));
             }
             {
-                mj::Value ck = row("check", "위층 잘라 보기 — 이 층 천장 위를 잘라 건물·이웃은 그대로 두고 안을 봄", "cut");
+                mj::Value ck = tipped(row("check", "위층 잘라 보기", "cut"), "이 층 천장 위를 잘라 안을 봄 — 건물·이웃은 그대로");
                 ck.set("v", mj::Value::flag(g_ui.cut));
                 add(std::move(ck));
             }
@@ -4064,8 +4070,9 @@ namespace {
             const auto f = g_ui.ciLive.find(id);
             return f == g_ui.ciLive.end() ? v : f->second;
         };
-        auto slider = [&](const std::string& id, const std::string& label, double v, double lo, double hi, double dec) {
+        auto slider = [&](const std::string& id, const std::string& label, double v, double lo, double hi, double dec, const std::string& tip = {}) {
             mj::Value sl = row("slider", label, id.c_str());
+            if (!tip.empty()) sl.set("tip", mj::Value::of(tip));
             sl.set("v", mj::Value::of(live(id, v)));
             sl.set("min", mj::Value::of(lo));
             sl.set("max", mj::Value::of(hi));
@@ -4076,7 +4083,7 @@ namespace {
         if (!base.hasHall && base.rooms.empty())
             add(textRow("가게 글에서 알아들은 홀·방이 없습니다 — ④ 에서 가게 글을 고치세요", "muted"));
         if (base.hasHall) {
-            slider("ci:hallWant", "홀 " + base.hallUnit.name + " 수 (0 = 들어가는 만큼)", eff.hallWant, 0, 40, 0);
+            slider("ci:hallWant", "홀 " + base.hallUnit.name + " 수", eff.hallWant, 0, 40, 0, "0 = 들어가는 만큼 · 놓으면 다시 배치");
             slider("ci:hallClear", "가구 사이 띄움 m", eff.hallClear, 0.4, 2.0, 1);
         }
         for (std::size_t i = 0; i < base.rooms.size() && i < eff.rooms.size(); ++i)
@@ -4084,8 +4091,8 @@ namespace {
         if (!eff.rooms.empty()) {   // 방 크기 — 칸막이를 끌어도 여기로
             double rowD = 0;
             for (const auto& r : eff.rooms) rowD = std::max(rowD, r.d);
-            slider("ci:roomD", "방 깊이 m (앞 칸막이를 끌어도 됨)", rowD, 1.8, 6.0, 1);
-            for (const auto& r : eff.rooms) slider("ci:roomW:" + r.label, r.label + " 폭 m (옆 칸막이)", r.w, 1.2, 8.0, 1);
+            slider("ci:roomD", "방 깊이 m", rowD, 1.8, 6.0, 1, "편집 탭에서 앞 칸막이를 끌어도 됨");
+            for (const auto& r : eff.rooms) slider("ci:roomW:" + r.label, r.label + " 폭 m", r.w, 1.2, 8.0, 1, "편집 탭에서 옆 칸막이를 끌어도 됨");
         }
         {
             mj::Value ck = row("check", "라운지(대기 소파)", "ci:lounge");
@@ -4116,7 +4123,7 @@ namespace {
                 if (extra) t += " · 복제 " + std::to_string(extra) + "개";
                 if (removed) t += " · 뺀 것 " + std::to_string(removed) + "개";
                 add(textRow(t + " — 값을 바꿔 다시 배치해도 남습니다"));
-                add(buttonRow("ci:unpin", "고정 모두 풀기(가게 글 자리로)", !g_busy));
+                add(tipped(buttonRow("ci:unpin", "고정 모두 풀기", !g_busy), "손으로 옮긴 가구를 풀어 가게 글 자리로 다시 배치"));
             }
         }
         add(buttonRow("ci:reset", "가게 글대로 되돌리기", cu != nullptr && !g_busy));
@@ -4813,7 +4820,7 @@ namespace {
             std::sort(hl.begin(), hl.end());
             hl.erase(std::unique(hl.begin(), hl.end()), hl.end());
         }
-        mj::Value ck = row("check", "막힘·좁음·좁은 틈 가구 강조(하늘색 테두리)", "ie:aisleHl");
+        mj::Value ck = tipped(row("check", "문제 가구 강조", "ie:aisleHl"), "막힘·좁음·좁은 틈 가구를 하늘색 테두리로");
         ck.set("v", mj::Value::flag(g_aisleHl));
         add(std::move(ck));
         g_aisleIds = hl;
@@ -4846,7 +4853,8 @@ namespace {
                 ++k;
             }
         if (k == 0) add(textRow("남긴 안이 없습니다", "muted"));
-        if (k < 6) add(buttonRow("ie:varSave", "지금 배치를 새 안으로 남기기", !g_busy && c.get("store") && c.get("store")->get("plan")));
+        if (k < 6) add(tipped(buttonRow("ie:varSave", "새 안으로 남기기", !g_busy && c.get("store") && c.get("store")->get("plan")),
+                              "지금 배치를 안 " + std::to_string(k + 1) + " 로 남김 — 값을 바꿔 본 뒤 불러오기로 돌아옴"));
     }
     void variantAction(const std::string& L, const std::string& k) {
         std::vector<mj::Value> reg;
@@ -4913,7 +4921,8 @@ namespace {
         const mj::Value& c = reg[at];
         g_ui.sel = et.letter;
         add(textRow("인테리어 편집 — " + et.letter + " " + std::to_string(et.floor) + "층 · " + c.str("address"), "accent"));
-        add(buttonRow("ie:back", "← 상권 화면으로" + (et.from.empty() ? std::string() : " (" + et.from + ")"), true));
+        add(tipped(buttonRow("ie:back", "← 상권 화면으로", true),
+                   (et.from.empty() ? std::string() : et.from + " 탭으로 — ") + "고친 배치가 상권 화면 건물 안에도 그대로"));
         if (const mj::Value* store = c.get("store")) add(textRow(store->str("summary"), "muted"));
         add(row("sep"));
         const mj::Value* cu = c.get("custom");
@@ -4924,7 +4933,7 @@ namespace {
         add(textRow("배치 방향", "accent"));
         add(textRow(std::string("입구: ") + sideName(entry) + " · 방 줄: " + (flip ? "반대쪽" : "기본") + " · 홀 기구: " +
                     (hall == 1 ? "안쪽으로 길게" : hall == 2 ? "입구와 나란히" : "자동"), "muted"));
-        add(buttonRow("ie:entry", "입구 벽 누르기(장면에서)", !g_busy));
+        add(tipped(buttonRow("ie:entry", "입구 벽 고르기", !g_busy), "누른 뒤 장면에서 입구가 될 벽을 클릭"));
         add(buttonRow("ie:rot", "입구 다음 변으로", !g_busy, true));
         {
             mj::Value ck = row("check", "방 줄을 반대쪽 벽으로", "ie:flip");
@@ -5107,7 +5116,7 @@ namespace {
         add(fieldRow("store", "가게 (Enter = 분석)", g_ui.settings.concept));
         add(buttonRow("analyze", "모든 후보지에 배치·분석", !busy));
         add(textRow("설정표: " + (g_aiLast.empty() ? aiStatus() : g_aiLast + " · " + aiStatus()), site::aiCredentialSource().empty() ? "muted" : "accent"));
-        add(buttonRow("aiKey", "Claude 키 넣기(클립보드)", true));
+        add(tipped(buttonRow("aiKey", "Claude 키 넣기", true), "클립보드에 복사한 API 키를 넣음 — 끝 4자리만 보임"));
         add(buttonRow("aiToggle", g_ui.settings.useClaude ? "Claude 끄기" : "Claude 켜기", true, true));
         {
             const site::Audience& au = g_ui.settings.audience;
@@ -5134,7 +5143,7 @@ namespace {
         }
         }   // store
         if (!editing && g_ui.tab == "sites") {
-        add(textRow("⑤ 후보지 (점수 차례) — 체크 = 비교에 넣기 · 이름 = 그 후보지로 가서 자세히 · 장면에서 건물·배치를 눌러도 됩니다"));
+        add(textRow("⑤ 후보지 (점수 차례) — 줄을 누르면 그 후보지 · 장면에서 건물을 눌러도 됨"));
         {
             std::vector<mj::Value> cands;
             std::string err;
@@ -5147,34 +5156,46 @@ namespace {
                 if (!selOk) g_ui.sel = cands[ranked.front().index].str("letter");   // 처음엔 1위
                 syncCompare(cands, ranked);
                 {
-                    mj::Value mv = row("check", "누르면 이동 — 이름을 누르면 시점도 그 건물로 (끄면 패널만 바뀜)", "moveOnPick");
+                    mj::Value mv = tipped(row("check", "누르면 이동", "moveOnPick"), "리스트에서 후보지를 누르면 시점도 그 건물로 — 끄면 패널만 바뀜");
                     mv.set("v", mj::Value::flag(g_ui.settings.moveOnPick));
                     add(std::move(mv));
                 }
-                // 순위 — 줄마다 [비교 체크] [이름 단추]
+                // 순위 — 리스트(줄을 누르면 그 후보지) + 아래 한 줄에 비교 체크(12/14 사용자 "후보지는 리스트 컨트롤로")
                 int k = 0;
-                for (const auto& r : ranked) {
-                    const auto& c = cands[r.index];
-                    const std::string L = c.str("letter");
-                    const bool on = L == g_ui.sel;
-                    ++k;
-                    mj::Value ck = row("check", "비교", ("cmp:" + L).c_str());
-                    ck.set("v", mj::Value::flag(g_ui.cmp.count(L) > 0));
-                    add(std::move(ck));
-                    mj::Value b = buttonRow(("pick:" + L).c_str(), std::string(on ? "● " : "") + std::to_string(k) + "위 " + L + " " + withCommas(r.score) + "점 · " +
-                                                                    shortAddress(c), true, true);
-                    if (on) b.set("on", mj::Value::flag(true));
-                    add(std::move(b));
+                {
+                    mj::Value ls = row("list", {}, "cands");
+                    mj::Value lr = mj::Value::array();
+                    g_ui.candOrder.clear();
+                    int selAt = -1;
+                    for (const auto& r : ranked) {
+                        const auto& c = cands[r.index];
+                        const std::string L = c.str("letter");
+                        if (L == g_ui.sel) selAt = k;
+                        ++k;
+                        g_ui.candOrder.push_back(L);
+                        lr.a.push_back(mj::Value::of(std::to_string(k) + "위  " + L + "  " + withCommas(r.score) + "점 · " + shortAddress(c)));
+                    }
+                    ls.set("rows", std::move(lr));
+                    ls.set("sel", mj::Value::of(static_cast<double>(selAt)));
+                    add(std::move(ls));
+                    bool first = true;
+                    for (const auto& L : g_ui.candOrder) {
+                        mj::Value ck = tipped(row("check", L + " 비교", ("cmp:" + L).c_str()), "보고서·분석 결과에서 " + L + " 를 비교에 넣기");
+                        ck.set("v", mj::Value::flag(g_ui.cmp.count(L) > 0));
+                        if (!first) ck.set("same", mj::Value::flag(true));
+                        first = false;
+                        add(std::move(ck));
+                    }
                 }
-                add(buttonRow("map", "후보지 지도 — 모든 후보지를 한 탭에 (핀을 누르면 그 후보지)", !busy));
+                add(tipped(buttonRow("map", "후보지 지도", !busy), "모든 후보지·도로를 한 탭에 — 핀을 누르면 그 후보지"));
                 add(buttonRow("cmpAll", "전부 비교", cands.size() > 1));
                 add(buttonRow("cmpNone", "비교 비우기", !g_ui.cmp.empty(), true));
                 addCompare(rows, cands, ranked);
                 {
                     const std::size_t nCmp = g_ui.cmp.size();   // 위에서 syncCompare 로 맞춤
                     const bool part = nCmp >= 2 && nCmp < cands.size();
-                    add(buttonRow("report", "보고서 출력 — " + std::string(part ? "비교에 체크한 " + std::to_string(nCmp) : "전부 " + std::to_string(cands.size())) +
-                                                "곳 (PDF 로 저장하고 열기)"));
+                    add(tipped(buttonRow("report", "보고서 PDF (" + std::to_string(part ? nCmp : cands.size()) + "곳)"),
+                               std::string(part ? "비교에 체크한 " + std::to_string(nCmp) : "전부 " + std::to_string(cands.size())) + "곳 — PDF 로 저장하고 엶"));
                 }
                 add(row("sep"));
                 k = 0;
@@ -5196,11 +5217,12 @@ namespace {
                             vw.set("ids", std::move(arr));
                             vw.set("h", mj::Value::of(240.0));
                             vw.set("dir", mj::Value::of("iso"));
+                            vw.set("fixed", mj::Value::flag(true));   // 작은 그림은 iso·줌 고정(⤢ 크게 = 자세히) — 엔진이 지원하면
                             add(std::move(vw));
                             add(textRow("미리보기 — ⤢ 크게 보면 자세히 · 배치를 고치려면 아래 [인테리어 편집]", "muted"));
                         } else
                             add(textRow("미니뷰 — 이 탭에 " + L + " " + std::to_string(fl) + "층 배치가 없습니다(이름을 누르면 놓고 여기에 보임)", "muted"));
-                        add(buttonRow("ie:open", "인테리어 편집 — 그 층만 새 탭에서(방향·개수·분위기·가구 손질)", !g_busy));
+                        add(tipped(buttonRow("ie:open", "인테리어 편집", !g_busy), "그 층만 새 탭에서 — 배치 방향·개수·분위기·가구 손질"));
                     }
                     if (const mj::Value* vj = c.get("virtual"))
                         add(textRow("건물 자료에 없는 건물 — 상가정보 자리에 세운 가상 상자(" + withCommas(vj->num("w") * vj->num("d")) + " m²)", "warn"));
@@ -5279,7 +5301,7 @@ namespace {
             slider("wTarget", "표적 고객", st.wTarget, 0, 50, 0);
             slider("wComp", "경쟁 적음", st.wComp, 0, 50, 0);
             slider("wNear", "가까움", st.wNear, 0, 50, 0);
-            slider("wScale", "규모(들어가는 기구)", st.wScale, 0, 50, 0);
+            slider("wScale", "규모", st.wScale, 0, 50, 0);
             add(textRow("가정 — 가입률" + std::string(site::populationReady() ? "" : " · 표적 비율") + ". 실제 값이 생기면 바꾸세요", "muted"));
             if (!site::populationReady()) {
                 slider("ratePublic", "표적 비율 공공 %", st.ratePublic * 100, 5, 60, 0);
@@ -5383,9 +5405,13 @@ namespace {
         if (CAD_GetPluginPanelInput(buf, sizeof buf) < 0) return;
         mj::Value in;
         if (!mj::parse(buf, in)) return;
-        const std::string what = in.str("id");
+        std::string what = in.str("id");
         const mj::Value* v = in.get("v");
         const std::string text = v && v->kind == mj::Value::String ? v->s : std::string();
+        if (what == "cands" && v && v->kind == mj::Value::Number) {   // 후보지 리스트 줄 번호 → 그 후보지 고르기
+            const auto i = static_cast<std::size_t>(std::max(0.0, v->n));
+            if (i < g_ui.candOrder.size()) what = "pick:" + g_ui.candOrder[i];
+        }
         if (what == "addr") { g_ui.addr = text; startAddress(text); }
         else if (what == "find") startAddress(g_ui.addr);
         else if (what == "radius" && v) g_ui.radius = std::round(v->n / 50.0) * 50.0;
