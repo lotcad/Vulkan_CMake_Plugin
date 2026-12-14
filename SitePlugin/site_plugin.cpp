@@ -2780,6 +2780,8 @@ namespace {
     }
 
     constexpr const char* kMapTitle = "후보지 지도";
+    constexpr const char* kMapDecoLayer = "후보지 지도 · 글";      // 잠금 — 누름 대상 아님
+    constexpr const char* kMapRoadNameLayer = "도로 이름";         // 잠금 — 누름 대상 아님
 
     // 지도 탭 알아보기 — 실제 건물을 엔진 open 으로 열면 탭 이름이 SHP 파일 이름이 되어(후보지 탭과 같은 이름) 이름만으로는 모른다.
     // 지도 제목 글 객체 하나에 이번 실행의 표(g_mapNonce)를 딱지로 남겨 두고, 탭을 켜서 그 객체가 있는지로 본다.
@@ -3094,21 +3096,29 @@ namespace {
         const double pinR = std::max(14.0, span / 220.0), pinH = std::max(120.0, span / 25.0);
         uint32_t layer = 0;
         if (CAD_FindLayer("후보지 지도", &layer) != CAD_OK && CAD_CreateLayer("후보지 지도", &layer) != CAD_OK) layer = 0;
+        // 꾸밈 글·선(제목 · 축척 · 대기업 · 1위에서 거리 · 도로 이름)은 잠긴 도면층에 — 누름 대상에서 빠진다(12/14 사용자 "1위 핀 선택시 반응이 없음").
+        // 엔진은 글을 화면 상자 안이면 메시보다 먼저 집는데, 비스듬한 보기에서 긴 제목 글의 상자가 A 핀을 덮어 핀 대신 제목이 잡혔다
+        uint32_t decoLayer = 0, nameLayer = 0;
+        if (CAD_FindLayer(kMapDecoLayer, &decoLayer) != CAD_OK && CAD_CreateLayer(kMapDecoLayer, &decoLayer) != CAD_OK) decoLayer = 0;
+        if (CAD_FindLayer(kMapRoadNameLayer, &nameLayer) != CAD_OK && CAD_CreateLayer(kMapRoadNameLayer, &nameLayer) != CAD_OK) nameLayer = 0;
+        if (decoLayer) CAD_SetLayerLocked(decoLayer, false);   // 같은 탭을 다시 쓰면 앞에서 잠가 둔 것 — 만드는 동안은 풀고 끝에 잠근다
+        if (nameLayer) CAD_SetLayerLocked(nameLayer, false);
         CAD_BeginTransaction("후보지 지도");
         int count = 0;
         std::vector<uint32_t> frame;   // 시점을 맞출 것(원 · 핀 · 축척 막대 — 긴 제목 글은 빼고) — 실제 건물 전체보다 좁게
-        auto finish = [&](uint32_t id, const site::Rgb3& c, const std::string& letter, bool bg = false) {
+        auto finish = [&](uint32_t id, const site::Rgb3& c, const std::string& letter, bool bg = false, bool deco = false) {
             CAD_SetColor(id, CAD_Color{c.r, c.g, c.b});
-            if (layer) CAD_SetObjectLayer(id, layer);
+            if (deco && decoLayer) CAD_SetObjectLayer(id, decoLayer);
+            else if (layer) CAD_SetObjectLayer(id, layer);
             mj::Value t = mj::Value::object();
             t.set("letter", mj::Value::of(letter));
             if (bg) t.set("bg", mj::Value::flag(true));   // 배경 건물 — "지도는 옅게"에서 옅어짐
             CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
             ++count;
         };
-        auto text = [&](double x, double y, double z, const std::string& s, double h, const site::Rgb3& c, const std::string& letter) -> uint32_t {
+        auto text = [&](double x, double y, double z, const std::string& s, double h, const site::Rgb3& c, const std::string& letter, bool deco = false) -> uint32_t {
             uint32_t id = 0;
-            if (CAD_CreateText(P(x, y, z), s.c_str(), h * 1000.0, nullptr, &id) == CAD_OK) { finish(id, c, letter); return id; }
+            if (CAD_CreateText(P(x, y, z), s.c_str(), h * 1000.0, nullptr, &id) == CAD_OK) { finish(id, c, letter, false, deco); return id; }
             return 0;
         };
         // 엔진이 연 실제 건물에 색·딱지만(도면층 = 용도 그대로) — 누르면 ⑤ 가 그 후보지
@@ -3266,10 +3276,11 @@ namespace {
                 if (CAD_CreateText(P(sx, sy, 0.6), nm.c_str(), rh * 1000.0, nullptr, &id) != CAD_OK) continue;
                 if (std::fabs(ang) > 1e-3) CAD_EntityRotate(&id, 1, P(sx, sy, 0.6), CAD_GeVec3{0, 0, 1}, ang);
                 CAD_SetColor(id, CAD_Color{0.92, 0.90, 0.80});
-                if (roadLayer) CAD_SetObjectLayer(id, roadLayer);
+                if (nameLayer) CAD_SetObjectLayer(id, nameLayer);   // 잠긴 도면층 — 이름 글이 핀 누름을 가로채지 않게(투명도로 옅어지지도 않음)
+                else if (roadLayer) CAD_SetObjectLayer(id, roadLayer);
                 mj::Value t = mj::Value::object();
                 t.set("letter", mj::Value::of(""));
-                t.set("road", mj::Value::flag(true));
+                t.set("roadName", mj::Value::flag(true));
                 CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
                 ++count;
             }
@@ -3381,8 +3392,9 @@ namespace {
             const double d = std::hypot(b.cx - a.cx, b.cy - a.cy);
             CAD_GeVec3 seg[2] = {P(a.cx, a.cy, 2), P(b.cx, b.cy, 2)};
             uint32_t id = 0;
-            if (CAD_CreatePolyline(seg, 2, false, nullptr, &id) == CAD_OK) finish(id, {0.45, 0.45, 0.50}, b.letter);
-            text((a.cx + b.cx) / 2, (a.cy + b.cy) / 2, 3, a.letter + "–" + b.letter + " " + kmText(d), txt * 0.55, {0.80, 0.80, 0.86}, b.letter);
+            // 선은 1위 핀 밑동에서 시작한다 — 누를 수 있으면 1위 핀 아래를 누를 때 다른 후보지로 가 버린다(잠긴 도면층)
+            if (CAD_CreatePolyline(seg, 2, false, nullptr, &id) == CAD_OK) finish(id, {0.45, 0.45, 0.50}, b.letter, false, true);
+            text((a.cx + b.cx) / 2, (a.cy + b.cy) / 2, 3, a.letter + "–" + b.letter + " " + kmText(d), txt * 0.55, {0.80, 0.80, 0.86}, b.letter, true);
         }
         // 대기업 사업장(bigsites.h — 삼성 화성·기흥·평택, SK하이닉스 이천·용인 …) — 지도 안이면 그 자리에 원 + 이름,
         // 밖이면(40 km 안) 지도 가장자리에 방향 화살표 + 이름 · 후보지마다 거리. 흐려지지 않는다(bg 아님)
@@ -3396,9 +3408,9 @@ namespace {
                 const std::string tail = dist + (bs->approx ? " · 자리 대략" : "");
                 uint32_t id = 0;
                 if (dc + bs->r * 0.3 <= edge) {
-                    if (CAD_CreateCircle(P(bs->x, bs->y, 1.5), bs->r * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) finish(id, corpCol, "");
-                    text(bs->x - bs->r * 0.7, bs->y + bs->r + txt * 1.3, 0, std::string(bs->name) + note, txt * 1.0, corpCol, "");
-                    text(bs->x - bs->r * 0.7, bs->y + bs->r + txt * 0.3, 0, tail, txt * 0.65, corpCol, "");
+                    if (CAD_CreateCircle(P(bs->x, bs->y, 1.5), bs->r * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) finish(id, corpCol, "", false, true);
+                    text(bs->x - bs->r * 0.7, bs->y + bs->r + txt * 1.3, 0, std::string(bs->name) + note, txt * 1.0, corpCol, "", true);
+                    text(bs->x - bs->r * 0.7, bs->y + bs->r + txt * 0.3, 0, tail, txt * 0.65, corpCol, "", true);
                     continue;
                 }
                 const double ux = (bs->x - area.cx) / dc, uy = (bs->y - area.cy) / dc;
@@ -3406,8 +3418,8 @@ namespace {
                 CAD_GeVec3 shaft[2] = {P(ex - ux * a * 2, ey - uy * a * 2, 1.5), P(ex, ey, 1.5)};
                 CAD_GeVec3 head[3] = {P(ex - ux * a - uy * a * 0.5, ey - uy * a + ux * a * 0.5, 1.5), P(ex, ey, 1.5),
                                       P(ex - ux * a + uy * a * 0.5, ey - uy * a - ux * a * 0.5, 1.5)};
-                if (CAD_CreatePolyline(shaft, 2, false, nullptr, &id) == CAD_OK) finish(id, corpCol, "");
-                if (CAD_CreatePolyline(head, 3, false, nullptr, &id) == CAD_OK) finish(id, corpCol, "");
+                if (CAD_CreatePolyline(shaft, 2, false, nullptr, &id) == CAD_OK) finish(id, corpCol, "", false, true);
+                if (CAD_CreatePolyline(head, 3, false, nullptr, &id) == CAD_OK) finish(id, corpCol, "", false, true);
                 // 글은 화살 끝 바깥 — 왼쪽으로 가는 화살이면 글 폭만큼 왼쪽에서 시작(글은 왼쪽 맞춤)
                 const std::string line1 = std::string(bs->name) + note + " · " + kmText(dc - edge) + " 밖";
                 auto widthOf = [](const std::string& t, double h) {
@@ -3423,8 +3435,8 @@ namespace {
                 const double h1 = txt * 0.85, h2 = txt * 0.6, gap = txt * 0.6;
                 const double w = std::max(widthOf(line1, h1), widthOf(tail, h2));
                 const double tx = ux >= 0 ? ex + ux * gap : ex + ux * gap - w, ty = ey + uy * gap;
-                text(tx, ty + h2 * 0.4, 0, line1, h1, corpCol, "");
-                text(tx, ty - h1 * 1.1, 0, tail, h2, corpCol, "");
+                text(tx, ty + h2 * 0.4, 0, line1, h1, corpCol, "", true);
+                text(tx, ty - h1 * 1.1, 0, tail, h2, corpCol, "", true);
             }
         }
         // 축척 막대 + 제목(왼쪽 아래 · 위)
@@ -3433,10 +3445,10 @@ namespace {
             const double bx = x0, by = y0 - txt * 2.5;
             CAD_GeVec3 seg[4] = {P(bx, by + txt * 0.4, 0), P(bx, by, 0), P(bx + bar, by, 0), P(bx + bar, by + txt * 0.4, 0)};
             uint32_t id = 0;
-            if (CAD_CreatePolyline(seg, 4, false, nullptr, &id) == CAD_OK) { finish(id, {0.80, 0.80, 0.86}, ""); frame.push_back(id); }
-            text(bx + bar + txt * 0.4, by, 0, kmText(bar), txt * 0.5, {0.80, 0.80, 0.86}, "");
+            if (CAD_CreatePolyline(seg, 4, false, nullptr, &id) == CAD_OK) { finish(id, {0.80, 0.80, 0.86}, "", false, true); frame.push_back(id); }
+            text(bx + bar + txt * 0.4, by, 0, kmText(bar), txt * 0.5, {0.80, 0.80, 0.86}, "", true);
             const uint32_t title = text(x0, y1 + txt * 1.5, 0, "후보지 지도 — 점수 차례 (핀·건물을 누르면 ⑤ 가 그 후보지 · '누르면 이동'이 켜져 있으면 그 건물 탭으로)", txt * 0.6,
-                                        {0.85, 0.88, 0.95}, "");
+                                        {0.85, 0.88, 0.95}, "", true);
             if (title) {   // 이 탭이 지도라는 표(activeIsMap)
                 if (g_mapNonce.empty()) g_mapNonce = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
                 mj::Value t = mj::Value::object();
@@ -3450,6 +3462,8 @@ namespace {
         g_mapOrig.clear();
         g_mapOrigNonce = g_mapNonce;
         applyMapTone();   // 고른 지도 색(옅게)이면 새 지도에도
+        if (decoLayer) CAD_SetLayerLocked(decoLayer, true);   // 딱지·색을 다 붙인 뒤에 잠근다(잠긴 객체는 못 고친다)
+        if (nameLayer) CAD_SetLayerLocked(nameLayer, true);
         CAD_SetSelection(nullptr, 0, CAD_SELECT_REPLACE);
         CAD_SetView(real || shaped ? CAD_VIEW_ISOMETRIC : CAD_VIEW_TOP);
         // 실제 건물이면 원들에 맞춘다(전체 보기는 둘레 건물까지라 후보지가 작다). 3개 이상 골라야 핀 누름으로 안 읽힌다(selectCandidateFromScene)
