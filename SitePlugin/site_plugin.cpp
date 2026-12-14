@@ -3487,7 +3487,12 @@ namespace {
             }
             uint32_t id = 0;
             if (CAD_CreateCircle(P(m.cx, m.cy, 1.0), m.radius * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) { finish(id, col, m.letter); frame.push_back(id); }
-            if (CAD_CreateCylinder(P(m.cx, m.cy, 0), pinR * 1000.0, pinH * 1000.0, nullptr, &id) == CAD_OK) { finish(id, col, m.letter); frame.push_back(id); }
+            // 핀은 후보지 건물 한가운데 서므로 반투명 — 꽉 차면 그 건물을 가린다(12/14 사용자 "핀 투명했음 · 대상 건물이 안보임")
+            if (CAD_CreateCylinder(P(m.cx, m.cy, 0), pinR * 1000.0, pinH * 1000.0, nullptr, &id) == CAD_OK) {
+                finish(id, col, m.letter);
+                CAD_SetObjectOpacity(id, 0.35);
+                frame.push_back(id);
+            }
             // 이름표는 원 오른쪽 바깥(건물과 안 겹치게) + 핀 옆에 글자 하나
             text(m.cx + m.radius + txt * 0.4, m.cy + txt * 0.1, 0, std::to_string(m.rank) + "위 " + m.letter + " · " + withCommas(m.score) + "점", txt * 1.6, col, m.letter);
             text(m.cx + m.radius + txt * 0.4, m.cy - txt * 0.9, 0, m.label + " · 표적 " + withCommas(m.target) + "명 · 반경 " + kmText(m.radius), txt * 0.6,
