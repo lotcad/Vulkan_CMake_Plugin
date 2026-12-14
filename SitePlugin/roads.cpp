@@ -47,6 +47,23 @@ namespace {
         return s.substr(a);
     }
 
+    // EPSG:5186 m → 경위도(뉴턴으로 lonLatTo5186 을 거꾸로 푼다)
+    void to4326(double x, double y, double& lon, double& lat) {
+        lat = 38.0 + (y - 600000.0) / 110900.0;
+        lon = 127.0 + (x - 200000.0) / 88700.0;
+        for (int i = 0; i < 6; ++i) {
+            double px, py, x2, y2, x3, y3;
+            lonLatTo5186(lon, lat, px, py);
+            lonLatTo5186(lon + 1e-4, lat, x2, y2);
+            lonLatTo5186(lon, lat + 1e-4, x3, y3);
+            const double a = (x2 - px) / 1e-4, b = (x3 - px) / 1e-4, c = (y2 - py) / 1e-4, d = (y3 - py) / 1e-4, det = a * d - b * c;
+            if (std::fabs(det) < 1e-9) break;
+            const double ex = x - px, ey = y - py;
+            lon += (d * ex - b * ey) / det;
+            lat += (-c * ex + a * ey) / det;
+        }
+    }
+
     // 점 p 에서 선분 ab 까지 거리
     double segDist(double px, double py, double ax, double ay, double bx, double by) {
         const double dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy;
@@ -56,7 +73,9 @@ namespace {
     }
 }
 
-std::string findRoadFile(const std::vector<std::string>& folders) {
+std::string findRoadFile(const std::vector<std::string>& folders) { return findOsmFile(folders, "gis_osm_roads_free_1.shp"); }
+
+std::string findOsmFile(const std::vector<std::string>& folders, const std::string& fileName) {
     for (const auto& d : folders) {
         std::error_code ec;
         const fs::path root = fs::u8path(d);
@@ -65,7 +84,7 @@ std::string findRoadFile(const std::vector<std::string>& folders) {
             if (ec) break;
             if (it.depth() > 2) { it.disable_recursion_pending(); continue; }
             const fs::path p = it->path();
-            if (p.filename() != "gis_osm_roads_free_1.shp") continue;
+            if (p.filename() != fs::u8path(fileName)) continue;
             fs::path dbf = p, shx = p;
             dbf.replace_extension(".dbf");
             shx.replace_extension(".shx");
@@ -95,18 +114,8 @@ std::vector<Road> roadsWithin(const std::string& shp, double cx, double cy, doub
     // 찾을 상자 — 경위도 자료면 원을 경위도 상자로(뉴턴으로 중심을 거꾸로 푼 뒤 여유 10 %)
     double bx0 = cx - r, by0 = cy - r, bx1 = cx + r, by1 = cy + r;
     if (geographic) {
-        double lat = 38.0 + (cy - 600000.0) / 110900.0, lon = 127.0 + (cx - 200000.0) / (88700.0);
-        for (int i = 0; i < 6; ++i) {
-            double x, y, x2, y2, x3, y3;
-            lonLatTo5186(lon, lat, x, y);
-            lonLatTo5186(lon + 1e-4, lat, x2, y2);
-            lonLatTo5186(lon, lat + 1e-4, x3, y3);
-            const double a = (x2 - x) / 1e-4, b = (x3 - x) / 1e-4, c = (y2 - y) / 1e-4, d = (y3 - y) / 1e-4, det = a * d - b * c;
-            if (std::fabs(det) < 1e-9) break;
-            const double ex = cx - x, ey = cy - y;
-            lon += (d * ex - b * ey) / det;
-            lat += (-c * ex + a * ey) / det;
-        }
+        double lon = 0, lat = 0;
+        to4326(cx, cy, lon, lat);
         const double dLat = r * 1.1 / 110900.0, dLon = r * 1.1 / (111320.0 * std::cos(lat * 3.14159265358979 / 180.0));
         bx0 = lon - dLon; bx1 = lon + dLon; by0 = lat - dLat; by1 = lat + dLat;
     }
@@ -231,6 +240,100 @@ std::vector<Road> roadsWithin(const std::string& shp, double cx, double cy, doub
             if (part.size() >= 2) out.push_back(Road{cls, name, std::move(part)});
         }
     }
+    return out;
+}
+
+std::vector<std::vector<std::pair<double, double>>> ringsWithin(const std::string& shp, double qx0, double qy0, double qx1, double qy1,
+                                                               double minArea, const std::atomic<bool>* cancel, std::string* err) {
+    std::vector<std::vector<std::pair<double, double>>> out;
+    const fs::path sp = fs::u8path(shp);
+    fs::path pp = sp;
+    pp.replace_extension(".prj");
+    const std::string prj = readSmall(pp);
+    const bool geographic = prj.empty() || prj.rfind("GEOGCS", 0) == 0;
+    double bx0 = qx0, by0 = qy0, bx1 = qx1, by1 = qy1;
+    if (geographic) {   // 네 모서리를 경위도로 — 그 상자
+        bx0 = by0 = 1e300; bx1 = by1 = -1e300;
+        for (double x : {qx0, qx1})
+            for (double y : {qy0, qy1}) {
+                double lon = 0, lat = 0;
+                to4326(x, y, lon, lat);
+                bx0 = std::min(bx0, lon); bx1 = std::max(bx1, lon); by0 = std::min(by0, lat); by1 = std::max(by1, lat);
+            }
+    }
+    std::ifstream f(sp, std::ios::binary);
+    if (!f) { if (err) *err = "면 .shp 를 못 엶"; return out; }
+    std::vector<unsigned char> buf;
+    std::size_t at = 0, have = 0;
+    auto ensure = [&](std::size_t n) -> bool {
+        if (have - at >= n) return true;
+        const std::size_t keep = have - at;
+        std::vector<unsigned char> nb(std::max<std::size_t>(n, 8u << 20) + keep);
+        std::memcpy(nb.data(), buf.data() + at, keep);
+        f.read(reinterpret_cast<char*>(nb.data() + keep), static_cast<std::streamsize>(nb.size() - keep));
+        have = keep + static_cast<std::size_t>(f.gcount());
+        buf.swap(nb);
+        at = 0;
+        return have >= n;
+    };
+    if (!ensure(100) || be32(buf.data()) != 9994) { if (err) *err = "면 .shp 머리가 이상함"; return out; }
+    if (le32(buf.data() + 32) % 10 != 5) { if (err) *err = "면 자료가 아님"; return out; }
+    at = 100;
+    std::size_t seen = 0;
+    while (ensure(8)) {
+        const std::size_t len = static_cast<std::size_t>(be32(buf.data() + at + 4)) * 2;
+        at += 8;
+        if (!ensure(len)) break;
+        const unsigned char* bb = buf.data() + at;
+        at += len;
+        if ((++seen & 0xFFFF) == 0 && cancel && cancel->load()) break;
+        if (len < 44 || le32(bb) % 10 != 5) continue;
+        const double x0 = ledbl(bb + 4), y0 = ledbl(bb + 12), x1 = ledbl(bb + 20), y1 = ledbl(bb + 28);
+        if (x1 < bx0 || x0 > bx1 || y1 < by0 || y0 > by1) continue;
+        const int np = le32(bb + 36), npt = le32(bb + 40);
+        if (np <= 0 || npt < 3 || 44 + static_cast<std::size_t>(np) * 4 + static_cast<std::size_t>(npt) * 16 > len) continue;
+        for (int k = 0; k < np; ++k) {
+            const int s0 = le32(bb + 44 + k * 4), e = k + 1 < np ? le32(bb + 44 + (k + 1) * 4) : npt;
+            std::vector<std::pair<double, double>> ring;
+            for (int q = s0; q < e && q < npt; ++q) {
+                const unsigned char* p = bb + 44 + np * 4 + static_cast<std::size_t>(q) * 16;
+                double x = ledbl(p), y = ledbl(p + 8);
+                if (geographic) lonLatTo5186(x, y, x, y);
+                ring.push_back({x, y});
+            }
+            if (ring.size() < 3) continue;
+            double a2 = 0;   // 넓이 × 2 — 시계 방향(음수) = 바깥 고리, 반시계 = 구멍
+            for (std::size_t i = 0, j = ring.size() - 1; i < ring.size(); j = i++) a2 += ring[j].first * ring[i].second - ring[i].first * ring[j].second;
+            if (a2 >= 0 || -a2 / 2 < minArea) continue;
+            out.push_back(std::move(ring));
+        }
+    }
+    return out;
+}
+
+std::vector<std::pair<double, double>> simplifyLine(const std::vector<std::pair<double, double>>& pts, double tol) {
+    if (pts.size() < 3 || tol <= 0) return pts;
+    std::vector<char> keep(pts.size(), 0);
+    keep.front() = keep.back() = 1;
+    std::vector<std::pair<std::size_t, std::size_t>> stack{{0, pts.size() - 1}};
+    while (!stack.empty()) {
+        const auto [a, b] = stack.back();
+        stack.pop_back();
+        double best = -1;
+        std::size_t at = a;
+        for (std::size_t i = a + 1; i < b; ++i) {
+            const double d = segDist(pts[i].first, pts[i].second, pts[a].first, pts[a].second, pts[b].first, pts[b].second);
+            if (d > best) { best = d; at = i; }
+        }
+        if (best > tol) {
+            keep[at] = 1;
+            stack.push_back({a, at});
+            stack.push_back({at, b});
+        }
+    }
+    std::vector<std::pair<double, double>> out;
+    for (std::size_t i = 0; i < pts.size(); ++i)
+        if (keep[i]) out.push_back(pts[i]);
     return out;
 }
 

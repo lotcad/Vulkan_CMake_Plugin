@@ -22,6 +22,16 @@ struct Road {
 
 // 폴더들 아래(두 단계까지)에서 도로 SHP 를 찾는다(gis_osm_roads_free_1.shp — .dbf·.shx 함께). 없으면 빈 말
 std::string findRoadFile(const std::vector<std::string>& folders);
+// 같은 곳에서 다른 오픈스트리트맵 층(gis_osm_water_a_free_1.shp · gis_osm_railways_free_1.shp …)
+std::string findOsmFile(const std::vector<std::string>& folders, const std::string& fileName);
+
+// 면 자료(물 gis_osm_water_a_free_1.shp)에서 상자 안에 닿는 바깥 고리들(EPSG:5186 m) — 넓이 minArea(m²) 미만은 뺀다.
+// 구멍(섬)은 그리지 않는다. 경위도면 바꾼다
+std::vector<std::vector<std::pair<double, double>>> ringsWithin(const std::string& shp, double x0, double y0, double x1, double y1,
+                                                               double minArea, const std::atomic<bool>* cancel, std::string* err);
+
+// 선을 tol(m) 안으로 줄인다(더글러스-포이커)
+std::vector<std::pair<double, double>> simplifyLine(const std::vector<std::pair<double, double>>& pts, double tol);
 
 // 자세히 그릴 원(후보지 반경) — 이 안에서는 종류를 가리지 않는다
 struct RoadDetail { double cx = 0, cy = 0, r = 0; };

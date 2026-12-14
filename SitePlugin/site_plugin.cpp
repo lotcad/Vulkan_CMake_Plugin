@@ -4155,6 +4155,143 @@ namespace {
         else std::snprintf(b, sizeof b, "#%02X%02X%02X%02X", u(c.r), u(c.g), u(c.b), std::clamp(alpha, 0, 255));
         return b;
     }
+    // ── 패널 지도 바탕 — 큰길·철길·강·호수(12/15 사용자 "지도윤곽선은 있어야") ─────────────────
+    // 오픈스트리트맵 자료(도로·철길·물)를 그 상자만 읽어 줄인 선·면을 canvas 항목으로. 읽기는 따로 스레드(4~6초), 다 되면 패널을
+    // 다시 그린다. 상자가 같으면 다시 안 읽고(~/.lotcad/panel_basemap.json 에도 남겨 다음 실행 때 바로)
+    std::string g_baseKey, g_baseBusyKey;
+    mj::Value g_baseItems = mj::Value::array();
+    std::thread g_baseThread;
+    std::atomic<bool> g_baseCancel{false};
+    struct BaseDone { std::string key; mj::Value items; };
+    std::string basePath() { return (std::filesystem::u8path(site::candidatesPath()).parent_path() / "panel_basemap.json").u8string(); }
+    void baseFinish(void* user) {
+        std::unique_ptr<BaseDone> d(static_cast<BaseDone*>(user));
+        if (g_baseThread.joinable()) g_baseThread.join();
+        g_baseBusyKey.clear();
+        g_baseKey = d->key;
+        g_baseItems = std::move(d->items);
+        mj::Value v = mj::Value::object();
+        v.set("key", mj::Value::of(g_baseKey));
+        v.set("items", g_baseItems);
+        std::ofstream(std::filesystem::u8path(basePath()), std::ios::trunc) << mj::dump(v);
+        refreshPanel();
+    }
+    // 그 상자의 바탕 항목 — 없으면 읽기를 걸고 빈 것(다 되면 패널을 다시 그림)
+    const mj::Value* baseItemsFor(double x0, double y0, double x1, double y1) {
+        char kb[96];
+        std::snprintf(kb, sizeof kb, "v2:%.0f,%.0f,%.0f,%.0f", std::round(x0 / 100), std::round(y0 / 100), std::round(x1 / 100), std::round(y1 / 100));
+        const std::string key = kb;
+        if (g_baseKey == key) return &g_baseItems;
+        static bool diskTried = false;
+        if (!diskTried) {   // 지난 실행에 만든 것
+            diskTried = true;
+            std::ifstream in(std::filesystem::u8path(basePath()), std::ios::binary);
+            mj::Value v;
+            if (in && mj::parse(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()), v) && v.str("key") == key) {
+                if (const mj::Value* it = v.get("items"); it && it->kind == mj::Value::Array) { g_baseKey = key; g_baseItems = *it; return &g_baseItems; }
+            }
+        }
+        if (!g_baseBusyKey.empty()) return nullptr;   // 다른 상자를 읽는 중 — 끝나면 다시 그리며 이 상자를 건다
+        const auto dirs = loadDirs();
+        const std::string roadF = site::findRoadFile(dirs), waterF = site::findOsmFile(dirs, "gis_osm_water_a_free_1.shp"),
+                          railF = site::findOsmFile(dirs, "gis_osm_railways_free_1.shp");
+        if (roadF.empty() && waterF.empty() && railF.empty()) { g_baseKey = key; g_baseItems = mj::Value::array(); return &g_baseItems; }
+        if (g_baseThread.joinable()) g_baseThread.join();
+        g_baseBusyKey = key;
+        g_baseCancel = false;
+        g_baseThread = std::thread([=]() {
+            // 패널 칸은 지도 상자(1.5 : 1)보다 가로로 넓을 때가 많다 — 좌우 빈자리까지 가로 1.9 배로 읽는다
+            const double W0 = x1 - x0, H = y1 - y0, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+            const double W = W0 * 1.9, rx0 = cx - W / 2, rx1 = cx + W / 2;
+            const double tol = std::max(W0, H) / 600.0, r = std::hypot(W, H) / 2;
+            // 끝이 맞닿은(1 m 안) 같은 종류 토막을 잇는다 — 오픈스트리트맵 도로는 짧은 토막이 많아 굵은 선이 끊겨 보인다
+            auto chain = [](std::vector<site::Road> in) {
+                std::vector<site::Road> out;
+                auto keyOf = [](const std::pair<double, double>& p) { return std::make_pair(std::llround(p.first), std::llround(p.second)); };
+                std::multimap<std::pair<long long, long long>, std::size_t> starts;
+                for (std::size_t i = 0; i < in.size(); ++i) starts.insert({keyOf(in[i].pts.front()), i});
+                std::vector<char> used(in.size(), 0);
+                for (std::size_t i = 0; i < in.size(); ++i) {
+                    if (used[i]) continue;
+                    used[i] = 1;
+                    site::Road cur = std::move(in[i]);
+                    for (bool grew = true; grew;) {
+                        grew = false;
+                        auto [a, b] = starts.equal_range(keyOf(cur.pts.back()));
+                        for (auto it = a; it != b; ++it) {
+                            const std::size_t j = it->second;
+                            if (used[j] || in[j].cls != cur.cls) continue;
+                            used[j] = 1;
+                            cur.pts.insert(cur.pts.end(), in[j].pts.begin() + 1, in[j].pts.end());
+                            grew = true;
+                            break;
+                        }
+                    }
+                    out.push_back(std::move(cur));
+                }
+                return out;
+            };
+            mj::Value items = mj::Value::array();
+            auto ptsOf = [](const std::vector<std::pair<double, double>>& pts) {
+                mj::Value a = mj::Value::array();
+                for (const auto& [x, y] : pts) {
+                    mj::Value pt = mj::Value::array();
+                    pt.a.push_back(mj::Value::of(std::round(x)));
+                    pt.a.push_back(mj::Value::of(std::round(y)));
+                    a.a.push_back(std::move(pt));
+                }
+                return a;
+            };
+            std::string err;
+            if (!waterF.empty())   // 물(면) — 맨 아래
+                for (auto& ring : site::ringsWithin(waterF, rx0, y0, rx1, y1, std::pow(std::max(W0, H) / 120.0, 2), &g_baseCancel, &err)) {
+                    auto pts = site::simplifyLine(ring, tol);
+                    if (pts.size() < 4) continue;
+                    mj::Value v = mj::Value::object();
+                    v.set("k", mj::Value::of("poly"));
+                    v.set("pts", ptsOf(pts));
+                    v.set("fill", mj::Value::of("#24384C"));
+                    v.set("c", mj::Value::of("#2E4A63"));
+                    v.set("w", mj::Value::of(0.8));
+                    items.a.push_back(std::move(v));
+                }
+            if (!railF.empty() && !g_baseCancel)   // 철길 — 점선(굴은 뺌)
+                for (auto& rd : chain(site::roadsWithin(railF, cx, cy, r, 99, {}, &g_baseCancel, &err))) {
+                    auto pts = site::simplifyLine(rd.pts, tol);
+                    if (pts.size() < 2) continue;
+                    mj::Value v = mj::Value::object();
+                    v.set("k", mj::Value::of("line"));
+                    v.set("pts", ptsOf(pts));
+                    v.set("c", mj::Value::of("#5C6573"));
+                    v.set("w", mj::Value::of(1.0));
+                    v.set("dash", mj::Value::flag(true));
+                    items.a.push_back(std::move(v));
+                }
+            if (!roadF.empty() && !g_baseCancel) {   // 큰길 — 넓으면 고속·큰길만, 좁으면 중간 길까지. 작은 것부터 그려 큰길이 위에
+                const int maxCls = W0 > 15000 ? 1 : 2;
+                auto roads = site::roadsWithin(roadF, cx, cy, r, maxCls, {}, &g_baseCancel, &err);
+                roads.erase(std::remove_if(roads.begin(), roads.end(), [&](const site::Road& rd) { return rd.cls > maxCls || rd.pts.size() < 2; }), roads.end());
+                roads = chain(std::move(roads));
+                std::stable_sort(roads.begin(), roads.end(), [](const site::Road& a, const site::Road& b) { return a.cls > b.cls; });
+                for (auto& rd : roads) {
+                    if (rd.cls > maxCls) continue;
+                    auto pts = site::simplifyLine(rd.pts, tol);
+                    if (pts.size() < 2) continue;
+                    mj::Value v = mj::Value::object();
+                    v.set("k", mj::Value::of("line"));
+                    v.set("pts", ptsOf(pts));
+                    v.set("c", mj::Value::of(rd.cls == 0 ? "#7A6A45" : rd.cls == 1 ? "#5E636B" : "#474C54"));
+                    v.set("w", mj::Value::of(rd.cls == 0 ? 2.2 : rd.cls == 1 ? 1.4 : 0.9));
+                    items.a.push_back(std::move(v));
+                }
+            }
+            if (g_baseCancel) return;
+            auto* d = new BaseDone{key, std::move(items)};
+            if (CAD_Post(&baseFinish, d) != CAD_OK) delete d;
+        });
+        return nullptr;
+    }
+
     mj::Value candMapRow(const std::vector<mj::Value>& cands, const std::vector<site::Ranked>& ranked) {
         struct P { std::string L, addr; int rank; double score, x, y, r; };
         std::vector<P> ps;
@@ -4183,6 +4320,7 @@ namespace {
         const double W = x1 - x0, H = y1 - y0;
         mj::Value items = mj::Value::array();
         auto item = [&](const char* kind) { mj::Value v = mj::Value::object(); v.set("k", mj::Value::of(kind)); return v; };
+        if (const mj::Value* base = baseItemsFor(x0, y0, x1, y1)) items.a = base->a;   // 바탕(물·철길·큰길) 맨 아래
         // 반경 원(아래) — 누르면 그 후보지
         for (const auto& p : ps) {
             const site::Rgb3 col = rankColor(p.rank);
@@ -6435,8 +6573,10 @@ LOT_PLUGIN_ABI_EXPORT void CAD_PluginUnload(void) {
     g_ui.cut = false;
     cutOff();            // 위층 잘라 보기로 건 단면도 풀고 나간다
     g_cancel = true;
+    g_baseCancel = true;
     site::stopPacks();   // 받는 중이면 curl 을 끊고 기다린다
     if (g_worker.joinable()) g_worker.join();
+    if (g_baseThread.joinable()) g_baseThread.join();
     g_choices.clear();
     std::printf("[SitePlugin] 언로드됨\n");
 }
