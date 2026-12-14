@@ -43,6 +43,7 @@
 #include "claude_ai.h"
 #include "customers.h"
 #include "data_packs.h"
+#include "region_centers.h"
 #include "bigsites.h"
 #include "interior_layout.h"
 #include "mini_json.h"
@@ -4118,6 +4119,137 @@ namespace {
         return pr;
     }
 
+    // ── 패널 지도(canvas 줄, 엔진 ⑩) ────────────────────────────────────────
+    // 건물을 열지 않는 가벼운 상황판 지도 — 지역 이름(시·구 또는 동, region_centers.h) + 후보지 반경 원·핀(순위 색, 고른 것은 강조)·축척.
+    // 핀·원을 누르면 ⑤ 가 그 후보지, 두 번 누르면 그 건물로(12/14 사용자 "지역명만 있는 미니뷰와 핀을 패널에 · html 처럼 ·
+    // 선택된 후보핀이 클릭도 되고 하이라이트도"). 엔진이 canvas 를 모르면 그 줄을 빼고 그린다(g_noCanvas)
+    bool g_noCanvas = false;
+    std::string hexOf(const site::Rgb3& c, int alpha = -1) {
+        char b[16];
+        auto u = [](double v) { return static_cast<int>(std::lround(std::clamp(v, 0.0, 1.0) * 255)); };
+        if (alpha < 0) std::snprintf(b, sizeof b, "#%02X%02X%02X", u(c.r), u(c.g), u(c.b));
+        else std::snprintf(b, sizeof b, "#%02X%02X%02X%02X", u(c.r), u(c.g), u(c.b), std::clamp(alpha, 0, 255));
+        return b;
+    }
+    mj::Value candMapRow(const std::vector<mj::Value>& cands, const std::vector<site::Ranked>& ranked) {
+        struct P { std::string L, addr; int rank; double score, x, y, r; };
+        std::vector<P> ps;
+        int k = 0;
+        for (const auto& rk : ranked) {
+            const auto& c = cands[rk.index];
+            ++k;
+            const auto& ce = c.arr("centre");
+            if (ce.size() < 2) continue;
+            ps.push_back({c.str("letter"), shortAddress(c), k, rk.score, ce[0].n, ce[1].n, c.num("radius", 500)});
+        }
+        if (ps.empty()) return {};
+        double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+        for (const auto& p : ps) {
+            x0 = std::min(x0, p.x - p.r); y0 = std::min(y0, p.y - p.r);
+            x1 = std::max(x1, p.x + p.r); y1 = std::max(y1, p.y + p.r);
+        }
+        const double pad = std::max(600.0, 0.18 * std::max(x1 - x0, y1 - y0));
+        x0 -= pad; y0 -= pad; x1 += pad; y1 += pad;
+        {   // 패널 칸 비율(가로 1.5 : 세로 1)로 넓혀 이름 자리를 얻는다
+            const double cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+            double w = x1 - x0, h = y1 - y0;
+            if (w < h * 1.5) w = h * 1.5; else h = w / 1.5;
+            x0 = cx - w / 2; x1 = cx + w / 2; y0 = cy - h / 2; y1 = cy + h / 2;
+        }
+        const double W = x1 - x0, H = y1 - y0;
+        mj::Value items = mj::Value::array();
+        auto item = [&](const char* kind) { mj::Value v = mj::Value::object(); v.set("k", mj::Value::of(kind)); return v; };
+        // 반경 원(아래) — 누르면 그 후보지
+        for (const auto& p : ps) {
+            const site::Rgb3 col = rankColor(p.rank);
+            mj::Value c = item("circle");
+            c.set("x", mj::Value::of(p.x)); c.set("y", mj::Value::of(p.y)); c.set("rd", mj::Value::of(p.r));
+            c.set("c", mj::Value::of(hexOf(col))); c.set("fill", mj::Value::of(hexOf(col, p.L == g_ui.sel ? 0x40 : 0x22)));
+            c.set("w", mj::Value::of(p.L == g_ui.sel ? 2.5 : 1.2));
+            c.set("id", mj::Value::of(p.L));
+            c.set("tip", mj::Value::of(std::to_string(p.rank) + "위 " + p.L + " · " + withCommas(p.score) + "점 · 반경 " + kmText(p.r)));
+            items.a.push_back(std::move(c));
+        }
+        // 지역 이름 — 넓으면 시·구, 좁으면 동. 건물 많은 곳부터, 칸(6×4)마다 하나, 핀 가까이는 뺀다
+        {
+            const bool wide = W > 25000;   // 25 km 까지는 동 이름
+            struct Lb { const site::RegionCenter* rc; };
+            std::vector<const site::RegionCenter*> in;
+            for (const auto& rc : site::kRegionCenters) {
+                const std::size_t len = std::strlen(rc.code);
+                if ((wide ? 5u : 8u) != len) continue;
+                if (rc.x < x0 + W * 0.04 || rc.x > x1 - W * 0.04 || rc.y < y0 + H * 0.06 || rc.y > y1 - H * 0.06) continue;
+                in.push_back(&rc);
+            }
+            std::sort(in.begin(), in.end(), [](const site::RegionCenter* a, const site::RegionCenter* b) { return a->n > b->n; });
+            std::set<int> used;
+            int shown = 0;
+            for (const auto* rc : in) {
+                const int cell = static_cast<int>((rc->x - x0) / W * 6) * 10 + static_cast<int>((rc->y - y0) / H * 4);
+                if (used.count(cell)) continue;
+                bool nearPin = false;
+                for (const auto& p : ps) nearPin |= std::hypot(rc->x - p.x, rc->y - p.y) < W * 0.07;
+                if (nearPin) continue;
+                used.insert(cell);
+                mj::Value t = item("text");
+                t.set("x", mj::Value::of(rc->x)); t.set("y", mj::Value::of(rc->y));
+                t.set("s", mj::Value::of(rc->name)); t.set("size", mj::Value::of(wide ? 12.0 : 11.0));
+                t.set("c", mj::Value::of("#9AA3AE")); t.set("halo", mj::Value::flag(true));
+                items.a.push_back(std::move(t));
+                if (++shown >= 16) break;
+            }
+        }
+        // 축척 막대(왼쪽 아래)
+        {
+            double len = W / 5;
+            for (double nice : {100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0, 50000.0})
+                if (nice <= W / 4) len = nice;
+            const double bx = x0 + W * 0.05, by = y0 + H * 0.08;
+            mj::Value l = item("line");
+            mj::Value pts = mj::Value::array();
+            for (double dx : {0.0, len}) {
+                mj::Value pt = mj::Value::array();
+                pt.a.push_back(mj::Value::of(bx + dx)); pt.a.push_back(mj::Value::of(by));
+                pts.a.push_back(std::move(pt));
+            }
+            l.set("pts", std::move(pts)); l.set("c", mj::Value::of("#C8CDD3")); l.set("w", mj::Value::of(2.0));
+            items.a.push_back(std::move(l));
+            mj::Value t = item("text");
+            t.set("x", mj::Value::of(bx + len / 2)); t.set("y", mj::Value::of(by + H * 0.05));
+            t.set("s", mj::Value::of(kmText(len))); t.set("size", mj::Value::of(10.0)); t.set("c", mj::Value::of("#C8CDD3"));
+            items.a.push_back(std::move(t));
+        }
+        // 핀 + 글자(맨 위) — 고른 후보지는 sel(엔진이 강조), 나중에 그려 위에
+        std::stable_sort(ps.begin(), ps.end(), [](const P& a, const P& b) { return a.L != g_ui.sel && b.L == g_ui.sel; });
+        for (const auto& p : ps) {
+            const site::Rgb3 col = rankColor(p.rank);
+            mj::Value d = item("dot");
+            d.set("x", mj::Value::of(p.x)); d.set("y", mj::Value::of(p.y)); d.set("r", mj::Value::of(7.0));
+            d.set("c", mj::Value::of(hexOf(col))); d.set("ring", mj::Value::of("#FFFFFF"));
+            d.set("id", mj::Value::of(p.L));
+            d.set("tip", mj::Value::of(std::to_string(p.rank) + "위 " + p.L + " · " + withCommas(p.score) + "점 · " + p.addr +
+                                       " — 누르면 패널, 두 번 누르면 그 건물로"));
+            if (p.L == g_ui.sel) d.set("sel", mj::Value::flag(true));
+            items.a.push_back(std::move(d));
+            mj::Value t = item("text");
+            t.set("x", mj::Value::of(p.x + W * 0.022)); t.set("y", mj::Value::of(p.y));
+            t.set("s", mj::Value::of(p.L + " " + std::to_string(p.rank) + "위")); t.set("anchor", mj::Value::of("l"));
+            t.set("size", mj::Value::of(12.0)); t.set("bold", mj::Value::flag(true)); t.set("halo", mj::Value::flag(true));
+            t.set("c", mj::Value::of(p.L == g_ui.sel ? "#FFFFFF" : "#DDE2E8"));
+            items.a.push_back(std::move(t));
+        }
+        mj::Value cv = row("canvas", {}, "mmap");
+        cv.erase("s");
+        mj::Value box = mj::Value::array();
+        for (double v : {x0, y0, x1, y1}) box.a.push_back(mj::Value::of(std::round(v)));
+        cv.set("box", std::move(box));
+        cv.set("h", mj::Value::of(230.0));
+        cv.set("bg", mj::Value::of("#1E2227"));
+        cv.set("items", std::move(items));
+        cv.set("tip", mj::Value::of("후보지 지도(가벼운 판) — 핀·원을 누르면 그 후보지, 두 번 누르면 그 건물로. 건물·도로까지 보려면 아래 '후보지 지도'"));
+        return cv;
+    }
+
     // 지도 자료 받기 진행바(12/14 사용자 "다운로드 시 시간 좀 걸리니 진행바도") — 받은 MB 를 앞에(좁아도 차는 게 보이게)
     mj::Value packsProgRow() {
         const auto p = site::packProgress();
@@ -5521,6 +5653,7 @@ namespace {
                 for (const auto& r : ranked) selOk |= cands[r.index].str("letter") == g_ui.sel;
                 if (!selOk) g_ui.sel = cands[ranked.front().index].str("letter");   // 처음엔 1위
                 syncCompare(cands, ranked);
+                if (!g_noCanvas) if (mj::Value cv = candMapRow(cands, ranked); cv.kind == mj::Value::Object) add(std::move(cv));
                 {
                     mj::Value mv = tipped(row("check", "누르면 이동", "moveOnPick"), "리스트에서 후보지를 누르면 시점도 그 건물로 — 끄면 패널만 바뀜");
                     mv.set("v", mj::Value::flag(g_ui.settings.moveOnPick));
@@ -5723,8 +5856,22 @@ namespace {
             slider("residentRate", "주민 반영 %", st.residentRate * 100, 0, 100, 0);
         }
         }   // sites
-        if (CAD_SetPluginPanelForm(g_ui.item, mj::dump(rows).c_str()) != CAD_OK)
-            std::printf("[SitePlugin] 패널을 못 그렸습니다: %s\n", lastError().c_str());
+        if (const char* dump = std::getenv("LOTCAD_SITE_PANEL_DUMP"); dump && *dump) {   // 시험 — 넘기는 줄 목록을 파일로
+            std::ofstream(std::filesystem::u8path(dump), std::ios::trunc) << mj::dump(rows, 1);
+            for (const auto& r : rows.a)
+                if (r.str("t") == "canvas") std::ofstream(std::filesystem::u8path(std::string(dump) + ".canvas.json"), std::ios::trunc) << mj::dump(r, 1);
+        }
+        CAD_Status ps = CAD_SetPluginPanelForm(g_ui.item, mj::dump(rows).c_str());
+        if (ps == CAD_E_INVALID_ARG && !g_noCanvas) {   // canvas(엔진 ⑩)를 모르는 엔진 — 그 줄 빼고 다시, 다음부터는 안 넣음
+            const auto before = rows.a.size();
+            rows.a.erase(std::remove_if(rows.a.begin(), rows.a.end(), [](const mj::Value& r) { return r.str("t") == "canvas"; }), rows.a.end());
+            if (rows.a.size() != before) {
+                g_noCanvas = true;
+                std::printf("[SitePlugin] 이 엔진은 패널 지도(canvas)를 아직 못 그려 빼고 그립니다\n");
+                ps = CAD_SetPluginPanelForm(g_ui.item, mj::dump(rows).c_str());
+            }
+        }
+        if (ps != CAD_OK) std::printf("[SitePlugin] 패널을 못 그렸습니다: %s\n", lastError().c_str());
         g_ui.drawing = false;
     }
 
@@ -5822,7 +5969,14 @@ namespace {
             const auto i = static_cast<std::size_t>(std::max(0.0, v->n));
             if (i < g_ui.candOrder.size()) what = "pick:" + g_ui.candOrder[i];
         }
-        if (what == "addr") { g_ui.addr = text; startAddress(text); }
+        if (what == "mmap" && !text.empty()) {   // 패널 지도 핀·원 — 한 번 = 패널만, 두 번 = 그 건물로
+            if (text != g_ui.sel) g_ui.ciLive.clear();
+            g_ui.sel = text;
+            g_ui.tab = "sites";
+            g_ui.confirmRm.clear();
+            if (const mj::Value* d = in.get("dbl"); d && d->b) focusCandidate(text);
+        }
+        else if (what == "addr") { g_ui.addr = text; startAddress(text); }
         else if (what == "find") startAddress(g_ui.addr);
         else if (what == "radius" && v) g_ui.radius = std::round(v->n / 50.0) * 50.0;
         else if (what == "around") startAround(g_ui.radius, true);
