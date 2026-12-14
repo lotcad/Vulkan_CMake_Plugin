@@ -58,5 +58,7 @@ std::vector<std::string> downloadFolders();                 // ~/Downloads · iC
 std::vector<ZipFound> findNewZips(const DataIndex& have, const std::vector<std::string>& extraFolders);
 // destRoot/AL_D010_<code>_<date>/ 에 푼다(…part 에 풀고 다 되면 이름을 바꾼다 — 반쯤 푼 것을 쓰지 않게)
 bool extractZip(const ZipFound& z, const std::string& destRoot, std::string* outDir, std::string* err);
+// zip 을 dir 에 그대로 푼다(dir 은 만든다)
+bool unzipInto(const std::string& zip, const std::string& dir, std::string* err);
 
 }  // namespace site

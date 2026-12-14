@@ -375,6 +375,12 @@ namespace {
     }
 }  // namespace
 
+bool unzipInto(const std::string& zip, const std::string& dir, std::string* err) {
+    std::error_code ec;
+    fs::create_directories(fs::u8path(dir), ec);
+    return runUnzip(fs::u8path(zip), fs::u8path(dir), err);
+}
+
 bool extractZip(const ZipFound& z, const std::string& destRoot, std::string* outDir, std::string* err) {
     std::error_code ec;
     const fs::path root = fs::u8path(destRoot);

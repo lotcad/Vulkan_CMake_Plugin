@@ -42,6 +42,7 @@
 
 #include "claude_ai.h"
 #include "customers.h"
+#include "data_packs.h"
 #include "bigsites.h"
 #include "interior_layout.h"
 #include "mini_json.h"
@@ -125,6 +126,7 @@ namespace {
     }
 
     std::vector<std::string> loadDirs() {
+        if (const char* only = std::getenv("LOTCAD_SITE_DATA_DIR"); only && *only) return splitDirs(only);   // 시험·이동식 — 이것만
         std::ifstream in(configPath());
         std::string all, line;
         while (std::getline(in, line)) all += line + "\n";
@@ -446,6 +448,47 @@ namespace {
                 else refreshPanel();
             };
         });
+    }
+
+    // ── 지도 자료 묶음 받기(data_packs) ────────────────────────────────────
+    // 로드 때 GitHub Releases 의 목록과 견주어 없거나 바뀐 묶음만 받아 자료 폴더(첫 폴더)에 둔다 — 따로 스레드(g_busy 아님).
+    // 사용자가 직접 넣은 자료가 있는 종류·시도는 받지 않는다. 받는 동안 패널에 진행바, 다 받으면 색인·인구를 다시 읽는다
+    bool g_packsPosted = false;
+    std::chrono::steady_clock::time_point g_packsPainted;
+    void packsTick(void*) {
+        g_packsPosted = false;
+        if (g_cancel || !site::packsRunning()) { refreshPanel(); return; }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - g_packsPainted >= std::chrono::milliseconds(400)) { g_packsPainted = now; refreshPanel(); }
+        if (CAD_Post(&packsTick, nullptr) == CAD_OK) g_packsPosted = true;
+    }
+    void packsDone(void* user) {
+        std::unique_ptr<site::PacksResult> r(static_cast<site::PacksResult*>(user));
+        if (!r->error.empty()) { std::printf("[SitePlugin] %s — 갖고 있는 자료로 합니다\n", r->error.c_str()); refreshPanel(); return; }
+        if (r->changed) {
+            dataIndex();
+            site::setPopulationFolders({});   // 같은 폴더라도 다시 읽게
+            site::setPopulationFolders(loadDirs());
+        }
+        if (r->got || r->failed) {
+            print("[자료] 지도 자료를 받았습니다: " + std::to_string(r->got) + "묶음 · " + std::to_string((r->bytes + 524288) / 1048576) + " MB" +
+                  (r->failed ? " · 못 받음 " + std::to_string(r->failed) : std::string()) + " — 있는 시도: " + g_dataSummary);
+            for (const auto& l : r->lines) print(l);
+            CAD_ShowMessage(r->failed ? "지도 자료 일부를 못 받았습니다 — 명령줄을 보세요" : "지도 자료를 다 받았습니다", 4.0);
+        }
+        std::printf("[SitePlugin] 자료 묶음: 받음 %d · 그대로 %d · 직접 넣은 자료라 건너뜀 %d · 못 받음 %d\n", r->got, r->upToDate, r->skippedOwn, r->failed);
+        refreshPanel();
+    }
+    void startDataPacks() {
+        const std::string base = site::packsBaseUrl();
+        if (base.empty() || site::packsRunning()) return;
+        const auto dirs = loadDirs();
+        site::startPacks(dirs.front(), dirs, base, [](const site::PacksResult& r) {
+            auto* p = new site::PacksResult(r);
+            if (CAD_Post(&packsDone, p) != CAD_OK) delete p;
+        });
+        g_packsPainted = std::chrono::steady_clock::now();
+        if (!g_packsPosted && CAD_Post(&packsTick, nullptr) == CAD_OK) g_packsPosted = true;
     }
 
     // 자료 파일 — 없으면 안내하고 빈 목록
@@ -2179,7 +2222,7 @@ namespace {
         }
     }
 
-    std::vector<site::ShpFile> filesAt(const std::string& sido, double x, double y);
+    std::vector<site::ShpFile> filesAt(const std::string& sido, double x, double y, double margin = 3000.0);
     void startAnalysis(bool quiet, const std::string& only, bool layoutOnly) {
         if (g_busy) { if (!quiet || layoutOnly) print("[가게] " + busyText()); return; }
         std::vector<mj::Value> cands;
@@ -2394,15 +2437,20 @@ namespace {
     static const uint32_t kBoxIdx[36] = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
                                          1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7};
 
-    // 그 시도 자료 중 (x,y) 를 담은 .shp(머리 상자로)
-    std::vector<site::ShpFile> filesAt(const std::string& sido, double x, double y) {
+    // 그 시도 자료 중 (x,y) 둘레 margin m 안에 걸치는 .shp(머리 상자로) — 받은 묶음은 시·군마다 한 파일이라
+    // 경계 가까운 후보지는 반경이 옆 시·군 파일로 넘어간다(옆 파일도 같이). 상자가 겹쳐도 반경 찾기가 거리로 다시 가린다
+    std::vector<site::ShpFile> filesAt(const std::string& sido, double x, double y, double margin) {
         const auto idx = dataIndex();
         const auto files = sido.empty() ? idx.all() : idx.forRegions({sido});
-        std::vector<site::ShpFile> out;
+        std::vector<site::ShpFile> in, near;   // 그 점을 담은 파일이 앞(열기·지도 범위는 앞 파일부터)
         double b[4];
-        for (const auto& f : files)
-            if (shpBox(f.shp, b) && x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]) out.push_back(f);
-        return out;
+        for (const auto& f : files) {
+            if (!shpBox(f.shp, b)) continue;
+            if (x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]) in.push_back(f);
+            else if (x >= b[0] - margin && x <= b[2] + margin && y >= b[1] - margin && y <= b[3] + margin) near.push_back(f);
+        }
+        in.insert(in.end(), near.begin(), near.end());
+        return in;
     }
 
     bool openAround(const site::ShpFile& f, double x, double y, double r, const char* tag) {
@@ -2900,6 +2948,7 @@ namespace {
         std::vector<site::ShpFile> files;
     };
     struct MapOut { std::vector<site::Building> near; std::string err; };
+    std::string g_mapSig, g_mapSigPending;   // 지금 지도 탭을 만든 입력 · 만드는 중인 입력(mapSignature — 같으면 다시 안 만든다)
     struct MapRoads {
         std::vector<site::Road> roads; std::string file, err;
         std::vector<site::Building> wide; std::string wideErr;   // 엔진으로 못 열 때 — 지도 범위 전체 건물(윤곽)
@@ -3107,8 +3156,10 @@ namespace {
         g_mapProg.on = false;   // 진행바는 여기서 끝(끝에 refreshPanel)
         // 앞 지도 탭은 닫고 새로(실제 건물은 열 때 범위가 정해진다 — 후보지가 바뀌면 범위도 바뀐다)
         if (const int old = findMapDoc(); old >= 0) CAD_CloseDocument(old);
+        g_mapSig.clear();
         int32_t made = -1;
         if (CAD_NewDocument(kMapTitle, &made) != CAD_OK) { print("[지도] 새 탭을 못 열었습니다: " + lastError()); return; }
+        g_mapSig = g_mapSigPending;
         g_ui.solo = false;   // 지도는 숨기지 않는다
         // 실제 건물 — 빈 새 탭에 엔진 open(중심을 1 m 로 반올림해 원점으로 둔다)
         bool real = false;
@@ -3537,6 +3588,17 @@ namespace {
         refreshPanel();
     }
 
+    std::string mapSignature(const std::vector<MapSite>& sites) {
+        char b[160];
+        std::string s = g_dataSummary;
+        for (const auto& m : sites) {
+            std::snprintf(b, sizeof b, "|%s,%d,%.1f,%.0f,%.1f,%.1f,%.0f", m.letter.c_str(), m.rank, m.score, m.target, m.cx, m.cy, m.radius);
+            s += b + m.label;
+            for (const auto& c : m.custs) { std::snprintf(b, sizeof b, ",%.0f", c.people); s += ";" + c.a1 + b; }
+        }
+        return s;
+    }
+
     void startMap() {
         if (g_busy) { print("[지도] " + busyText()); return; }
         std::vector<mj::Value> cands;
@@ -3569,6 +3631,15 @@ namespace {
             sites.push_back(std::move(m));
         }
         if (sites.empty()) { print("[지도] 자리를 아는 후보지가 없습니다(예전 목록)"); return; }
+        // 바뀐 것이 없으면 다시 만들지 않고 만든 지도 탭으로(12/14 사용자 "변경된거 없음 탭변경함 되지 않나요") —
+        // 후보지 자리·반경·순위·점수·고객과 있는 자료(시도)가 같으면 같은 지도
+        g_mapSigPending = mapSignature(sites);
+        if (const int doc = findMapDoc(); doc >= 0 && g_mapSigPending == g_mapSig) {
+            if (CAD_GetActiveDocument() == doc) print("[지도] 바뀐 후보지가 없어 지금 지도 그대로입니다");
+            else if (CAD_ActivateDocument(doc) == CAD_OK) print("[지도] 바뀐 후보지가 없어 만들어 둔 지도 탭으로 갑니다");
+            refreshPanel();
+            return;
+        }
         // 실제 건물을 열 범위 — 모든 후보지가 같은 파일 안 · 원들을 담는 원이 3 km 이하일 때
         MapArea area;
         {
@@ -3636,7 +3707,7 @@ namespace {
         });
     }
 
-    // 지도에서 핀을 눌렀을 때 — 선택 바뀜 알림 안에서 탭을 열지 않고 다음 틱에
+    // 지도에서 핀을 더블클릭했을 때 — 알림 안에서 탭을 열지 않고 다음 틱에
     std::string g_mapGo;
     void mapGoPost(void*) {
         const std::string L = g_mapGo;
@@ -3889,6 +3960,20 @@ namespace {
     void onObjectDoubleClick(int, uint32_t id, void*) {
         std::string data;
         mj::Value t;
+        // 후보지 지도의 핀·반경 원·이름 — 더블클릭하면 그 후보지 건물 탭으로(한 번 누름은 패널만, selectCandidateFromScene)
+        if (tagOf(id, "map", data) && mj::parse(data, t) && !t.str("letter").empty()) {
+            const std::string L = t.str("letter");
+            if (L != g_ui.sel) g_ui.ciLive.clear();
+            g_ui.sel = L;
+            g_ui.tab = "sites";
+            g_ui.confirmRm.clear();
+            if (g_mapGo.empty()) {
+                g_mapGo = L;
+                if (CAD_Post(&mapGoPost, nullptr) != CAD_OK) g_mapGo.clear();
+            }
+            refreshPanel();
+            return;
+        }
         if (!tagOf(id, "interior", data) || !mj::parse(data, t) || t.str("a1").empty()) return;
         const int floor = static_cast<int>(t.num("floor"));
         if (floor > 0) outlineEdit(t.str("a1"), floor, false);
@@ -4030,6 +4115,20 @@ namespace {
         mj::Value pr = row("progress", "지도 만드는 중 " + std::to_string(st + 1) + "/" + std::to_string(g_mapProg.total) + " · " + std::to_string(secs) + "초 — " +
                                            mapProgWhat());
         pr.set("v", mj::Value::of((st + 0.5) / g_mapProg.total));
+        return pr;
+    }
+
+    // 지도 자료 받기 진행바(12/14 사용자 "다운로드 시 시간 좀 걸리니 진행바도") — 받은 MB 를 앞에(좁아도 차는 게 보이게)
+    mj::Value packsProgRow() {
+        const auto p = site::packProgress();
+        auto mb = [](int64_t b) { return std::to_string((b + 524288) / 1048576); };
+        const int64_t now = p.doneBytes + std::min(p.got, p.size);
+        std::string s = "지도 자료 받는 중 " + std::to_string(p.index) + "/" + std::to_string(p.total) + " · " + mb(now) + "/" + mb(p.allBytes) +
+                        " MB — " + p.name + (p.stage == "받는 중" || p.stage.empty() ? "" : " " + p.stage);
+        mj::Value pr = row("progress", s);
+        pr.set("v", mj::Value::of(p.allBytes > 0 ? std::clamp(static_cast<double>(now) / static_cast<double>(p.allBytes), 0.0, 1.0) : -1.0));
+        pr.set("tip", mj::Value::of("건물·가게·도로·인구 자료를 GitHub 에서 받아 자료 폴더(" + loadDirs().front() +
+                                    ")에 둡니다. 받는 동안에도 다른 일을 할 수 있고, 다 받으면 바로 씁니다."));
         return pr;
     }
 
@@ -5280,6 +5379,7 @@ namespace {
         auto add = [&](mj::Value v) { rows.a.push_back(std::move(v)); };
         add(textRow("주소 → 주변 고객 → 후보지 → 층 배치", "accent"));
         if (!g_status.empty()) add(textRow(g_status, busy ? "warn" : "muted"));
+        if (site::packsRunning() && site::packProgress().total > 0) add(packsProgRow());   // 지도 자료 받는 중 — 어느 탭에서든
         EditTab editT;
         const bool editing = activeEditTab(editT);   // 인테리어 편집 탭 — 그 탭 줄만
         if (editing) addEditPanel(rows, editT);
@@ -5301,7 +5401,11 @@ namespace {
 
         if (!editing && g_ui.tab == "find") {
         add(textRow("① 주소 + 층 (예: 역삼동 737 3층, 해운대구 우동 1234 2/15층 카페)"));
-        add(textRow("자료: " + (g_importing ? std::string("새 지역 푸는 중…") : g_dataSummary), g_importing ? "warn" : "muted"));
+        {
+            const bool dl = site::packsRunning() && site::packProgress().total > 0;
+            add(textRow("자료: " + (g_importing ? std::string("새 지역 푸는 중…") : g_dataSummary + (dl ? " (받는 중…)" : "")),
+                        g_importing || dl ? "warn" : "muted"));
+        }
         add(fieldRow("addr", "주소 (Enter = 찾기)", g_ui.addr));
         add(buttonRow("find", "찾기", !busy && !g_ui.addr.empty()));
         add(row("sep"));
@@ -5470,7 +5574,7 @@ namespace {
                         add(std::move(ck));
                     }
                 }
-                add(tipped(buttonRow("map", g_mapProg.on ? "후보지 지도 만드는 중…" : "후보지 지도", !busy), "모든 후보지·도로를 한 탭에 — 핀을 누르면 그 후보지"));
+                add(tipped(buttonRow("map", g_mapProg.on ? "후보지 지도 만드는 중…" : "후보지 지도", !busy), "모든 후보지·도로를 한 탭에 — 핀을 누르면 패널이 그 후보지, 더블클릭하면 그 건물로. 바뀐 후보지가 없으면 다시 안 만들고 지도 탭으로"));
                 if (g_mapProg.on) add(mapProgRow());
                 {   // 지도 투명도 — 100% = 지도 그대로, 낮추면(20~30%) 현황판처럼 후보지·고객 건물이 도드라짐
                     mj::Value sl = tipped(row("slider", "지도 투명도", "mapAlpha"), "후보지 지도 탭의 둘레 건물·도로 — 1 = 그대로, 낮추면 비쳐서 후보지·고객 건물만 도드라짐 (놓으면 바뀜)");
@@ -5660,10 +5764,7 @@ namespace {
                 g_ui.sel = L;
                 g_ui.tab = "sites";
                 g_ui.confirmRm.clear();
-                if (g_ui.settings.moveOnPick && g_mapGo.empty()) {
-                    g_mapGo = L;
-                    if (CAD_Post(&mapGoPost, nullptr) != CAD_OK) g_mapGo.clear();
-                }
+                // 한 번 누름은 패널만 — 그 건물로 가는 것은 더블클릭(onObjectDoubleClick · 12/14 사용자 "너무 바로 이동해버림")
                 return;
             }
         }
@@ -6055,7 +6156,10 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     {   // 다운로드 폴더에 새 지역 zip 이 있으면 바로 푼다
         const auto idx = dataIndex();
         auto zips = site::findNewZips(idx, loadDirs());
-        if (!zips.empty()) startImport(std::move(zips), nullptr);
+        // 없는 지도 자료는 GitHub 에서(진행바는 패널) — 다운로드 폴더 zip 을 다 푼 뒤에(푼 것은 직접 넣은 자료라 그 시도 묶음은 안 받는다.
+        // 같이 돌면 같은 날짜 폴더에 원본과 시·군 묶음이 겹쳐 건물을 두 번 센다)
+        if (!zips.empty()) startImport(std::move(zips), [] { startDataPacks(); refreshPanel(); });
+        else startDataPacks();
     }
     refreshPanel();
 
@@ -6069,6 +6173,7 @@ LOT_PLUGIN_ABI_EXPORT void CAD_PluginUnload(void) {
     g_ui.cut = false;
     cutOff();            // 위층 잘라 보기로 건 단면도 풀고 나간다
     g_cancel = true;
+    site::stopPacks();   // 받는 중이면 curl 을 끊고 기다린다
     if (g_worker.joinable()) g_worker.join();
     g_choices.clear();
     std::printf("[SitePlugin] 언로드됨\n");
