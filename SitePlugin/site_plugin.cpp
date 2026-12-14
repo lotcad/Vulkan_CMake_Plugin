@@ -4335,6 +4335,32 @@ namespace {
         // 지역 이름 — 넓으면 시·구, 좁으면 동. 건물 많은 곳부터, 칸(6×4)마다 하나, 핀 가까이는 뺀다
         {
             const bool wide = W > 25000;   // 25 km 까지는 동 이름
+            // 글 상자(자료 m) — 칸 높이 230 px 에 상자 높이를 맞춘다고 보고 글 폭을 어림(한글 = 글 크기, 빈칸·숫자 = 0.55)
+            const double pxPerM = 230.0 / H;
+            struct Bx { double x0, y0, x1, y1; };
+            std::vector<Bx> taken;
+            auto textBox = [&](double x, double y, const std::string& str, double size, char anchor = 'c') {
+                double wpx = 0;
+                for (std::size_t i = 0; i < str.size();) {
+                    const unsigned char c = static_cast<unsigned char>(str[i]);
+                    const std::size_t n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+                    wpx += n >= 3 ? size : size * 0.55;
+                    i += n;
+                }
+                const double w = (wpx + 6) / pxPerM, h = (size + 4) / pxPerM;
+                const double left = anchor == 'l' ? x : x - w / 2;
+                return Bx{left, y - h / 2, left + w, y + h / 2};
+            };
+            auto hits = [&](const Bx& b) {
+                for (const Bx& t : taken)
+                    if (b.x0 < t.x1 && t.x0 < b.x1 && b.y0 < t.y1 && t.y0 < b.y1) return true;
+                return false;
+            };
+            for (const auto& p : ps) {   // 핀 + 오른쪽 "A 1위"
+                const double rr = 13 / pxPerM;
+                taken.push_back({p.x - rr, p.y - rr, p.x + rr, p.y + rr});
+                taken.push_back(textBox(p.x + W * 0.022, p.y, p.L + " " + std::to_string(p.rank) + "위", 12, 'l'));
+            }
             struct Lb { const site::RegionCenter* rc; };
             std::vector<const site::RegionCenter*> in;
             for (const auto& rc : site::kRegionCenters) {
@@ -4344,14 +4370,57 @@ namespace {
                 in.push_back(&rc);
             }
             std::sort(in.begin(), in.end(), [](const site::RegionCenter* a, const site::RegionCenter* b) { return a->n > b->n; });
+            // 시 이름(동 이름일 때) — 보이는 동들을 시·구(코드 앞 5자리)로 묶어, 그 동들 가운데(건물 수 무게)에 크게
+            // (12/15 사용자 "시명이라도 기재" — 경계선 자료는 안 받기로)
+            std::vector<std::pair<double, double>> cityAt;
+            if (!wide) {
+                struct Acc { double sx = 0, sy = 0, n = 0; };
+                std::map<std::string, Acc> acc;
+                for (const auto* rc : in) {
+                    Acc& a = acc[std::string(rc->code, 5)];
+                    a.sx += rc->x * rc->n; a.sy += rc->y * rc->n; a.n += rc->n;
+                }
+                std::map<std::string, const char*> nameOf;
+                for (const auto& rc : site::kRegionCenters)
+                    if (std::strlen(rc.code) == 5 && acc.count(rc.code)) nameOf[rc.code] = rc.name;
+                std::vector<std::pair<double, std::string>> order;
+                for (const auto& [code, a] : acc) if (a.n > 0 && nameOf.count(code)) order.push_back({a.n, code});
+                std::sort(order.rbegin(), order.rend());
+                for (const auto& [n, code] : order) {
+                    const Acc& a = acc[code];
+                    double cx = a.sx / a.n, cy = a.sy / a.n;
+                    cx = std::clamp(cx, x0 + W * 0.12, x1 - W * 0.12);
+                    cy = std::clamp(cy, y0 + H * 0.10, y1 - H * 0.10);
+                    // 핀·다른 시 이름과 겹치면 조금 위아래로 옮겨 보고, 그래도 겹치면 뺀다
+                    bool ok = false;
+                    for (double dy : {0.0, -0.09, 0.09, -0.18, 0.18}) {
+                        const double ty = cy + dy * H;
+                        if (ty < y0 + H * 0.08 || ty > y1 - H * 0.08) continue;
+                        const Bx b = textBox(cx, ty, nameOf[code], 15);
+                        if (hits(b)) continue;
+                        taken.push_back(b);
+                        cy = ty;
+                        ok = true;
+                        break;
+                    }
+                    if (!ok) continue;
+                    cityAt.push_back({cx, cy});
+                    mj::Value t = item("text");
+                    t.set("x", mj::Value::of(cx)); t.set("y", mj::Value::of(cy));
+                    t.set("s", mj::Value::of(nameOf[code])); t.set("size", mj::Value::of(15.0)); t.set("bold", mj::Value::flag(true));
+                    t.set("c", mj::Value::of("#C9D3DE")); t.set("halo", mj::Value::flag(true));
+                    items.a.push_back(std::move(t));
+                    if (cityAt.size() >= 4) break;
+                }
+            }
             std::set<int> used;
             int shown = 0;
             for (const auto* rc : in) {
                 const int cell = static_cast<int>((rc->x - x0) / W * 6) * 10 + static_cast<int>((rc->y - y0) / H * 4);
                 if (used.count(cell)) continue;
-                bool nearPin = false;
-                for (const auto& p : ps) nearPin |= std::hypot(rc->x - p.x, rc->y - p.y) < W * 0.07;
-                if (nearPin) continue;
+                const Bx b = textBox(rc->x, rc->y, rc->name, wide ? 12.0 : 11.0);
+                if (hits(b)) continue;   // 핀·시 이름·다른 동 이름과 겹침
+                taken.push_back(b);
                 used.insert(cell);
                 mj::Value t = item("text");
                 t.set("x", mj::Value::of(rc->x)); t.set("y", mj::Value::of(rc->y));
