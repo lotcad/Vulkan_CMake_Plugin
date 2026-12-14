@@ -1,6 +1,8 @@
 // 반경 안 건물 → 고객 후보. 설명은 customers.h
 #include "customers.h"
 
+#include "bigsites.h"
+
 #include "bigcorp.h"
 
 #include <algorithm>
@@ -156,6 +158,13 @@ CustomerScan scanCustomers(const std::vector<Building>& all, const std::vector<s
             // 단지 안 동 이름("나팔꽃동(41)"·"기숙사(A동)")은 단지를 대표하지 못해 주소로 부른다
             c.name = lastWord(nearest->dong) + " " + jibunOf(*nearest) + " " + useWord + " 단지" +
                      (s.bs.size() > 1 ? " " + std::to_string(s.bs.size()) + "동" : std::string());
+            // 알려진 대기업 사업장(bigsites.h — 삼성 화성·기흥, SK하이닉스 이천 …)이면 그 회사로. 같은 사업장의 여러 필지는 아래에서 한 곳으로 합친다
+            if (const BigSite* big = bigSiteOfPnu(pnu)) {
+                c.kind = "대기업";
+                c.group = big->group;
+                c.name = big->name;
+                if (corpNames.insert(c.name).second) corps[c.group] += 1;
+            }
             c.usage = use;
             c.where = nearest->dong + " " + jibunOf(*nearest);
             c.a1 = nearest->a1;

@@ -42,6 +42,7 @@
 
 #include "claude_ai.h"
 #include "customers.h"
+#include "bigsites.h"
 #include "interior_layout.h"
 #include "mini_json.h"
 #include "regions.h"
@@ -3326,6 +3327,49 @@ namespace {
             if (CAD_CreatePolyline(seg, 2, false, nullptr, &id) == CAD_OK) finish(id, {0.45, 0.45, 0.50}, b.letter);
             text((a.cx + b.cx) / 2, (a.cy + b.cy) / 2, 3, a.letter + "–" + b.letter + " " + kmText(d), txt * 0.55, {0.80, 0.80, 0.86}, b.letter);
         }
+        // 대기업 사업장(bigsites.h — 삼성 화성·기흥·평택, SK하이닉스 이천·용인 …) — 지도 안이면 그 자리에 원 + 이름,
+        // 밖이면(40 km 안) 지도 가장자리에 방향 화살표 + 이름 · 후보지마다 거리. 흐려지지 않는다(bg 아님)
+        {
+            const site::Rgb3 corpCol{0.82, 0.52, 1.00};
+            const double edge = std::max(area.r, 1.0);
+            for (const auto& [bs, dc] : site::bigSitesNear(area.cx, area.cy, edge + 40000.0)) {
+                std::string dist;
+                for (const auto& m : sites) dist += (dist.empty() ? "" : " · ") + m.letter + " " + kmText(std::hypot(bs->x - m.cx, bs->y - m.cy));
+                const std::string note = std::string(bs->status) == "운영" ? std::string() : std::string(" (") + bs->status + ")";
+                const std::string tail = dist + (bs->approx ? " · 자리 대략" : "");
+                uint32_t id = 0;
+                if (dc + bs->r * 0.3 <= edge) {
+                    if (CAD_CreateCircle(P(bs->x, bs->y, 1.5), bs->r * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) finish(id, corpCol, "");
+                    text(bs->x - bs->r * 0.7, bs->y + bs->r + txt * 1.3, 0, std::string(bs->name) + note, txt * 1.0, corpCol, "");
+                    text(bs->x - bs->r * 0.7, bs->y + bs->r + txt * 0.3, 0, tail, txt * 0.65, corpCol, "");
+                    continue;
+                }
+                const double ux = (bs->x - area.cx) / dc, uy = (bs->y - area.cy) / dc;
+                const double ex = area.cx + ux * edge, ey = area.cy + uy * edge, a = txt * 1.6;
+                CAD_GeVec3 shaft[2] = {P(ex - ux * a * 2, ey - uy * a * 2, 1.5), P(ex, ey, 1.5)};
+                CAD_GeVec3 head[3] = {P(ex - ux * a - uy * a * 0.5, ey - uy * a + ux * a * 0.5, 1.5), P(ex, ey, 1.5),
+                                      P(ex - ux * a + uy * a * 0.5, ey - uy * a - ux * a * 0.5, 1.5)};
+                if (CAD_CreatePolyline(shaft, 2, false, nullptr, &id) == CAD_OK) finish(id, corpCol, "");
+                if (CAD_CreatePolyline(head, 3, false, nullptr, &id) == CAD_OK) finish(id, corpCol, "");
+                // 글은 화살 끝 바깥 — 왼쪽으로 가는 화살이면 글 폭만큼 왼쪽에서 시작(글은 왼쪽 맞춤)
+                const std::string line1 = std::string(bs->name) + note + " · " + kmText(dc - edge) + " 밖";
+                auto widthOf = [](const std::string& t, double h) {
+                    double w = 0;
+                    for (std::size_t k = 0; k < t.size();) {
+                        const unsigned char ch = static_cast<unsigned char>(t[k]);
+                        const std::size_t n = ch < 0x80 ? 1 : ch < 0xE0 ? 2 : ch < 0xF0 ? 3 : 4;
+                        w += n >= 3 ? h * 0.95 : h * 0.55;
+                        k += n;
+                    }
+                    return w;
+                };
+                const double h1 = txt * 0.85, h2 = txt * 0.6, gap = txt * 0.6;
+                const double w = std::max(widthOf(line1, h1), widthOf(tail, h2));
+                const double tx = ux >= 0 ? ex + ux * gap : ex + ux * gap - w, ty = ey + uy * gap;
+                text(tx, ty + h2 * 0.4, 0, line1, h1, corpCol, "");
+                text(tx, ty - h1 * 1.1, 0, tail, h2, corpCol, "");
+            }
+        }
         // 축척 막대 + 제목(왼쪽 아래 · 위)
         {
             const double bar = span > 8000 ? 5000 : span > 3000 ? 1000 : 500;
@@ -3911,6 +3955,19 @@ namespace {
     }
 
     // 순위 단추용 짧은 주소 — 앞의 시·도 · 시·군·구 낱말을 뺀다("경기도 화성시 동탄구 능동 1080-2 · 1/3층" → "능동 1080-2 · 1/3층")
+    // 후보지에서 가까운 대기업 사업장(bigsites.h) n곳 — "삼성전자 화성캠퍼스 1.0 km · SK하이닉스 용인 클러스터(건설 중) 9.8 km"
+    std::string nearBigSitesText(const mj::Value& c, std::size_t n) {
+        const auto& ce = c.arr("centre");
+        if (ce.size() < 2) return {};
+        std::string out;
+        std::size_t k = 0;
+        for (const auto& [bs, d] : site::bigSitesNear(ce[0].n, ce[1].n, 30000.0)) {
+            if (k++ >= n) break;
+            out += (out.empty() ? "" : " · ") + std::string(bs->name) +
+                   (std::string(bs->status) == "운영" ? std::string() : std::string("(") + bs->status + ")") + " " + kmText(d);
+        }
+        return out;
+    }
     std::string shortAddress(const mj::Value& c) {
         const std::string full = site::addressWithFloor(c);
         const std::size_t cut = full.find(" · ");
@@ -5356,6 +5413,10 @@ namespace {
                         add(textRow("반경 " + withCommas(c.num("radius")) + " m · 건물 " + withCommas(c.num("buildings")) + "동 · 업무시설 " +
                                         withCommas(c.num("officeArea")) + " m²" + (corps.empty() ? std::string() : " · 대기업 " + corps),
                                     "muted"));
+                        const std::string near = nearBigSitesText(c, 3);
+                        if (!near.empty())
+                            add(tipped(textRow("가까운 대기업 사업장: " + near, "muted"),
+                                       "삼성·SK하이닉스·현대차·LG 의 큰 사업장(건설 중 포함) — 가운데까지 직선 거리. 반경 안이면 고객(대기업)으로도 셈"));
                     }
                     // 층 — 단추(6개씩 한 줄), 층이 많으면 칸
                     const int floors = static_cast<int>(c.num("floors"));

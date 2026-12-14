@@ -2,6 +2,7 @@
 
 #include "pdf_doc.h"
 #include "interior_layout.h"
+#include "bigsites.h"
 
 #include <algorithm>
 #include <cmath>
@@ -669,6 +670,21 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
             w.y += 2;
             w.para(n ? "주변 대기업 " + std::to_string(n) + "곳 (건물 이름 기준): " + corps : std::string("주변 대기업: 건물 이름으로는 없음"), 9,
                    n ? kAccent : kSub);
+        }
+        if (const auto& ce = c.arr("centre"); ce.size() >= 2) {   // 큰 대기업 사업장(bigsites.h) — 반경 밖이어도 거리로
+            std::string near;
+            std::size_t k = 0;
+            for (const auto& [bs, d] : bigSitesNear(ce[0].n, ce[1].n, 30000.0)) {
+                if (k++ >= 3) break;
+                char km[32];
+                std::snprintf(km, sizeof km, "%.1f km", d / 1000.0);
+                near += (near.empty() ? "" : " · ") + std::string(bs->name) +
+                        (std::string(bs->status) == "운영" ? std::string() : std::string("(") + bs->status + ")") + " " + km;
+            }
+            if (!near.empty()) {
+                w.y += 2;
+                w.para("가까운 대기업 사업장(가운데까지 직선): " + near, 9, kSub);
+            }
         }
 
         if (!c.arr("uses").empty()) {
