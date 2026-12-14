@@ -5234,7 +5234,7 @@ namespace {
                     // 열 — 머리줄(열 제목) + 줄마다 칸. 엔진이 cols·cells 를 그리기 전엔 rows(한 줄 글)를 그대로 쓴다
                     mj::Value cols = mj::Value::array(), cells = mj::Value::array();
                     for (const auto& [name, w, al] : std::vector<std::tuple<const char*, double, const char*>>{
-                             {"순위", 0.12, "left"}, {"후보지", 0.12, "center"}, {"점수", 0.12, "right"}, {"주소", 0.44, "left"}, {"층", 0.20, "left"}}) {
+                             {"순위", 0.12, "left"}, {"후보지", 0.12, "left"}, {"점수", 0.12, "left"}, {"주소", 0.44, "left"}, {"층", 0.20, "left"}}) {   // 12/14 사용자 "정렬 왼쪽으로"
                         mj::Value col = mj::Value::object();
                         col.set("s", mj::Value::of(name));
                         col.set("w", mj::Value::of(w));
@@ -5262,6 +5262,8 @@ namespace {
                     ls.set("cols", std::move(cols));
                     ls.set("cells", std::move(cells));
                     ls.set("sel", mj::Value::of(static_cast<double>(selAt)));
+                    ls.set("align", mj::Value::of("left"));   // 줄 글 왼쪽 정렬(엔진이 모르는 동안은 가운데 그대로)
+                    ls.set("head", mj::Value::flag(true));     // 머리줄(열 제목) 보이기
                     add(std::move(ls));
                     bool first = true;
                     for (const auto& L : g_ui.candOrder) {
