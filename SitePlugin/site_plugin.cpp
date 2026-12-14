@@ -3494,18 +3494,23 @@ namespace {
                 CAD_SetPluginTag(oid, kOwner, "map", mj::dump(t).c_str());
             };
             if (CAD_CreateCircle(P(m.cx, m.cy, 1.0), m.radius * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) { finish(id, col, m.letter); kindTag(id, "ring"); frame.push_back(id); }
-            // 핀은 후보지 건물 한가운데 서므로 반투명 — 꽉 차면 그 건물을 가린다(12/14 사용자 "핀 투명했음 · 대상 건물이 안보임")
-            if (CAD_CreateCylinder(P(m.cx, m.cy, 0), pinR * 1000.0, pinH * 1000.0, nullptr, &id) == CAD_OK) {
+            // 핀 = 땅에서 올라가는 가는 바늘(선, 누름 대상 아님) + 높이 뜬 머리(구, 누르면 그 후보지). 굵은 원기둥은 반투명이어도
+            // 후보지 건물을 덮어 전체 지도에서 건물이 안 보였다(12/14 "핀 투명했음" · 12/15 "전체지도로도 보게 하고 싶은데 핀때문에 건물이 안보여서요")
+            {
+                CAD_GeVec3 needle[2] = {P(m.cx, m.cy, 0), P(m.cx, m.cy, pinH)};
+                if (CAD_CreatePolyline(needle, 2, false, nullptr, &id) == CAD_OK) { finish(id, col, m.letter, false, true); frame.push_back(id); }
+            }
+            if (CAD_CreateSphere(P(m.cx, m.cy, pinH), pinR * 1.6 * 1000.0, nullptr, &id) == CAD_OK) {
                 finish(id, col, m.letter);
-                CAD_SetObjectOpacity(id, 0.35);
+                CAD_SetObjectOpacity(id, 0.8);
                 kindTag(id, "pin");
                 frame.push_back(id);
             }
-            // 이름표는 원 오른쪽 바깥(건물과 안 겹치게) + 핀 옆에 글자 하나
+            // 이름표는 원 오른쪽 바깥(건물과 안 겹치게) + 핀 머리 옆에 글자 하나
             text(m.cx + m.radius + txt * 0.4, m.cy + txt * 0.1, 0, std::to_string(m.rank) + "위 " + m.letter + " · " + withCommas(m.score) + "점", txt * 1.6, col, m.letter);
             text(m.cx + m.radius + txt * 0.4, m.cy - txt * 0.9, 0, m.label + " · 표적 " + withCommas(m.target) + "명 · 반경 " + kmText(m.radius), txt * 0.6,
                  {0.85, 0.85, 0.90}, m.letter);
-            text(m.cx + pinR * 1.5, m.cy + pinR, pinH, m.letter, txt, col, m.letter);
+            text(m.cx + pinR * 2.2, m.cy + pinR, pinH, m.letter, txt, col, m.letter);
             if (!outs[i].err.empty()) print("  " + m.letter + ": 둘레 건물을 못 읽음 — " + outs[i].err);
         }
         // 1위에서 다른 곳까지
