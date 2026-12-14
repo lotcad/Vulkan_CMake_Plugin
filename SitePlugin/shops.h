@@ -26,6 +26,14 @@ std::vector<ShopFile> shopFilesFor(const std::vector<ShopFile>& all, const std::
 struct CompetitorClass { std::string label, cls; };
 std::vector<CompetitorClass> competitorClasses(const InteriorProgram& prog);
 
+// ── 업종(상권업종 소분류 247가지 — shop_classes.h) ────────────────────────
+// 12/14 사용자 "다른 업종의 가게를 하려고 할 때 어떻게 인지" — 낱말 → 소분류. 치킨집 → 치킨, 국밥 → 국/탕/찌개류, 학원 → 학원 여럿 …
+struct IndustryMatch { std::string cls, big; int n = 0; bool sure = false; };   // sure = 이름 그대로·흔한 말 표(하나로 정해도 됨)
+std::vector<IndustryMatch> matchIndustry(const std::string& word);   // 맞는 차례(확실한 것 먼저, 그다음 가게 많은 차례)
+std::string guessIndustry(const std::string& conceptText);           // 컨셉 글에서 확실히 맞는 첫 소분류, 없으면 ""
+bool isShopClass(const std::string& cls);
+std::string shopClassBig(const std::string& cls);                    // 대분류("음식"), 모르면 ""
+
 struct Competitor { std::string cls, name, floor, where; double dist = 0; };
 struct Competition {
     bool ok = false;

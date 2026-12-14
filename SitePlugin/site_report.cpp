@@ -83,6 +83,7 @@ Settings loadSettings() {
     s.joinRate = std::clamp(v.num("joinRate", s.joinRate), 0.0, 1.0);
     s.residentRate = std::clamp(v.num("residentRate", s.residentRate), 0.0, 1.0);
     if (v.get("concept") && !v.str("concept").empty()) s.concept = v.str("concept");
+    s.industry = v.str("industry");
     if (const mj::Value* u = v.get("useClaude"); u && u->kind == mj::Value::Bool) s.useClaude = u->b;
     if (const mj::Value* u = v.get("moveOnPick"); u && u->kind == mj::Value::Bool) s.moveOnPick = u->b;
     s.audience.sex = std::clamp(static_cast<int>(v.num("audienceSex", s.audience.sex)), 0, 2);
@@ -103,6 +104,7 @@ bool saveSettings(const Settings& s, std::string* err) {
     v.set("joinRate", mj::Value::of(s.joinRate));
     v.set("residentRate", mj::Value::of(s.residentRate));
     v.set("concept", mj::Value::of(s.concept));
+    v.set("industry", mj::Value::of(s.industry));
     v.set("useClaude", mj::Value::flag(s.useClaude));
     v.set("moveOnPick", mj::Value::flag(s.moveOnPick));
     v.set("audienceSex", mj::Value::of(static_cast<double>(s.audience.sex)));
@@ -571,6 +573,14 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         for (const auto& c : cands) if (const mj::Value* comp = c.get("competition")) month = std::max(month, comp->str("month"));
         w.y += 6;
         w.para("할 가게: " + st.concept, 11, kInk);
+        {   // 경쟁으로 센 업종(분석 때 남긴 것 — 후보지 competition 의 labels 열쇠 = 소분류)
+            std::string ind;
+            for (const auto& c : cands)
+                if (const mj::Value* comp = c.get("competition"))
+                    if (const mj::Value* lb = comp->get("labels"))
+                        for (const auto& kv : lb->o) if (ind.find(kv.first) == std::string::npos) ind += (ind.empty() ? "" : " · ") + kv.first;
+            if (!ind.empty()) w.para("경쟁으로 센 업종: " + ind + " (상가정보 소분류)", 9.5, kInk);
+        }
         w.para("고객: " + st.audience.text() + (populationReady() ? " (주민등록 인구 " + populationMonth() + " — 후보지 시·군·구의 20~64세 중 이 몫)" : " (인구 자료 없음 — 구분별 가정값)"), 9.5, kInk);
         if (!month.empty()) w.para("경쟁 가게 자료: 소상공인시장진흥공단 상가(상권)정보 " + month.substr(0, 4) + "년 " + month.substr(4) + "월", 8.5, kSub);
     }

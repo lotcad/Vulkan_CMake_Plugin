@@ -28,6 +28,7 @@ struct Settings {
     double joinRate = 0.02;                          // 가입률(가정)
     double residentRate = 1.0;                       // 주민 표적을 얼마나 셀까(0~1, 1 = 반경 안 고른 성·연령 주민 모두) — 12/14 사용자 "주민도"
     std::string concept = "필라테스인데 방 2개를 만들어 피부관리 기기를 두고, 쉬는 공간도 같이";   // 할 가게 — 모든 후보지에 같이
+    std::string industry;    // 경쟁으로 셀 업종(상권업종 소분류, shop_classes.h) — "" = 컨셉 글에서 알아봄(12/14 사용자 "다른 업종")
     bool useClaude = true;
     bool moveOnPick = true;  // 패널 ⑤ 에서 후보지 이름을 누르면 시점도 그 건물로(끄면 패널만 바뀜)   // 가게 글을 Claude 로 읽기(키가 있을 때) — 끄면 낱말 표만
     Audience audience;   // 고객 성별·연령대(기본 여성 25~49세) — 주민등록 인구가 있으면 표적 비율을 그 시·군·구 자료로

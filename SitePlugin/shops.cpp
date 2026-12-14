@@ -1,6 +1,7 @@
 #include "shops.h"
 
 #include "regions.h"
+#include "shop_classes.h"
 
 #include <algorithm>
 #include <cctype>
@@ -143,6 +144,156 @@ std::vector<CompetitorClass> competitorClasses(const InteriorProgram& prog) {
                 if (w == x && std::none_of(out.begin(), out.end(), [&](const CompetitorClass& o) { return o.cls == cc.cls; })) out.push_back(cc);
             }
     return out;
+}
+
+// ── 업종 ───────────────────────────────────────────────────────────────────
+namespace {
+    // 흔한 말 → 소분류(이름에 그 말이 없는 것만 — 이름에 있으면 아래 부분 맞춤으로 잡힌다)
+    const std::vector<std::pair<std::vector<const char*>, const char*>>& industryWords() {
+        static const std::vector<std::pair<std::vector<const char*>, const char*>> t = {
+            {{"국밥", "순대국", "해장국", "감자탕", "찌개", "설렁탕", "곰탕", "삼계탕"}, "국/탕/찌개류"},
+            {{"고깃집", "삼겹살", "갈비", "목살", "돼지갈비"}, "돼지고기 구이/찜"},
+            {{"한우", "소고기", "소갈비", "등심"}, "소고기 구이/찜"},
+            {{"술집", "이자카야", "포차", "포장마차", "주점", "와인바", "바"}, "요리 주점"},
+            {{"호프", "맥주", "펍"}, "생맥주 전문"},
+            {{"분식", "김밥", "떡볶이", "만두"}, "김밥/만두/분식"},
+            {{"빵집", "베이커리", "제과", "도넛"}, "빵/도넛"},
+            {{"초밥", "스시", "오마카세", "회"}, "일식 회/초밥"},
+            {{"짜장", "짬뽕", "중식", "중화요리"}, "중국집"},
+            {{"돈가스", "돈까스", "카레", "덮밥"}, "일식 카레/돈가스/덮밥"},
+            {{"라멘", "우동", "소바"}, "일식 면 요리"},
+            {{"쌀국수", "베트남"}, "베트남식 전문"},
+            {{"햄버거", "수제버거"}, "버거"},
+            {{"샐러드", "샌드위치", "토스트", "포케"}, "토스트/샌드위치/샐러드"},
+            {{"마라탕", "훠궈", "마라"}, "마라탕/훠궈"},
+            {{"족발", "보쌈"}, "족발/보쌈"},
+            {{"곱창", "막창", "대창"}, "곱창 전골/구이"},
+            {{"닭갈비", "오리", "찜닭"}, "닭/오리고기 구이/찜"},
+            {{"칼국수", "국수", "잔치국수"}, "국수/칼국수"},
+            {{"냉면", "밀면"}, "냉면/밀면"},
+            {{"파스타", "스테이크", "이탈리안"}, "파스타/스테이크"},
+            {{"한식", "한정식", "백반", "식당", "밥집"}, "백반/한정식"},
+            {{"커피", "디저트", "카페"}, "카페"},
+            {{"빙수", "아이스크림", "젤라또"}, "아이스크림/빙수"},
+            {{"떡집", "떡"}, "떡/한과"},
+            {{"헬스", "피트니스", "GYM", "PT샵", "트레이닝"}, "헬스장"},
+            {{"필라테스", "요가"}, "요가/필라테스 학원"},
+            {{"네일"}, "네일숍"},
+            {{"미용", "헤어", "살롱"}, "미용실"},
+            {{"피부관리", "에스테틱", "피부"}, "피부 관리실"},
+            {{"마사지", "스파", "안마"}, "마사지/안마"},
+            {{"다이어트", "체형"}, "체형/비만 관리"},
+            {{"스터디카페", "독서실", "스터디"}, "독서실/스터디 카페"},
+            {{"피시방", "PC방"}, "PC방"},
+            {{"코인노래방", "노래방", "노래연습장"}, "노래방"},
+            {{"부동산", "공인중개사"}, "부동산 중개/대리업"},
+            {{"빨래방", "코인빨래방", "무인빨래방"}, "셀프 빨래방"},
+            {{"반찬", "반찬가게"}, "반찬/식료품 소매업"},
+            {{"과일", "청과", "채소"}, "채소/과일 소매업"},
+            {{"안경", "안경원"}, "안경렌즈 소매업"},
+            {{"펫샵", "애견", "반려동물"}, "애완동물/애완용품 소매업"},
+            {{"휴대폰", "핸드폰", "폰가게"}, "핸드폰 소매업"},
+            {{"치과"}, "치과의원"},
+            {{"소아과", "내과"}, "내과/소아과 의원"},
+            {{"피부과"}, "피부/비뇨기과 의원"},
+            {{"정신과", "정신건강의학과"}, "신경/정신과 의원"},
+            {{"성형"}, "성형외과 의원"},
+            {{"영어학원", "외국어", "어학원"}, "외국어학원"},
+            {{"수학학원", "보습학원", "입시학원", "교과학원"}, "입시·교과학원"},
+            {{"피아노", "음악"}, "음악학원"},
+            {{"태권도", "무술", "주짓수", "복싱"}, "태권도/무술학원"},
+            {{"코딩"}, "컴퓨터 학원"},
+            {{"사진관", "스튜디오"}, "사진촬영업"},
+            {{"세차"}, "자동차 세차장"},
+            {{"카센터", "정비"}, "자동차 정비소"},
+            {{"골프"}, "골프 연습장"},
+            {{"무인아이스크림"}, "아이스크림 할인점"},
+            {{"동물병원"}, "동물병원"},
+        };
+        return t;
+    }
+    // 끝의 "집"·"가게"·"점"·"전문점" 떼기(치킨집 → 치킨, 꽃가게 → 꽃)
+    std::string stem(std::string w) {
+        for (const char* suf : {"\xEC\xA0\x84\xEB\xAC\xB8\xEC\xA0\x90", "\xEA\xB0\x80\xEA\xB2\x8C", "\xEC\xA7\x91", "\xEC\xA0\x90"})   // 전문점 · 가게 · 집 · 점
+            if (w.size() > std::strlen(suf) + 3 && w.compare(w.size() - std::strlen(suf), std::strlen(suf), suf) == 0) {
+                w.resize(w.size() - std::strlen(suf));
+                break;
+            }
+        return w;
+    }
+    const ShopClass* classOf(const std::string& cls) {
+        for (const auto& c : kShopClasses) if (cls == c.cls) return &c;
+        return nullptr;
+    }
+    std::string trimWord(const std::string& s) {
+        std::size_t a = 0, b = s.size();
+        while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+        return s.substr(a, b - a);
+    }
+}  // namespace
+
+bool isShopClass(const std::string& cls) { return classOf(cls) != nullptr; }
+std::string shopClassBig(const std::string& cls) {
+    const ShopClass* c = classOf(cls);
+    return c ? c->big : "";
+}
+
+std::vector<IndustryMatch> matchIndustry(const std::string& raw) {
+    std::vector<IndustryMatch> out;
+    const std::string w0 = trimWord(raw);
+    if (w0.empty()) return out;
+    auto add = [&](const ShopClass& c, bool sure) {
+        for (auto& o : out) if (o.cls == c.cls) { o.sure = o.sure || sure; return; }
+        out.push_back({c.cls, c.big, c.n, sure});
+    };
+    for (const std::string& w : {w0, stem(w0)}) {
+        if (const ShopClass* c = classOf(w)) add(*c, true);   // 이름 그대로(편의점 · 약국 · 치킨 …)
+        for (const auto& [words, cls] : industryWords())
+            for (const char* x : words)
+                if (w == x) if (const ShopClass* c = classOf(cls)) add(*c, true);
+    }
+    const std::string w = stem(w0);
+    if (w.size() >= 3)   // 한 글자(3바이트) 이상 — 이름의 한 토막이 그 말이거나 그 말로 시작하거나, 그 말이 이름을 담음
+        for (const auto& c : kShopClasses) {
+            const std::string name = c.cls;
+            if (name.find(w) != std::string::npos) { add(c, false); continue; }
+            std::string piece;
+            for (std::size_t i = 0; i <= name.size(); ++i) {
+                const char ch = i < name.size() ? name[i] : ' ';
+                if (ch == ' ' || ch == '/') {
+                    if (piece.size() >= 6 && w.find(piece) != std::string::npos) { add(c, false); break; }   // 수제버거 ⊃ 버거
+                    piece.clear();
+                } else piece += ch;
+            }
+        }
+    std::stable_sort(out.begin(), out.end(), [](const IndustryMatch& a, const IndustryMatch& b) {
+        if (a.sure != b.sure) return a.sure;
+        return a.n > b.n;
+    });
+    return out;
+}
+
+std::string guessIndustry(const std::string& text) {
+    // 낱말마다(빈칸·쉼표·+ 로 나눔) 확실히 맞는 첫 소분류. "필라테스인데" 처럼 조사가 붙으면 앞부분으로도
+    std::string tok;
+    std::vector<std::string> toks;
+    for (std::size_t i = 0; i <= text.size(); ++i) {
+        const char ch = i < text.size() ? text[i] : ' ';
+        if (ch == ' ' || ch == ',' || ch == '+' || ch == '/' || ch == '\n' || ch == '.') { if (!tok.empty()) toks.push_back(tok); tok.clear(); }
+        else tok += ch;
+    }
+    for (const auto& t : toks) {
+        for (std::size_t len = t.size(); len >= 3; ) {   // 뒤에서 한 글자씩 떼며(UTF-8 한글 3바이트)
+            const auto m = matchIndustry(t.substr(0, len));
+            if (!m.empty() && m.front().sure) return m.front().cls;
+            std::size_t k = len - 1;
+            while (k > 0 && (static_cast<unsigned char>(t[k]) & 0xC0) == 0x80) --k;
+            if (k == 0) break;
+            len = k;
+        }
+    }
+    return {};
 }
 
 std::vector<ShopPlace> findShopPlaces(const std::vector<ShopFile>& files, const std::vector<std::string>& names, const std::string& jibun,

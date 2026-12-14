@@ -623,6 +623,8 @@ namespace {
         double cmpAnim = 1.0;         // ⑤ 비교 분석 막대가 차오르는 정도(0 → 1) — 비교를 바꾸면 0 에서 다시
         std::chrono::steady_clock::time_point cmpAnimStart;
         site::Settings settings;   // 가중치 · 표적 비율 · 가입률(~/.lotcad/site_settings.json)
+        std::vector<site::IndustryMatch> indChoices;   // ④ 업종 칸에 친 말에 맞는 소분류가 여럿일 때 — 단추로 고른다
+        std::string indWord;                           // 그때 친 말
     } g_ui;
 
     struct AroundState {
@@ -2094,6 +2096,7 @@ namespace {
     struct AnalysisOut { bool shapeOk = false; site::BuildingShape shape; site::FloorPlan fp, raw; site::Competition comp; std::string err;
                          ResidentScan res; };   // raw = 고정 반영 전(보고서 평면)
     bool g_shopImportTried = false;
+    std::string g_compLabels;   // 마지막 분석에서 경쟁으로 센 업종(④ 에 보임) — "필라테스·요가 · 피부 관리실"
     std::string g_focusAfter;                    // 분석이 끝나면 이 후보지로(패널 층 단추)
     void focusCandidate(const std::string& letter);
 
@@ -2187,8 +2190,12 @@ namespace {
         if (!site::saveCandidates(registry, &err)) { print("[가게] " + err); return; }
         if (layoutOnly) print("[인테리어] 고친 대로 다시 배치했습니다" + lines);
         else print("[가게] " + prog.concept + " — 후보지 " + std::to_string(items.size()) + "곳에 배치·경쟁 가게를 셌습니다" + lines);
+        if (!layoutOnly) {
+            g_compLabels.clear();
+            for (const auto& cc : classes) g_compLabels += (g_compLabels.empty() ? "" : " · ") + cc.label;
+        }
         if (layoutOnly) {}
-        else if (classes.empty()) print("  (컨셉에 경쟁으로 셀 업종이 없습니다 — 필라테스·요가·헬스·카페·네일·미용실·피부관리·마사지)");
+        else if (classes.empty()) print("  (경쟁으로 셀 업종을 모릅니다 — ④ 업종 칸에 적고 Enter, 예: 치킨 · 편의점 · 국밥 · 입시학원)");
         else if (!hadShops) print("  " + shopNeedText());
         // 장면에 열린 후보지 건물에는 실제로 놓는다
         const auto byA1 = sceneIdsByA1();
@@ -2223,6 +2230,17 @@ namespace {
         }
     }
 
+    // 경쟁으로 셀 업종 — ④ 업종 칸에 고른 소분류 > 컨셉 낱말(필라테스·카페 … 8가지 표) > 컨셉 글에서 맞는 소분류(상가정보 247가지)
+    std::vector<site::CompetitorClass> competitorClassesFor(const site::InteriorProgram& prog) {
+        const std::string& ind = g_ui.settings.industry;
+        if (!ind.empty() && site::isShopClass(ind)) return {{ind, ind}};
+        auto cl = site::competitorClasses(prog);
+        if (!cl.empty()) return cl;
+        const std::string g = site::guessIndustry(g_ui.settings.concept);
+        if (!g.empty()) return {{g, g}};
+        return {};
+    }
+
     std::vector<site::ShpFile> filesAt(const std::string& sido, double x, double y, double margin = 3000.0);
     void startAnalysis(bool quiet, const std::string& only, bool layoutOnly) {
         if (g_busy) { if (!quiet || layoutOnly) print("[가게] " + busyText()); return; }
@@ -2254,7 +2272,7 @@ namespace {
         const auto read = conceptProgram(g_ui.settings.concept, "[가게]", [quiet, only, layoutOnly] { startAnalysis(quiet, only, layoutOnly); });
         if (!read) return;   // Claude 가 읽는 중 — 끝나면 다시 들어온다
         const site::InteriorProgram prog = *read;
-        const auto classes = site::competitorClasses(prog);
+        const auto classes = competitorClassesFor(prog);
         const auto files = dataIndex().all();
         std::vector<AnalysisItem> items;
         for (const auto& c : cands) {
@@ -5612,6 +5630,30 @@ namespace {
         if (!editing && g_ui.tab == "store") {
         add(textRow("④ 할 가게 — 모든 후보지에 같이 배치 · 경쟁 가게"));
         add(fieldRow("store", "가게 (Enter = 분석)", g_ui.settings.concept));
+        {
+            const std::string& ind = g_ui.settings.industry;
+            std::string line;
+            if (!ind.empty()) {
+                const std::string big = site::shopClassBig(ind);
+                line = "업종: " + ind + (big.empty() ? "" : " (" + big + ")") + " — 고름";
+            } else if (!g_compLabels.empty()) {
+                line = "업종: " + g_compLabels + " — 컨셉 글에서(자동)";
+            } else {
+                const std::string g = site::guessIndustry(g_ui.settings.concept);
+                line = g.empty() ? "업종: 컨셉 글로는 모름 — 아래 칸에 적으세요" : "업종: " + g + " — 컨셉 글에서(자동, 분석하면 확정)";
+            }
+            add(tipped(textRow(line, ind.empty() ? "muted" : "accent"), "경쟁 가게를 이 업종(상가정보 소분류 247가지)으로 셉니다"));
+            add(tipped(fieldRow("industry", "업종 (Enter)", ind), "예: 치킨 · 국밥 · 편의점 · 입시학원 — 비우고 Enter 면 컨셉 글에서 자동"));
+            if (!g_ui.indChoices.empty()) {
+                add(textRow("'" + g_ui.indWord + "' — 어느 것인가요?", "muted"));
+                for (std::size_t i = 0; i < g_ui.indChoices.size(); ++i) {
+                    const auto& m = g_ui.indChoices[i];
+                    add(tipped(buttonRow(("ind:" + m.cls).c_str(), m.cls, !busy, i % 2 == 1),
+                               m.big + " · 서울·경기 " + withCommas(m.n) + "곳"));
+                }
+            }
+            if (!ind.empty()) add(buttonRow("indAuto", "업종 자동(컨셉에서)", !busy));
+        }
         add(buttonRow("analyze", "모든 후보지에 배치·분석", !busy));
         add(textRow("설정표: " + (g_aiLast.empty() ? aiStatus() : g_aiLast + " · " + aiStatus()), site::aiCredentialSource().empty() ? "muted" : "accent"));
         add(tipped(buttonRow("aiKey", "Claude 키 넣기", true), "클립보드에 복사한 API 키를 넣음 — 끝 4자리만 보임"));
@@ -6184,6 +6226,45 @@ namespace {
                 if (!site::saveSettings(g_ui.settings, &err)) print("[가게] 설정을 못 썼습니다: " + err);
             }
             startAnalysis(false);
+        }
+        else if (what == "industry" || what == "indAuto" || what.rfind("ind:", 0) == 0) {
+            std::string pick;          // 정한 소분류("" = 컨셉에서 자동)
+            bool decided = true;
+            if (what == "indAuto") {}
+            else if (what != "industry") pick = what.substr(4);
+            else {
+                std::string w = text;
+                while (!w.empty() && std::isspace(static_cast<unsigned char>(w.back()))) w.pop_back();
+                while (!w.empty() && std::isspace(static_cast<unsigned char>(w.front()))) w.erase(w.begin());
+                if (!w.empty()) {
+                    const auto ms = site::matchIndustry(w);
+                    if (ms.empty()) {
+                        decided = false;
+                        g_ui.indChoices.clear();
+                        print("[가게] '" + w + "' 에 맞는 업종이 없습니다 — 예: 치킨 · 국밥 · 편의점 · 입시학원 · 미용실");
+                        CAD_ShowMessage("맞는 업종이 없습니다", 3.0);
+                    } else if (ms.front().sure || ms.size() == 1) pick = ms.front().cls;
+                    else {
+                        decided = false;
+                        g_ui.indWord = w;
+                        g_ui.indChoices.assign(ms.begin(), ms.begin() + std::min<std::size_t>(ms.size(), 6));
+                        std::string list;
+                        for (const auto& m : g_ui.indChoices) list += (list.empty() ? "" : " · ") + m.cls;
+                        print("[가게] '" + w + "' — 여럿이 맞습니다, ④ 에서 고르세요: " + list);
+                    }
+                }
+            }
+            if (decided && (pick.empty() || site::isShopClass(pick))) {
+                g_ui.indChoices.clear();
+                g_ui.indWord.clear();
+                if (pick != g_ui.settings.industry) {
+                    g_ui.settings.industry = pick;
+                    saveSettingsOrSay("[가게]");
+                }
+                print(pick.empty() ? std::string("[가게] 업종은 컨셉 글에서 자동으로 — 분석 줄의 '경쟁 …' 이 센 업종입니다")
+                                   : "[가게] 업종: " + pick + " (" + site::shopClassBig(pick) + ") — 이걸로 경쟁 가게를 셉니다");
+                startAnalysis(false);
+            }
         }
         else if (what == "analyze") startAnalysis(false);
         else if (what == "aiKey") aiKeyFromClipboard();
