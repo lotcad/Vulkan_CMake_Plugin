@@ -28,6 +28,7 @@ struct Rule {
     RoomSpec room;      // Room
     bool lockers = false;   // 이 업종이면 탈의실 2
     bool bar = false;       // 카운터 대신 바
+    double kitchen = 0;     // 주방 넓이 몫(음식점)
 };
 
 Rule hall(std::vector<const char*> w, Furn unit, double clear, bool lockers = false, bool bar = false) {
@@ -38,6 +39,12 @@ Rule hall(std::vector<const char*> w, Furn unit, double clear, bool lockers = fa
     r.clear = clear;
     r.lockers = lockers;
     r.bar = bar;
+    return r;
+}
+// 음식점 — 홀에 4인 식탁(의자 자리를 띄움에 넣음), 입구에 계산대, 안쪽 끝에 주방
+Rule food(std::vector<const char*> w, double kitchen) {
+    Rule r = hall(std::move(w), {"4인 식탁", 1.2, 0.7, 0.75, {0.72, 0.55, 0.40}}, 1.2);
+    r.kitchen = kitchen;
     return r;
 }
 Rule room(std::vector<const char*> w, RoomSpec spec) {
@@ -64,6 +71,11 @@ const std::vector<Rule>& rules() {
         hall({"공유오피스", "사무실", "오피스", "스타트업"}, {"책상", 1.4, 0.7, 0.73, {0.86, 0.86, 0.80}}, 0.9),
         hall({"네일"}, {"네일 테이블", 1.2, 0.5, 0.75, {0.92, 0.70, 0.76}}, 1.0),
         hall({"미용실", "헤어", "살롱"}, {"미용 의자", 0.7, 0.7, 1.0, {0.30, 0.30, 0.32}}, 1.0),
+        food({"음식점", "식당", "레스토랑", "밥집", "백반", "한식", "중식", "중국집", "일식", "양식", "분식", "김밥", "치킨", "국밥", "해장국",
+              "감자탕", "고깃집", "삼겹살", "갈비", "한우", "곱창", "족발", "보쌈", "찜닭", "닭갈비", "냉면", "국수", "칼국수", "라멘", "우동",
+              "돈까스", "돈가스", "초밥", "횟집", "파스타", "피자", "버거", "햄버거", "마라탕", "쌀국수", "샤브샤브", "뷔페", "도시락", "떡볶이"},
+             0.30),
+        food({"술집", "주점", "이자카야", "포차", "호프", "맥주", "와인바", "펍"}, 0.20),
         room({"피부관리", "피부", "에스테틱", "마사지", "관리실", "기기실", "스파"}, {"관리실", "bed", 3.0, 3.6, 3}),
         room({"상담"}, {"상담실", "table", 3.0, 3.0, 1}),
         room({"회의실", "미팅룸"}, {"회의실", "table", 4.0, 3.6, 1}),
@@ -130,8 +142,15 @@ InteriorProgram parseConcept(const std::string& text) {
         std::size_t j = i;
         while (j < text.size() && std::isdigit(static_cast<unsigned char>(text[j]))) ++j;
         const int n = std::atoi(text.substr(i, j - i).c_str());
-        // "3층" 은 개수가 아니다
-        if (text.compare(j, 3, "\xEC\xB8\xB5") == 0 || text.compare(j, 4, " \xEC\xB8\xB5") == 0) { i = j; continue; }
+        // "3층" · "24시(간)" · "30평" · "2년" · "10분" 은 개수가 아니다
+        {
+            std::size_t k = j;
+            if (k < text.size() && text[k] == ' ') ++k;
+            bool unit = false;
+            for (const char* u : {"\xEC\xB8\xB5", "\xEC\x8B\x9C", "\xED\x8F\x89", "\xEB\x85\x84", "\xEB\xB6\x84", "m", "\xE3\x8E\xA1"})   // 층 시 평 년 분 m ㎡
+                if (text.compare(k, std::strlen(u), u) == 0) unit = true;
+            if (unit) { i = j; continue; }
+        }
         // "방 2개" · "2개의 방" · "룸 3" · "2실" — 방 개수는 방 업종(피부관리 …)에, 없으면 개인룸으로
         auto before = [&](const char* w) {   // 숫자 바로 앞(빈칸 하나 허용)이 w
             const std::size_t L = std::strlen(w);
@@ -179,11 +198,19 @@ InteriorProgram parseConcept(const std::string& text) {
                     p.hallUnit = r.unit;
                     p.hallClear = r.clear;
                     p.hallWant = count[h.rule];
+                    if (r.kitchen > 0) {
+                        p.kitchen = r.kitchen;
+                        p.front = "계산대";
+                        p.counter = {"계산대", 1.2, 0.6, 1.0, {0.96, 0.96, 0.96}};
+                    }
+                } else if (r.kitchen > 0) {
+                    // 카페 + 브런치 식당 · 치킨 + 호프 — 홀·카운터는 첫 업종 그대로, 주방은 큰 쪽으로
+                    p.kitchen = std::max(p.kitchen, r.kitchen);
                 } else {
                     p.notes.push_back("홀 가구는 한 가지만 — 첫 업종(" + p.hallUnit.name + ")만 깔고 '" + h.word + "'는 뺐습니다");
                 }
                 if (r.lockers) lockers = true;
-                if (r.bar) p.counter = {"바", 3.0, 0.7, 1.05, {0.55, 0.42, 0.32}};
+                if (r.bar && p.front != "계산대") p.counter = {"바", 3.0, 0.7, 1.05, {0.55, 0.42, 0.32}};
                 break;
             case RuleKind::Room: {
                 RoomSpec rs = r.room;
@@ -248,6 +275,8 @@ mj::Value programToJson(const InteriorProgram& p) {
     v.set("rooms", std::move(rooms));
     v.set("lounge", mj::Value::flag(p.lounge));
     v.set("counter", furn(p.counter));
+    v.set("kitchen", mj::Value::of(p.kitchen));
+    v.set("front", mj::Value::of(p.front));
     v.set("source", mj::Value::of(p.source));
     if (!p.notes.empty()) {
         mj::Value notes = mj::Value::array();
@@ -280,6 +309,10 @@ std::string conceptRulesText() {
                 s += b;
                 if (r.lockers) s += ", 탈의실 2";
                 if (r.bar) s += ", 카운터 대신 바 3.0×0.7 m";
+                if (r.kitchen > 0) {
+                    std::snprintf(b, sizeof b, ", 카운터 대신 계산대 1.2×0.6 m, 주방 kitchen=%.2f(사용 영역 넓이 몫)", r.kitchen);
+                    s += b;
+                }
                 break;
             case RuleKind::Room:
                 std::snprintf(b, sizeof b, ": 방 '%s' style=%s %.1f×%.1f m, 기본 %d개", r.room.label.c_str(), r.room.style.c_str(), r.room.w, r.room.d, r.room.count);
@@ -346,6 +379,12 @@ InteriorProgram programFromJson(const mj::Value& v, const std::string& concept) 
     }
     for (const auto& n : v.arr("notes"))
         if (n.kind == mj::Value::String && !n.s.empty() && p.notes.size() < 8) p.notes.push_back(n.s);
+    // 주방 — 값이 있으면 그대로(0 ~ 0.5), 없으면(주방 전에 남긴 설정표) 낱말 표에서
+    if (const mj::Value* k = v.get("kitchen"); k && k->kind == mj::Value::Number && std::isfinite(k->n)) p.kitchen = std::clamp(k->n, 0.0, 0.5);
+    else p.kitchen = parseConcept(p.concept).kitchen;
+    if (p.kitchen > 0 && p.kitchen < 0.1) p.kitchen = 0.1;
+    p.front = v.str("front", p.kitchen > 0 ? "계산대" : "리셉션");
+    if (p.front.empty() || p.front.size() > 24) p.front = "리셉션";
     return p;
 }
 
@@ -446,6 +485,24 @@ void addBox(FloorPlan& fp, const char* cat, const std::string& label, double u0,
 void addFurn(FloorPlan& fp, const Furn& f, double cu, double cv, bool rotated) {
     const double w = rotated ? f.d : f.w, d = rotated ? f.w : f.d;
     addBox(fp, "furn", f.name, cu - w / 2, cv - d / 2, cu + w / 2, cv + d / 2, f.h, 0, f.color);
+}
+
+// 구역들에서 막힌 직사각형(blk)을 빼고 남은 조각 — 왼쪽(u 작은)·오른쪽은 통째로, 위·아래 조각은 왼·오른 조각과 clear 만큼 띄운다
+// (조각마다 따로 격자를 깔아도 가구끼리 붙지 않게). 1 m 보다 좁은 조각은 버린다
+std::vector<Rect> cutAround(const std::vector<Rect>& areas, const Rect& blk, double clear) {
+    std::vector<Rect> out;
+    auto keep = [&](const Rect& r) { if (r.u1 - r.u0 > 1.0 && r.v1 - r.v0 > 1.0) out.push_back(r); };
+    for (const auto& a : areas) {
+        if (a.u1 <= blk.u0 || a.u0 >= blk.u1 || a.v1 <= blk.v0 || a.v0 >= blk.v1) { out.push_back(a); continue; }
+        const Rect L{0, a.u0, a.v0, blk.u0, a.v1}, R{0, blk.u1, a.v0, a.u1, a.v1};
+        const bool hasL = L.u1 - L.u0 > 1.0, hasR = R.u1 - R.u0 > 1.0;
+        keep(L);
+        keep(R);
+        const double mu0 = std::max(a.u0, blk.u0) + (hasL ? clear : 0), mu1 = std::min(a.u1, blk.u1) - (hasR ? clear : 0);
+        keep({0, mu0, a.v0, mu1, blk.v0});
+        keep({0, mu0, blk.v1, mu1, a.v1});
+    }
+    return out;
 }
 
 // 직사각형에 가구를 격자로 — 놓은 수
@@ -561,7 +618,8 @@ FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& pro
         int wantForZone = hallWant;
         if (prog.hasHall && wantForZone == 0) wantForZone = std::max(4, static_cast<int>(std::lround(120.0 / cellA)));   // 홀 120 m² 어림
         const double Dz = std::min(D, 12.0);
-        const double need = Lr0 * Dz + roomsW * (roomsD + kCorr) + wantForZone * cellA * 1.2;
+        double need = Lr0 * Dz + roomsW * (roomsD + kCorr) + wantForZone * cellA * 1.2;
+        if (prog.kitchen > 0) need /= 1.0 - std::min(prog.kitchen, 0.5);   // 주방 몫만큼 더
         if (W * D > need * 1.6 && W * D > 250) {
             const double Lz = std::min(W, std::max(need / Dz * 1.1, Lr0 + roomsW + 3.0));
             if (Lz < W - 1.0 || Dz < D - 1.0) {
@@ -586,6 +644,107 @@ FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& pro
         }
     }
 
+    // 주방(음식점) — 입구 반대쪽 끝(u1). 넓이 A = 몫 × 사용 영역. 길이 Lk(u) = √(A/1.5) (2.6 m ~ W 의 45 %), 폭 Dk(v) = A / Lk —
+    // 깊이 D 를 거의 다 쓰면(남는 게 3 m 미만) 깊이 전체로 늘리고 Lk 를 다시 맞춘다. 덜 쓰면 v0 쪽 모서리에 두고 옆은 홀로.
+    // 안쪽 벽(u1)을 따라 냉장고·싱크·조리대·화구, 칸막이 쪽에 작업대, 넓으면 가운데 작업대·옆벽 냉동고·선반.
+    // 칸막이: 홀 쪽(v0 끝)에 직원 문 0.9 m · 가운데에 배식구(낮은 벽 + 배식대). 방 줄(v1 쪽)과는 문이 안 겹친다
+    std::string kitchenText;
+    double hallEnd = u1 - 0.3;   // 홀 가구 끝(u) — 주방이 있으면 칸막이 앞 통로를 뺀다
+    Rect kBlock;                 // 주방이 깊이를 다 안 쓰면(모서리) 그 자리 — 홀은 이 둘레(문·배식 통로 1 m)를 피해 깐다
+    const double Wfull = W;   // 주방 넣기 전 폭(요약·넓이)
+    if (prog.kitchen > 0) {
+        const double frontNeed = 3.0 + 3.0;   // 계산대 + 식탁 두 줄은 남긴다
+        const double A = std::min(prog.kitchen, 0.5) * W * D, Lmax = std::max(2.6, W * 0.45);
+        double Lk = std::clamp(std::sqrt(A / 1.5), 2.6, Lmax);
+        double Dk = std::clamp(A / Lk, std::min(D, 4.0), D);
+        double roomD = 0;
+        for (const auto& r : prog.rooms) roomD = std::max(roomD, r.d);
+        const double sideNeed = roomD > 0 ? roomD + kCorr + 1.0 : 3.0;   // 주방 옆에 남길 깊이(방 줄 + 복도 + 통로, 없으면 식탁 한 줄)
+        if (D - Dk < sideNeed) { Dk = D; Lk = std::clamp(A / D, 2.6, Lmax); }
+        const bool corner = Dk < D;
+        if (W - Lk < (corner ? 2.8 : frontNeed)) Lk = std::max(0.0, W - (corner ? 2.8 : frontNeed));
+        if (Lk < 2.4 || D < 2.6) {
+            fp.notes.push_back("폭 " + fmt1(W) + " × " + fmt1(D) + " m 로는 주방을 둘 수 없습니다(주방 깊이 2.6 m 와 그 앞 계산대·식탁 자리가 모자람) — 주방을 뺐습니다");
+        } else {
+            const double ku0 = u1 - Lk, ku1 = u1, kv1 = v0 + Dk;
+            const Rgb3 wc{0.93, 0.93, 0.90}, steel{0.78, 0.80, 0.83};
+            addBox(fp, "floor", "주방", ku0, v0, ku1, kv1, 0.03, 0, {0.82, 0.86, 0.84});
+            // 칸막이(u = ku0) — 문 [v0+0.25, v0+1.15] · 배식구 [vc−0.6, vc+0.6] (깊이가 모자라면 배식구 없이)
+            const double vc = v0 + Dk / 2, d0 = v0 + 0.25, d1 = d0 + kDoor;
+            const bool pass = vc - 0.6 > d1 + 0.3 && vc + 0.6 < kv1 - 0.3;
+            addBox(fp, "wall", "주방 칸막이", ku0, v0, ku0 + kWallT, d0, kWallH, 0, wc);
+            if (pass) {
+                addBox(fp, "wall", "주방 칸막이", ku0, d1, ku0 + kWallT, vc - 0.6, kWallH, 0, wc);
+                addBox(fp, "wall", "배식구", ku0, vc - 0.6, ku0 + kWallT, vc + 0.6, 0.95, 0, wc);
+                addBox(fp, "furn", "배식대", ku0 - 0.15, vc - 0.6, ku0 + 0.35, vc + 0.6, 1.0, 0, steel);
+                addBox(fp, "wall", "주방 칸막이", ku0, vc + 0.6, ku0 + kWallT, kv1, kWallH, 0, wc);
+            } else {
+                addBox(fp, "wall", "주방 칸막이", ku0, d1, ku0 + kWallT, kv1, kWallH, 0, wc);
+            }
+            // 안쪽 벽 줄(u1 쪽, 깊이 0.75) — kv1 끝에서부터 냉장고 · 싱크 · 화구 · 조리대(남는 만큼)
+            const double bd = 0.75, bu = ku1 - bd / 2;
+            double y = kv1 - 0.05;
+            auto back = [&](const char* name, double len, double h, Rgb3 c) {
+                if (y - len < v0 + 0.05) return false;
+                addFurn(fp, {name, bd, len, h, c}, bu, y - len / 2, false);
+                y -= len;
+                return true;
+            };
+            // 들어가는 만큼 — 화구 > 싱크 > 냉장고 차례로 고르고, 놓는 차례는 냉장고 · 싱크 · (조리대) · 화구 · 조리대 …
+            const double L = Dk - 0.1;
+            const bool hasFire = L >= 1.2, hasSink = L >= 2.4, hasFridge = L >= 3.6;
+            const double fixedLen = (hasFire ? 1.2 : 0) + (hasSink ? 1.2 : 0) + (hasFridge ? 1.2 : 0);
+            if (hasFridge) back("냉장고", 1.2, 1.9, {0.88, 0.90, 0.92});
+            if (hasSink) back("싱크", 1.2, 0.85, {0.70, 0.76, 0.82});
+            if (hasSink && L - fixedLen >= 0.9) back("조리대", std::min(1.5, L - fixedLen), 0.85, steel);   // 싱크와 화구 사이
+            if (hasFire) back("화구", 1.2, 0.85, {0.26, 0.26, 0.28});
+            while (y - (v0 + 0.05) >= 0.9) back("조리대", std::min(1.5, y - (v0 + 0.05)), 0.85, steel);
+            // 칸막이 쪽 작업대(깊이 0.6) — 문 자리·배식대 자리는 비운다. 통로 1 m 이상일 때만
+            const double fd = 0.6, fu = ku0 + kWallT + fd / 2;
+            if (Lk - bd - (fu + fd / 2 - ku0) >= 1.0) {
+                auto front = [&](double a, double b) {
+                    if (b - a >= 0.9) addFurn(fp, {"작업대", fd, b - a, 0.85, steel}, fu, (a + b) / 2, false);
+                };
+                const double s0 = d1 + 0.3;
+                if (pass) { front(s0, vc - 0.7); front(vc + 0.7, kv1 - 0.05); }
+                else front(s0, kv1 - 0.05);
+            }
+            // 넓은 주방 — 가운데 작업대(0.9 m, 양옆 통로 1 m)
+            const double midU0 = fu + fd / 2 + 1.0, midU1 = ku1 - bd - 1.0;
+            if (midU1 - midU0 >= 0.9 && Dk >= 4.0) {
+                const double len = std::min(2.4, Dk - 2.4);
+                addFurn(fp, {"작업대", 0.9, len, 0.85, steel}, (midU0 + midU1) / 2, vc, false);
+            }
+            // 긴 주방 — 옆벽(v0 · kv1)에 냉동고·선반(깊이 0.6). 문 둘레(칸막이에서 1.3 m)와 안쪽 벽 줄 앞은 비운다
+            if (Lk >= 4.0 && Dk >= 5.6) {
+                const double s0 = ku0 + 1.3, s1 = ku1 - bd - 0.1, sd = 0.6;
+                if (s1 - s0 >= 1.0) {
+                    double a = s0;
+                    if (s1 - a >= 1.2 + 0.9) {   // v0 벽: 냉동고 + 선반
+                        addFurn(fp, {"냉동고", 1.2, sd, 1.9, {0.84, 0.88, 0.94}}, a + 0.6, v0 + 0.05 + sd / 2, false);
+                        a += 1.2;
+                    }
+                    for (double b = a; s1 - b >= 0.9; b += 1.8)
+                        addFurn(fp, {"선반", std::min(1.8, s1 - b), sd, 1.8, steel}, b + std::min(1.8, s1 - b) / 2, v0 + 0.05 + sd / 2, false);
+                    for (double b = s0; s1 - b >= 0.9; b += 1.8)   // kv1 벽: 선반
+                        addFurn(fp, {"선반", std::min(1.8, s1 - b), sd, 1.8, steel}, b + std::min(1.8, s1 - b) / 2, kv1 - 0.05 - sd / 2, false);
+                }
+            }
+            if (corner) {   // 옆 칸막이(v = kv1) — 홀 쪽
+                addBox(fp, "wall", "주방 칸막이", ku0, kv1, ku1, kv1 + kWallT, kWallH, 0, wc);
+                kBlock = {1, ku0 - 1.0, v0, u1, kv1 + 1.0};
+            }
+            fp.texts.push_back({"주방 " + fmt1(Lk) + " × " + fmt1(Dk) + " m", ku0 + 0.3, v0 + 0.45 + kDoor + 0.3, 0.35});
+            fp.kitchenArea = Lk * Dk;
+            kitchenText = "주방 " + std::to_string(static_cast<int>(std::lround(Lk * Dk))) + " m²";
+            if (!corner) {
+                u1 = ku0;   // 방 줄·홀은 칸막이 앞까지
+                hallEnd = ku0 - 1.0;   // 칸막이 앞 1 m 는 배식·직원 문 통로로 비운다
+                W = u1 - u0;
+            }
+        }
+    }
+
     // 리셉션(+ 라운지) — 입구 쪽 끝
     double Lr = 3.0 + (prog.lounge ? 2.8 : 0.0);
     Lr = std::min(Lr, W * (prog.lounge ? 0.45 : 0.3));
@@ -594,7 +753,7 @@ FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& pro
         const bool along = D >= c.w + 1.2;   // 카운터 긴 변을 깊이 방향으로
         const double cu = u0 + std::min(1.9, Lr * 0.6);
         addFurn(fp, c, cu, v0 + D / 2, along);
-        fp.texts.push_back({"리셉션", u0 + std::min(1.9, Lr * 0.6) - 1.0, v0 + D / 2, 0.35});
+        fp.texts.push_back({prog.front, u0 + std::min(1.9, Lr * 0.6) - 1.0, v0 + D / 2, 0.35});
         if (prog.lounge && Lr > 4.5) {
             const Furn sofa{"소파", 2.0, 0.85, 0.8, {0.42, 0.55, 0.70}}, table{"티 테이블", 1.0, 0.5, 0.45, {0.80, 0.70, 0.55}};
             const double lu = u0 + 3.0 + (Lr - 3.0) / 2;
@@ -690,13 +849,22 @@ FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& pro
     std::string hallText;
     if (prog.hasHall) {
         std::vector<Rect> areas;
-        const double hu0 = zoneU0 + 0.4;
+        // 음식점(구획·라운지 아님) — 입구 쪽 띠를 통째로 비우지 않고 계산대 둘레만 비운다(아래 cutAround). 다른 업종은 예전 그대로
+        const bool openFront = prog.kitchen > 0 && !prog.lounge && !fp.zoned;
+        const double hu0 = openFront ? u0 + 0.3 : zoneU0 + 0.4;
         if (anyRoom) {
-            areas.push_back({0, hu0, v0 + 0.3, u1 - 0.3, v1 - rowD - kCorr});
+            areas.push_back({0, hu0, v0 + 0.3, hallEnd, v1 - rowD - kCorr});
             if (x - hu0 > 1.0) areas.push_back({0, hu0, v1 - rowD - kCorr, x - 0.4, v1 - 0.3});
         } else {
-            areas.push_back({0, hu0, v0 + 0.3, u1 - 0.3, v1 - 0.3});
+            areas.push_back({0, hu0, v0 + 0.3, hallEnd, v1 - 0.3});
         }
+        // 주방 먼저 빼고(모서리 주방 + 문·배식 통로) 계산대 둘레를 뺀다 — 거꾸로 하면 계산대 옆 띠가 띄움에 먹혀 버려진다
+        if (kBlock.area > 0) areas = cutAround(areas, kBlock, prog.hallClear);
+        if (openFront) {   // 입구·계산대 둘레(계산대 구역 깊이 × 가운데 ±2.2 m)
+            const double vcF = v0 + D / 2;
+            areas = cutAround(areas, {1, u0, vcF - 2.2, zoneU0 + 0.4, vcF + 2.2}, prog.hallClear);
+        }
+        if (areas.empty()) areas.push_back({0, hu0, v0, hu0, v0});
         int left = hallWant;
         for (const auto& a : areas) {
             const int n = packGrid(fp, a, prog.hallUnit, prog.hallClear, hallWant > 0 ? left : 0, prog.hallDir);
@@ -711,12 +879,14 @@ FloorPlan layoutFloor(const std::vector<Ring>& rings, const InteriorProgram& pro
     }
 
     // 요약
-    std::string s = std::string(fp.zoned ? "구획 " : "사용 가능 ") + fmt1(W) + " × " + fmt1(D) + " m (" + std::to_string(static_cast<int>(std::lround(W * D))) + " m²) · 리셉션";
+    std::string s = std::string(fp.zoned ? "구획 " : "사용 가능 ") + fmt1(Wfull) + " × " + fmt1(D) + " m (" +
+                    std::to_string(static_cast<int>(std::lround(Wfull * D))) + " m²) · " + prog.front;
     if (prog.lounge && Lr > 4.5) s += " · 라운지";
     if (!hallText.empty()) s += " · " + hallText;
     for (const auto& [label, n] : roomPlaced) if (n > 0) s += " · " + label + " " + std::to_string(n);
+    if (!kitchenText.empty()) s += " · " + kitchenText;
     fp.summary = s;
-    fp.usableArea = W * D;
+    fp.usableArea = Wfull * D;
     for (const auto& r : prog.rooms) {
         const auto it = roomPlaced.find(r.label);
         if (std::none_of(fp.roomsPlaced.begin(), fp.roomsPlaced.end(), [&](const auto& e) { return e.first == r.label; }))

@@ -258,6 +258,7 @@ mj::Value programSchema() {
         {"rooms", arrOf(obj({{"label", str()}, {"style", enumOf({"bed", "table", "locker", "empty"})}, {"w", num()}, {"d", num()}, {"count", integer()}}))},
         {"lounge", boolean()},
         {"counter", obj({{"name", str()}, {"w", num()}, {"d", num()}, {"h", num()}})},
+        {"kitchen", num()},
         {"notes", arrOf(str())},
     });
 }
@@ -274,6 +275,10 @@ std::string systemPrompt() {
         "- One kind of hall furniture tiled on a grid in the remaining open area (hall: name, w×d×h of one unit in metres, clear = gap "
         "between units in metres, want = how many the text asks for, 0 = as many as fit). hasHall false when the business has no "
         "repeated floor equipment; then fill hall with an empty name and zeros.\n"
+        "- kitchen: share of the usable floor area for a kitchen at the far end from the entrance (0 = no kitchen). Restaurants "
+        "of any kind (식당, 치킨, 국밥, 고깃집, 분식 …) use about 0.30, bars and pubs about 0.20, a cafe with a real food menu 0.15; "
+        "shops that do not cook use 0. A restaurant's counter is 계산대 ~1.2×0.6 m and its hall unit is a 4-person table "
+        "(4인 식탁 1.2×0.7 m, clear 1.2 m — the clear gap includes the chairs).\n"
         "Read counts carefully: '방 2개를 만들어 피부관리 기기를 두고' means 2 rooms that hold skin-care devices, not 2 hall units. "
         "Name a room for skin care, aesthetics or massage 관리실 even when it holds devices; use 기기실 only when the text says 기기실. Add changing rooms (style locker, usually 2) for "
         "fitness, pilates and yoga businesses unless the text says otherwise. Use the default sizes below for known businesses; for "

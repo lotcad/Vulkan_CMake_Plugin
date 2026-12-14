@@ -47,7 +47,11 @@ struct InteriorProgram {
     int hallWant = 0;       // 0 = 들어가는 만큼
     std::vector<RoomSpec> rooms;
     bool lounge = false;
-    Furn counter;           // 리셉션 카운터(카페는 바)
+    Furn counter;           // 리셉션 카운터(카페는 바, 음식점은 계산대)
+    // 주방(음식점) — 입구 반대쪽 끝에 사용 영역 넓이의 이만큼(0 = 없음, 식당 0.3 · 술집 0.2).
+    // 안쪽 벽에 냉장고·싱크·조리대·화구, 칸막이 쪽에 작업대, 칸막이에 배식구·직원 문
+    double kitchen = 0;
+    std::string front = "리셉션";   // 입구 쪽 이름(음식점은 계산대)
     // 배치 방향(후보지 custom "orient" — 사용 영역 직사각형 기준): 입구 쪽 -1 자동(= 0) · 0 u 작은 끝 · 1 u 큰 끝 · 2 v 작은 쪽 · 3 v 큰 쪽,
     // 방 줄은 입구에서 보아 왼쪽 벽이 기본(roomsFlip = 반대쪽), 홀 가구 0 자동 · 1 입구에서 안쪽으로 길게 · 2 입구와 나란히
     int entrySide = -1;
@@ -97,6 +101,7 @@ struct FloorPlan {
     int hallPlaced = 0;
     std::vector<std::pair<std::string, int>> roomsPlaced;   // 방 이름 · 놓은 수(설정표 차례)
     double usableArea = 0;   // 쓴 직사각형(구획) 넓이 m²
+    double kitchenArea = 0;  // 주방 넓이 m²(없으면 0)
     bool zoned = false;   // 층이 넓어 일부만 임대 구획으로 잡음
 
     std::pair<double, double> toFile(double u, double v) const { return {ox + u * ax - v * ay, oy + u * ay + v * ax}; }

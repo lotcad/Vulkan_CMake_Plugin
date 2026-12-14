@@ -1717,6 +1717,7 @@ namespace {
         if (p.hasHall) add("홀 " + p.hallUnit.name + (p.hallWant > 0 ? " " + std::to_string(p.hallWant) : std::string(" 들어가는 만큼")));
         for (const auto& r : p.rooms) add(r.label + " " + std::to_string(r.count));
         if (p.lounge) add("라운지");
+        if (p.kitchen > 0) add("주방 " + std::to_string(static_cast<int>(std::lround(p.kitchen * 100))) + " %");
         add(p.counter.name);
         return s;
     }
