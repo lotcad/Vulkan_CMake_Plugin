@@ -490,6 +490,51 @@ bool recordsOfA1(const std::vector<ShpFile>& files, const std::vector<std::strin
 }
 }  // namespace
 
+long long countWithin(const ShpFile& file, double cx, double cy, double r, const std::atomic<bool>* cancel) {
+    std::ifstream shp(fs::u8path(file.shp), std::ios::binary);
+    if (!shp) return -1;
+    double fileBox[4];
+    shp.seekg(36);
+    if (!shp.read(reinterpret_cast<char*>(fileBox), sizeof fileBox)) return -1;
+    const double r2 = r * r;
+    const double nx = std::clamp(cx, fileBox[0], fileBox[2]), ny = std::clamp(cy, fileBox[1], fileBox[3]);
+    if ((nx - cx) * (nx - cx) + (ny - cy) * (ny - cy) > r2) return 0;
+    shp.seekg(100);
+    std::vector<char> buf;
+    size_t pos = 0;
+    bool eof = false;
+    auto need = [&](size_t n) {
+        if (buf.size() - pos >= n) return true;
+        if (eof) return false;
+        buf.erase(buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(pos));
+        pos = 0;
+        const size_t keep = buf.size(), chunk = std::max<size_t>(n, 16u << 20);
+        buf.resize(keep + chunk);
+        shp.read(buf.data() + keep, static_cast<std::streamsize>(chunk));
+        const size_t got = static_cast<size_t>(shp.gcount());
+        buf.resize(keep + got);
+        if (got < chunk) eof = true;
+        return buf.size() >= n;
+    };
+    long long n = 0;
+    for (uint32_t rec = 0; need(8); ++rec) {
+        if ((rec & 0xFFFF) == 0 && cancel && cancel->load(std::memory_order_relaxed)) return -1;
+        const unsigned char* h = reinterpret_cast<const unsigned char*>(buf.data() + pos);
+        const size_t len = static_cast<size_t>((static_cast<uint32_t>(h[4]) << 24) | (h[5] << 16) | (h[6] << 8) | h[7]) * 2;
+        if (!need(8 + len)) break;
+        const char* c = buf.data() + pos + 8;
+        pos += 8 + len;
+        int32_t type = 0;
+        if (len >= 4) std::memcpy(&type, c, 4);
+        if (type == 0 || len < 36) continue;
+        double b[4];
+        std::memcpy(b, c + 4, sizeof b);
+        const double mx = 0.5 * (b[0] + b[2]), my = 0.5 * (b[1] + b[3]);
+        if ((mx - cx) * (mx - cx) + (my - cy) * (my - cy) <= r2) ++n;
+    }
+    return n;
+}
+
 std::vector<Building> buildingsWithin(const std::vector<ShpFile>& files, double cx, double cy, double r,
                                       const std::atomic<bool>* cancel, std::string* err, bool withShape) {
     std::vector<Building> out;

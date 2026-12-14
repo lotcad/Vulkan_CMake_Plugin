@@ -2822,7 +2822,9 @@ namespace {
     // 그 위에 고객 건물(후보지 색, 큰 곳은 이름) · 후보지 건물(순위 색) · 반경 원 · 핀(원기둥) · "1위 A 99점" · 1위에서 거리 · 축척 막대.
     // 도로 — 자료 폴더에 오픈스트리트맵 도로(gis_osm_roads_free_1.shp, Geofabrik 한국 자료)가 있으면 종류마다 폭·색 다른 띠 + 큰길 이름(도면층 "도로", roads.cpp).
     // 다시 열면 앞 지도 탭을 닫고 새로. 핀·건물을 누르면 ⑤ 가 그 후보지(누르면 이동이 켜져 있으면 그 건물 탭으로 — selectCandidateFromScene).
-    constexpr double kMapOpenMaxM = 3000.0;   // 이보다 넓으면 실제 건물을 열지 않는다(도형 5만 한도 · 무게)
+    constexpr double kMapOpenMaxM = 5000.0;   // 이보다 넓으면 실제 건물을 열지 않는다(도형 5만 한도 · 무게)
+    constexpr long long kMapOpenMaxCount = 45000;   // 엔진 열기 한도(5만 동)에 닿을 듯하면 열지 않고 플러그인이 윤곽대로 그린다
+    constexpr double kMapMarginM = 1000.0;          // 후보지 원 바깥으로 더 보여 줄 거리 — 둘레가 어떤 동네인지 보이게
     // 도로는 범위 제한 없이 — 넓을수록 작은 길부터 빼고(골목·진입로 → 작은 큰길 …) 폭을 키워 보이게
     int roadMaxClass(double r) { return r <= 3500 ? 6 : r <= 7000 ? 4 : r <= 15000 ? 3 : r <= 40000 ? 2 : 1; }
     double roadWidthScale(double r) { return std::max(1.0, r / 2500.0); }
@@ -3372,7 +3374,7 @@ namespace {
                         (real ? " · 실제 건물 " + withCommas(buildings + shaped) + "동(반경 " + kmText(area.r) +
                                     (shaped ? " — 다른 자료 파일의 " + withCommas(shaped) + "동 덧그림" : std::string()) + ") · 고객·후보지 건물 " +
                                     std::to_string(tinted) + "동 색칠"
-                              : shaped ? " · 실제 건물 " + withCommas(shaped) + "동(반경 " + kmText(area.r) + " 전체 윤곽·높이 — 후보지들이 넓게 흩어져 엔진 열기 대신" +
+                              : shaped ? " · 실제 건물 " + withCommas(shaped) + "동(반경 " + kmText(area.r) + " 전체 윤곽·높이 — 범위가 넓어 엔진 열기 대신" +
                                              (wideSkipped ? ", 후보지 원 밖 작은 건물 " + withCommas(static_cast<double>(wideSkipped)) + "동 생략" : std::string()) + ")"
                                        : std::string(area.ok ? " · 실제 건물을 못 열어 상자로" : "")) +
                         (roadPieces ? " · 도로 " + kmText(roadKm * 1000.0) : rd.file.empty() ? std::string(" · 도로 자료 없음(gis_osm_roads_free_1.shp 를 자료 폴더에)") : std::string());
@@ -3423,7 +3425,7 @@ namespace {
             }
             area.cx = (x0 + x1) / 2; area.cy = (y0 + y1) / 2;
             for (const auto& m : sites) area.r = std::max(area.r, std::hypot(m.cx - area.cx, m.cy - area.cy) + m.radius);
-            area.r = std::ceil((area.r + 200.0) / 50.0) * 50.0;   // 원 바깥 200 m 까지
+            area.r = std::ceil((area.r + kMapMarginM) / 50.0) * 50.0;   // 원 바깥 1 km 까지
             for (const auto& f : sites.front().files) {
                 bool all = true;
                 for (const auto& m : sites)
@@ -3432,9 +3434,14 @@ namespace {
             }
         }
         print("[지도] 후보지 " + std::to_string(sites.size()) + "곳 둘레 건물을 읽는 중…" +
-              (area.ok ? " (실제 건물 반경 " + kmText(area.r) + ")" : std::string(" (후보지들이 넓게 흩어져 범위 " + kmText(area.r) + " 전체 건물을 윤곽대로)")));
+              (area.ok ? " (실제 건물 반경 " + kmText(area.r) + ")" : std::string(" (범위가 넓어 " + kmText(area.r) + " 전체 건물을 윤곽대로)")));
         const std::string roadFile = site::findRoadFile(loadDirs());
-        runInBackground([sites, area, roadFile]() -> Finish {
+        runInBackground([sites, area0 = area, roadFile]() -> Finish {
+            MapArea area = area0;
+            if (area.ok) {   // 엔진 열기 한도(5만 동) — 넘을 듯하면 엔진에 맡기지 않고 모든 파일을 윤곽대로
+                const long long n = site::countWithin(area.file, area.cx, area.cy, area.r, &g_cancel);
+                if (n < 0 || n > kMapOpenMaxCount) area.ok = false;
+            }
             auto outs = std::make_shared<std::vector<MapOut>>(sites.size());
             auto rd = std::make_shared<MapRoads>();
             rd->file = roadFile;

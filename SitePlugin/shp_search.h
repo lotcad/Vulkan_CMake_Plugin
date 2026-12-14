@@ -97,6 +97,9 @@ struct Building {
 std::vector<Building> buildingsWithin(const std::vector<ShpFile>& files, double cx, double cy, double r,
                                       const std::atomic<bool>* cancel, std::string* err, bool withShape = false);
 
+// 상자 가운데가 원 안인 도형 수만(.shp 만 훑는다) — 엔진 열기(5만 동 한도)에 넘길지 미리 볼 때. 취소·못 엶 = -1
+long long countWithin(const ShpFile& file, double cx, double cy, double r, const std::atomic<bool>* cancel);
+
 // UTF-8 ↔ CP949 (macOS·Linux = iconv, Windows = 코드페이지 949)
 std::string utf8ToCp949(const std::string& s);
 std::string cp949ToUtf8(const std::string& s);
