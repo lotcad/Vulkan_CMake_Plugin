@@ -4252,7 +4252,7 @@ namespace {
             d.set("c", mj::Value::of(hexOf(col))); d.set("ring", mj::Value::of("#FFFFFF"));
             d.set("id", mj::Value::of(p.L));
             d.set("tip", mj::Value::of(std::to_string(p.rank) + "위 " + p.L + " · " + withCommas(p.score) + "점 · " + p.addr +
-                                       " — 누르면 패널, 두 번 누르면 그 건물로"));
+                                       (g_ui.settings.moveOnPick ? " — 누르면 그 건물로" : " — 누르면 패널, 두 번 누르면 그 건물로")));
             if (p.L == g_ui.sel) d.set("sel", mj::Value::flag(true));
             items.a.push_back(std::move(d));
             mj::Value t = item("text");
@@ -4270,7 +4270,10 @@ namespace {
         cv.set("h", mj::Value::of(230.0));
         cv.set("bg", mj::Value::of("#1E2227"));
         cv.set("items", std::move(items));
-        cv.set("tip", mj::Value::of("후보지 지도(가벼운 판) — 핀·원을 누르면 그 후보지, 두 번 누르면 그 건물로. 건물·도로까지 보려면 아래 '후보지 지도'"));
+        cv.set("tip", mj::Value::of(std::string("후보지 지도(가벼운 판) — ") +
+                                    (g_ui.settings.moveOnPick ? "핀·원을 누르면 그 건물로('누르면 이동' 끄면 패널만, 두 번 누르면 건물로)"
+                                                              : "핀·원을 누르면 그 후보지, 두 번 누르면 그 건물로") +
+                                    ". 건물·도로까지 보려면 아래 '후보지 지도'"));
         return cv;
     }
 
@@ -6017,7 +6020,8 @@ namespace {
             const auto i = static_cast<std::size_t>(std::max(0.0, v->n));
             if (i < g_ui.candOrder.size()) what = "pick:" + g_ui.candOrder[i];
         }
-        if (what == "mmap" && !text.empty()) {   // 패널 지도 핀·원 — 한 번 = 패널만, 두 번 = 그 건물로
+        if (what == "mmap" && !text.empty()) {   // 패널 지도 핀·원 — 리스트 줄처럼: '누르면 이동' 켜짐 = 한 번에 그 건물로, 꺼짐 = 패널만(두 번 = 건물로)
+            // (12/14 사용자 "미니뷰는 한번 클릭")
             if (text != g_ui.sel) g_ui.ciLive.clear();
             g_ui.sel = text;
             g_ui.tab = "sites";
@@ -6031,7 +6035,15 @@ namespace {
             lastPin = text;
             lastAt = now;
             const mj::Value* d = in.get("dbl");
-            if ((d && d->b) || quick) { focusCandidate(text); lastPin.clear(); }
+            const bool second = (d && d->b) || quick;
+            if (g_ui.settings.moveOnPick) {
+                // 첫 누름에 이미 갔으므로 두 번 누름의 두 번째는 넘긴다(같은 건물을 다시 배치하지 않게)
+                if (!second) {
+                    focusCandidate(text);
+                    if (g_ui.solo) applySolo(false);
+                    if (g_ui.cut) applyCut(false);
+                }
+            } else if (second) { focusCandidate(text); lastPin.clear(); }
         }
         else if (what == "addr") { g_ui.addr = text; startAddress(text); }
         else if (what == "find") startAddress(g_ui.addr);
