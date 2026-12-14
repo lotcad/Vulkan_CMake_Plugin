@@ -3486,11 +3486,19 @@ namespace {
                      named[n].second.first->name + " · " + withCommas(named[n].second.first->people) + "명", txt * 0.4, {0.95, 0.88, 0.62}, m.letter);
             }
             uint32_t id = 0;
-            if (CAD_CreateCircle(P(m.cx, m.cy, 1.0), m.radius * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) { finish(id, col, m.letter); frame.push_back(id); }
+            // 원·핀 딱지에 kind — 패널에서 고른 후보지를 지도에서 강조할 때 찾는다(applySelHighlight)
+            auto kindTag = [&](uint32_t oid, const char* kind) {
+                mj::Value t = mj::Value::object();
+                t.set("letter", mj::Value::of(m.letter));
+                t.set("kind", mj::Value::of(kind));
+                CAD_SetPluginTag(oid, kOwner, "map", mj::dump(t).c_str());
+            };
+            if (CAD_CreateCircle(P(m.cx, m.cy, 1.0), m.radius * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) { finish(id, col, m.letter); kindTag(id, "ring"); frame.push_back(id); }
             // 핀은 후보지 건물 한가운데 서므로 반투명 — 꽉 차면 그 건물을 가린다(12/14 사용자 "핀 투명했음 · 대상 건물이 안보임")
             if (CAD_CreateCylinder(P(m.cx, m.cy, 0), pinR * 1000.0, pinH * 1000.0, nullptr, &id) == CAD_OK) {
                 finish(id, col, m.letter);
                 CAD_SetObjectOpacity(id, 0.35);
+                kindTag(id, "pin");
                 frame.push_back(id);
             }
             // 이름표는 원 오른쪽 바깥(건물과 안 겹치게) + 핀 옆에 글자 하나
@@ -5735,8 +5743,68 @@ namespace {
         }, nullptr);
     }
 
+    // ── 고른 후보지 강조 — 후보지 지도 탭에서 패널로 고른 후보지를 반투명으로(12/15 사용자 "후보 선택 상태에서 수치지도로
+    // 돌아갈 때 선택된 후보지 뷰어에서 투명하게 강조" · "이 후보지 지도요"). 그 반경 원 안을 순위 색 반투명 면(땅 바로 위,
+    // 잠긴 도면층 — 누름 대상 아님, 딱지 "selhl")으로 채운다. 핀은 그대로(진하게 하면 건물을 가린다).
+    // 고른 후보지가 바뀌거나 탭·객체 수가 바뀌면 다시 본다. 건물 탭은 건드리지 않는다
+    constexpr const char* kSelHlLayer = "후보지 강조";
+    std::string g_selHlState;
+    void applySelHighlight() {
+        const std::string state = std::to_string(CAD_GetActiveDocument()) + ":" + g_ui.sel + ":" + std::to_string(CAD_GetObjectIds(nullptr, 0));
+        if (state == g_selHlState) return;
+        g_selHlState = state;
+        if (!activeIsMap()) return;
+        std::vector<uint32_t> old;
+        std::string oldSel, data;
+        uint32_t ring = 0;
+        for (uint32_t id : allObjectIds()) {
+            if (tagOf(id, "selhl", data)) {
+                old.push_back(id);
+                mj::Value v;
+                if (mj::parse(data, v)) oldSel = v.str("letter");
+                continue;
+            }
+            if (!tagOf(id, "map", data)) continue;
+            mj::Value v;
+            if (!mj::parse(data, v)) continue;
+            const std::string kind = v.str("kind");
+            if (kind == "ring" && v.str("letter") == g_ui.sel) ring = id;
+        }
+        if (!old.empty() && oldSel == g_ui.sel && ring) return;
+        uint32_t layer = 0;
+        if (CAD_FindLayer(kSelHlLayer, &layer) != CAD_OK && CAD_CreateLayer(kSelHlLayer, &layer) != CAD_OK) layer = 0;
+        if (layer) CAD_SetLayerLocked(layer, false);
+        if (!old.empty()) CAD_EntityErase(old.data(), static_cast<uint32_t>(old.size()));
+        CAD_GeVec3 mn{}, mx{};
+        if (ring && CAD_EntityGetExtents(ring, &mn, &mx) == CAD_OK) {
+            const double cx = (mn.x + mx.x) / 2, cy = (mn.y + mx.y) / 2, r = (mx.x - mn.x) / 2, z = mn.z - 400.0;   // 원(1 m)보다 조금 아래
+            constexpr int kSeg = 72;
+            std::vector<CAD_GeVec3> pts{{cx, cy, z}};
+            for (int i = 0; i < kSeg; ++i) {
+                const double t = 2 * 3.14159265358979 * i / kSeg;
+                pts.push_back({cx + r * std::cos(t), cy + r * std::sin(t), z});
+            }
+            std::vector<uint32_t> idx;
+            for (int i = 0; i < kSeg; ++i) { idx.push_back(0); idx.push_back(1 + i); idx.push_back(1 + (i + 1) % kSeg); }
+            CAD_Color col{0.9, 0.7, 0.2};
+            CAD_GetColor(ring, &col);
+            uint32_t disc = 0;
+            if (CAD_CreateMesh(pts.data(), static_cast<uint32_t>(pts.size()), idx.data(), static_cast<uint32_t>(idx.size()), nullptr, nullptr, &disc) == CAD_OK) {
+                CAD_SetColor(disc, col);
+                CAD_SetObjectOpacity(disc, 0.22);
+                if (layer) CAD_SetObjectLayer(disc, layer);
+                mj::Value t = mj::Value::object();
+                t.set("letter", mj::Value::of(g_ui.sel));
+                CAD_SetPluginTag(disc, kOwner, "selhl", mj::dump(t).c_str());
+            }
+        }
+        if (layer) CAD_SetLayerLocked(layer, true);   // 누름 대상 아님 — 누르면 아래 건물·핀이 잡힌다
+        g_selHlState = std::to_string(CAD_GetActiveDocument()) + ":" + g_ui.sel + ":" + std::to_string(CAD_GetObjectIds(nullptr, 0));
+    }
+
     void refreshPanel() {
         if (!g_ui.item || g_ui.drawing) return;
+        applySelHighlight();
         if (!g_ui.solo && !g_soloHidden.empty()) soloRestoreHere();   // 다른 탭에서 끈 그 공간만 보기 — 이 탭으로 오면 되살린다
         if (g_ui.cut || g_cut.on) applyCut(false);   // 단면은 탭마다가 아니라 엔진 하나 — 탭을 바꾸면 이 탭 배치 높이로(없으면 끔)
         g_ui.drawing = true;
