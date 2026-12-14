@@ -8,6 +8,7 @@
 #include <cmath>
 #include <ctime>
 #include <set>
+#include <tuple>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -80,6 +81,7 @@ Settings loadSettings() {
     s.rateCorp = std::clamp(v.num("rateCorp", s.rateCorp), 0.0, 1.0);
     s.targetRate = std::clamp(v.num("targetRate", s.targetRate), 0.0, 1.0);
     s.joinRate = std::clamp(v.num("joinRate", s.joinRate), 0.0, 1.0);
+    s.residentRate = std::clamp(v.num("residentRate", s.residentRate), 0.0, 1.0);
     if (v.get("concept") && !v.str("concept").empty()) s.concept = v.str("concept");
     if (const mj::Value* u = v.get("useClaude"); u && u->kind == mj::Value::Bool) s.useClaude = u->b;
     if (const mj::Value* u = v.get("moveOnPick"); u && u->kind == mj::Value::Bool) s.moveOnPick = u->b;
@@ -99,6 +101,7 @@ bool saveSettings(const Settings& s, std::string* err) {
     v.set("rateCorp", mj::Value::of(s.rateCorp));
     v.set("targetRate", mj::Value::of(s.targetRate));
     v.set("joinRate", mj::Value::of(s.joinRate));
+    v.set("residentRate", mj::Value::of(s.residentRate));
     v.set("concept", mj::Value::of(s.concept));
     v.set("useClaude", mj::Value::flag(s.useClaude));
     v.set("moveOnPick", mj::Value::flag(s.moveOnPick));
@@ -170,11 +173,54 @@ namespace {
     };
 }
 
-double targetOf(const mj::Value& c, const Settings& s) {
+double workerTargetOf(const mj::Value& c, const Settings& s) {
     const RateOf rate{audienceShareOf(c, s), s};
     double t = 0;
     for (const auto& cu : c.arr("customers")) if (customerOn(cu)) t += cu.num("people") * rate(cu);
     return t;
+}
+
+double residentTargetOf(const mj::Value& c, const Settings& s) {
+    const mj::Value* rj = c.get("residents");
+    if (!rj) return -1;
+    double t = 0;
+    bool any = false;
+    for (const auto& d : rj->arr("dongs")) {
+        const double all = d.num("all"), in = d.num("in");
+        if (all <= 0 || in <= 0) continue;
+        const double n = residentsOf(d.str("code"), s.audience);
+        if (n < 0) continue;
+        t += n * std::min(1.0, in / all);
+        any = true;
+    }
+    return any || rj->arr("dongs").empty() ? t : -1;
+}
+
+std::string residentDongsText(const mj::Value& c, const Settings& s, std::size_t n) {
+    const mj::Value* rj = c.get("residents");
+    if (!rj) return {};
+    std::vector<std::tuple<double, std::string, double>> ds;   // 주민 표적 · 동 이름 · 몫
+    for (const auto& d : rj->arr("dongs")) {
+        const double all = d.num("all"), in = d.num("in");
+        if (all <= 0 || in <= 0) continue;
+        std::string name;
+        const double p = residentsOf(d.str("code"), s.audience, &name);
+        if (p <= 0) continue;
+        const double share = std::min(1.0, in / all);
+        ds.push_back({p * share, name.substr(name.rfind(' ') + 1), share});
+    }
+    std::sort(ds.begin(), ds.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
+    std::string out;
+    for (std::size_t k = 0; k < ds.size() && k < n; ++k)
+        out += (out.empty() ? "" : " · ") + std::get<1>(ds[k]) + " " + withCommas(std::get<0>(ds[k])) + "명(동 주거의 " +
+               withCommas(std::get<2>(ds[k]) * 100) + "%)";
+    if (ds.size() > n) out += " 외 " + std::to_string(ds.size() - n) + "곳";
+    return out;
+}
+
+double targetOf(const mj::Value& c, const Settings& s) {
+    const double r = residentTargetOf(c, s);
+    return workerTargetOf(c, s) + (r > 0 ? r * s.residentRate : 0.0);
 }
 
 RankInfo rankInfo(const std::vector<mj::Value>& cands) {
@@ -220,7 +266,9 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
         const auto& c = cands[i];
         Ranked r;
         r.index = i;
-        r.targetPeople = targetOf(c, st);
+        r.workerPeople = workerTargetOf(c, st);
+        r.residentPeople = std::max(0.0, residentTargetOf(c, st)) * st.residentRate;
+        r.targetPeople = r.workerPeople + r.residentPeople;
         const RateOf rate{audienceShareOf(c, st), st};
         double w = 0, wd = 0;
         for (const auto& cu : c.arr("customers")) {
@@ -228,6 +276,10 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
             const double t = cu.num("people") * rate(cu);
             w += t;
             wd += t * cu.num("dist");
+        }
+        if (r.residentPeople > 0) if (const mj::Value* rj = c.get("residents")) {   // 주민은 반경 안 주거 건물까지 연면적 가중 평균 거리
+            w += r.residentPeople;
+            wd += r.residentPeople * rj->num("dist");
         }
         r.avgDist = w > 0 ? wd / w : 0;
         r.walk = r.avgDist / 80.0;
@@ -256,7 +308,7 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
     // 이유 — 강점(점수 높은 요인 둘, 55점 이상) · 약점(가장 낮은 요인, 45점 아래)
     for (auto& r : rs) {
         const auto& c = cands[r.index];
-        if (activeCustomers(c).empty() || r.targetPeople <= 0) { r.reason = "고른 고객 사업장이 없습니다 — 반경을 넓히거나 고객을 고르세요."; continue; }
+        if (r.targetPeople <= 0) { r.reason = "고른 고객 사업장이 없습니다 — 반경을 넓히거나 고객을 고르세요."; continue; }
         struct F { const char* key; double w, v; };
         std::vector<F> fs = {{"tgt", st.wTarget, r.target}, {"cmp", wComp, r.comp}, {"near", st.wNear, r.near}, {"cap", st.wScale, r.scale}};
         fs.erase(std::remove_if(fs.begin(), fs.end(), [](const F& f) { return f.w <= 0; }), fs.end());
@@ -272,9 +324,12 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
         if (top.size() > 2) names += " 등";
         const mj::Value* store = c.get("store");
         auto phrase = [&](const std::string& key, bool good) -> std::string {
-            if (key == "tgt")
-                return good ? "반경 " + withCommas(c.num("radius")) + " m " + st.audience.text() + " 표적 " + withCommas(r.targetPeople) + "명(" + names + ")"
-                            : st.audience.text() + " 표적 " + withCommas(r.targetPeople) + "명으로 적음";
+            if (key == "tgt") {
+                const std::string split = r.residentPeople > 0 ? " — 직장 " + withCommas(r.workerPeople) + " · 주민 " + withCommas(r.residentPeople) : std::string();
+                return good ? "반경 " + withCommas(c.num("radius")) + " m " + st.audience.text() + " 표적 " + withCommas(r.targetPeople) + "명(" +
+                                  (names.empty() ? std::string("주민") : names) + split + ")"
+                            : st.audience.text() + " 표적 " + withCommas(r.targetPeople) + "명" + (split.empty() ? "" : "(" + split.substr(5) + ")") + "으로 적음";
+            }
             if (key == "cmp") {
                 char per[32];
                 std::snprintf(per, sizeof per, "%.1f", r.compPer);
@@ -579,12 +634,14 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         populationReady()
             ? "표적 = 근무 인원 × 표적 비율. 표적 비율 = 후보지 시·군·구 주민 20~64세 중 " + st.audience.text() + "의 몫(행정안전부 주민등록 인구 " + populationMonth() +
                   ") — 근무자의 성·연령 구성이 그 시·군·구 주민과 같다고 가정(사업장별 근무자 성·연령은 공개 자료가 없음). 예상 회원 = 표적 × " + pct(st.joinRate) +
-                  "(가정). 표적 고객 점수 = 표적 ÷ 후보 중 최대."
+                  "(가정). 표적 고객 점수 = 표적 ÷ 후보 중 최대." +
+                  " 주민 표적 = 반경 안에 든 법정동마다 그 동 " + st.audience.text() + " 주민 × (반경 안 주거 건물 연면적 ÷ 그 동 주거 연면적) × " +
+                  pct(st.residentRate) + " — 동 안에서 주거 연면적에 고르게 산다고 가정. 동네에 살면서 근처에서 일하는 사람은 두 번 셀 수 있습니다."
             : "표적 = 근무 인원 × 표적 비율(가정: 공공 " + pct(st.ratePublic) + " · 대기업 " + pct(st.rateCorp) + " · 그 밖 " + pct(st.targetRate) +
                   " — 주민등록 인구 자료(공공데이터포털 15099158)를 두면 고른 성별·연령대로 바뀝니다), 예상 회원 = 표적 × " + pct(st.joinRate) + "(가정).",
         "경쟁 적음 = 후보 중 가장 적은 '표적 1천 명당 경쟁 가게' ÷ 이 후보의 값. 경쟁 가게 = 반경 안 상가정보의 같은 업종 소분류(필라테스 → 요가/필라테스 학원, 피부관리 → 피부 관리실 …) — "
-        "상가정보 업종 분류가 틀린 가게도 섞여 있고, 주민 고객은 세지 않아 1천 명당 값은 크게 나옵니다(후보끼리 견주는 데만 씁니다).",
-        "가까움 = 100 − (고객 사업장까지 표적 가중 평균 걸어서 분 − 3) × 7. 거리는 건물 가운데끼리 직선, 걸어서 = 직선 ÷ 분당 80 m(실제 길은 더 멂).",
+        "상가정보 업종 분류가 틀린 가게도 섞여 있어 1천 명당 값은 후보끼리 견주는 데만 씁니다(표적 = 직장 + 주민).",
+        "가까움 = 100 − (고객 사업장·반경 안 주거 건물까지 표적 가중 평균 걸어서 분 − 3) × 7. 거리는 건물 가운데끼리 직선, 걸어서 = 직선 ÷ 분당 80 m(실제 길은 더 멂).",
         ri.capacity ? "규모 = 그 층에 들어가는 홀 가구(리포머 …) 대수 ÷ 후보 중 최대 — 가상 배치(윤곽 안 가장 큰 직사각형, 넓은 층은 임대 구획을 가정)로 센 것입니다."
                     : "규모 = 반경 안 업무시설 연면적 밀도(m²/km²) ÷ 후보 중 최대 — 모든 후보지에 가게를 배치하면 들어가는 가구 대수로 바뀝니다.",
         "고객 구분은 건물 이름·용도로 나눈 것이라 틀릴 수 있습니다: 공공(청사·우체국·경찰·소방 …) · 대기업 · 연구소 · 병원(5천 m² 이상) · "
@@ -660,6 +717,12 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
                    withCommas(r.targetPeople * st.joinRate) + "명(가정)" +
                    (c.str("savedAt").empty() ? std::string() : " · " + c.str("savedAt")),
                9, kSub);
+        if (r.residentPeople > 0) {
+            w.y += 2;
+            w.para("표적 " + withCommas(r.targetPeople) + "명 = 직장 " + withCommas(r.workerPeople) + " + 주민 " + withCommas(r.residentPeople) +
+                       "명(" + residentDongsText(c, st, 3) + ")",
+                   9, kSub);
+        }
         if (c.get("bigCorps")) {   // 대기업 인식 전에 저장한 후보지에는 없다
             std::string corps;
             int n = 0;

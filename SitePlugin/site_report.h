@@ -26,6 +26,7 @@ struct Settings {
     // 표적 비율(가정 — 필라테스면 25~49세 여성 비율): 공공(청사) · 대기업 · 그 밖. 예시 HTML 의 38 % · 30 % 를 기본으로(출처 없는 예시값)
     double ratePublic = 0.38, rateCorp = 0.30, targetRate = 0.30;
     double joinRate = 0.02;                          // 가입률(가정)
+    double residentRate = 1.0;                       // 주민 표적을 얼마나 셀까(0~1, 1 = 반경 안 고른 성·연령 주민 모두) — 12/14 사용자 "주민도"
     std::string concept = "필라테스인데 방 2개를 만들어 피부관리 기기를 두고, 쉬는 공간도 같이";   // 할 가게 — 모든 후보지에 같이
     bool useClaude = true;
     bool moveOnPick = true;  // 패널 ⑤ 에서 후보지 이름을 누르면 시점도 그 건물로(끄면 패널만 바뀜)   // 가게 글을 Claude 로 읽기(키가 있을 때) — 끄면 낱말 표만
@@ -39,7 +40,12 @@ double peopleOf(const mj::Value& cand);                          // 그 고객�
 // 후보지의 표적 비율 — 주민등록 인구로(그 시·군·구 20~64세 중 고른 성별·연령대 몫), 없으면 -1
 double audienceShareOf(const mj::Value& cand, const Settings& s, std::string* region = nullptr);
 // 후보지의 표적 = Σ 고객 추정 인원 × 표적 비율(인구 자료 몫, 없으면 구분별 가정값)
-double targetOf(const mj::Value& cand, const Settings& s);
+double targetOf(const mj::Value& cand, const Settings& s);          // 직장 표적 + 주민 표적 × residentRate
+double workerTargetOf(const mj::Value& cand, const Settings& s);    // 고객 사업장 근무자 중 표적
+// 주민 표적 = Σ 반경 안 법정동마다 (그 동 고른 성·연령 주민 × 반경 안 주거 연면적 몫). 몫("residents")이 없거나 인구 자료가 없으면 -1
+double residentTargetOf(const mj::Value& cand, const Settings& s);
+// 주민 표적이 든 동 — "장지동 9,722명의 62% · 송동 …"(큰 차례 n곳)
+std::string residentDongsText(const mj::Value& cand, const Settings& s, std::size_t n);
 Settings loadSettings();
 bool saveSettings(const Settings& s, std::string* err);
 
@@ -47,7 +53,8 @@ struct Ranked {
     std::size_t index = 0;          // cands 의 몇 번째
     double score = 0;               // 0~100
     double target = 0, comp = 0, near = 0, scale = 0;   // 요인 점수 0~1
-    double targetPeople = 0;        // 표적(명)
+    double targetPeople = 0;        // 표적(명) = 직장 + 주민
+    double workerPeople = 0, residentPeople = 0;   // 그중 직장 표적 · 주민 표적(× residentRate)
     double avgDist = 0;             // 고객까지 표적 가중 평균 m
     double walk = 0;                // 그 거리를 걸어서(분, 분당 80 m)
     int compCount = -1;             // 반경 안 경쟁 가게(-1 = 자료 없음)

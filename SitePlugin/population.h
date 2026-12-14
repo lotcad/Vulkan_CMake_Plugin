@@ -25,4 +25,7 @@ std::string populationMonth();   // "2026-11"
 // 주소(건물 자료 A4 꼴 "경기도 용인시 수지구 풍덕천동 …") 의 시·군·구에서 표적 몫(0~1). 못 찾으면 -1
 double audienceShare(const std::string& address, const Audience& a, std::string* region = nullptr);
 
+// 법정동(코드 10자리 — 건물 PNU 앞 10자리) 주민 중 고른 성별·연령대 수(나이 범위 그대로). 못 찾으면 -1. name = "경기도 화성시 동탄구 장지동"
+double residentsOf(const std::string& dongCode, const Audience& a, std::string* name = nullptr);
+
 }  // namespace site

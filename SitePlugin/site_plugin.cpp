@@ -2001,8 +2001,53 @@ namespace {
         Ring outline;                   // 사용자가 고친 그 층 외곽(없으면 비움)
         site::Pins pins;                // 손으로 고친 가구(그 층)
         site::InteriorProgram prog;     // 가게 글 설정표 + 이 후보지만 고친 것(custom)
+        std::vector<site::ShpFile> resFiles;   // 주민 몫을 잴 건물 자료(비면 이미 있음 — 다시 안 잼)
     };
-    struct AnalysisOut { bool shapeOk = false; site::BuildingShape shape; site::FloorPlan fp, raw; site::Competition comp; std::string err; };   // raw = 고정 반영 전(보고서 평면)
+    // 주민 표적의 몫 — 반경 안 주거 연면적 ÷ 그 법정동 전체 주거 연면적(동마다). 몫만 남기고 사람 수는 셀 때 인구 자료로(성·연령을 바꿔도 다시 안 훑게)
+    struct ResidentShare { std::string code; double inArea = 0, allArea = 0; };
+    struct ResidentScan { bool ok = false; std::vector<ResidentShare> dongs; double dist = 0, area = 0; std::string err; };
+    ResidentScan scanResidents(const std::vector<site::ShpFile>& files, double cx, double cy, double r) {
+        ResidentScan rs;
+        std::string e;
+        const auto bs = site::buildingsWithin(files, cx, cy, r, &g_cancel, &e);
+        std::map<std::string, double> in;
+        double wd = 0;
+        for (const auto& b : bs) {
+            if (!site::isResidentialUsage(b.usage) || b.pnu.size() < 10 || b.area <= 0) continue;
+            in[b.pnu.substr(0, 10)] += b.area;
+            wd += b.area * b.dist;
+            rs.area += b.area;
+        }
+        rs.dist = rs.area > 0 ? wd / rs.area : 0;
+        std::set<std::string> codes;
+        for (const auto& kv : in) codes.insert(kv.first);
+        const auto all = codes.empty() ? std::map<std::string, double>{} : site::residentialAreaByDong(files, codes, &g_cancel, &e);
+        for (const auto& [code, a] : in) {
+            const auto f = all.find(code);
+            rs.dongs.push_back({code, a, std::max(a, f == all.end() ? a : f->second)});
+        }
+        rs.ok = !g_cancel;
+        rs.err = e;
+        return rs;
+    }
+    mj::Value residentsJson(const ResidentScan& rs, double radius) {
+        mj::Value j = mj::Value::object();
+        j.set("radius", mj::Value::of(radius));
+        j.set("dist", mj::Value::of(std::round(rs.dist)));
+        j.set("area", mj::Value::of(std::round(rs.area)));
+        mj::Value ds = mj::Value::array();
+        for (const auto& d : rs.dongs) {
+            mj::Value e = mj::Value::object();
+            e.set("code", mj::Value::of(d.code));
+            e.set("in", mj::Value::of(std::round(d.inArea)));
+            e.set("all", mj::Value::of(std::round(d.allArea)));
+            ds.a.push_back(std::move(e));
+        }
+        j.set("dongs", std::move(ds));
+        return j;
+    }
+    struct AnalysisOut { bool shapeOk = false; site::BuildingShape shape; site::FloorPlan fp, raw; site::Competition comp; std::string err;
+                         ResidentScan res; };   // raw = 고정 반영 전(보고서 평면)
     bool g_shopImportTried = false;
     std::string g_focusAfter;                    // 분석이 끝나면 이 후보지로(패널 층 단추)
     void focusCandidate(const std::string& letter);
@@ -2086,6 +2131,11 @@ namespace {
                 } else {
                     c.erase("competition");
                 }
+                if (o.res.ok) {
+                    c.set("residents", residentsJson(o.res, it.radius));
+                    const double rt = site::residentTargetOf(c, g_ui.settings);
+                    if (rt >= 0) line += " · 주민 표적 " + withCommas(rt) + "명";
+                } else if (!o.res.err.empty()) line += " · 주민 못 셈(" + o.res.err + ")";
                 lines += "\n" + line;
             }
         }
@@ -2128,6 +2178,7 @@ namespace {
         }
     }
 
+    std::vector<site::ShpFile> filesAt(const std::string& sido, double x, double y);
     void startAnalysis(bool quiet, const std::string& only, bool layoutOnly) {
         if (g_busy) { if (!quiet || layoutOnly) print("[가게] " + busyText()); return; }
         std::vector<mj::Value> cands;
@@ -2183,6 +2234,11 @@ namespace {
             }
             loadOutline(it.a1, it.floor, it.outline);
             if (const mj::Value* cu = c.get("custom")) it.pins = pinsOf(*cu, it.floor);
+            {   // 주민 몫 — 없거나 반경이 바뀌었으면
+                const mj::Value* rj = c.get("residents");
+                if (!layoutOnly && it.cx != 0 && (!rj || std::fabs(rj->num("radius") - it.radius) > 0.5))
+                    it.resFiles = filesAt(it.sido, it.cx, it.cy);
+            }
             if (!it.a1.empty()) items.push_back(std::move(it));
         }
         if (layoutOnly && items.empty()) { print("[인테리어] " + only + " 가 목록에 없습니다"); return; }
@@ -2201,6 +2257,7 @@ namespace {
                 if (o.shapeOk && o.fp.ok) o.raw = o.fp;
                 if (o.shapeOk && o.fp.ok && !items[i].pins.empty())
                     site::applyPins(o.fp, items[i].pins, items[i].prog.hasHall ? items[i].prog.hallUnit.name : std::string());
+                if (!items[i].resFiles.empty()) o.res = scanResidents(items[i].resFiles, items[i].cx, items[i].cy, items[i].radius);
                 if (!layoutOnly && !classes.empty() && !shops.empty() && items[i].cx != 0)
                     o.comp = site::countCompetitors(site::shopFilesFor(shops, items[i].sido.empty() ? "11" : items[i].sido), classes, items[i].cx,
                                                     items[i].cy, items[i].radius, 10, &g_cancel);
@@ -5384,7 +5441,9 @@ namespace {
                                     (store->str("reader") == "claude" ? " · Claude 설정표" : "") + "): " + store->str("summary")));
                     else add(textRow("가게 배치 없음 — ④ 모든 후보지에 배치·분석", "muted"));
                     addInteriorControls(rows, c);
-                    add(textRow("근무 " + withCommas(site::peopleOf(c)) + "명 → 표적 " + withCommas(r.targetPeople) + "명 · 예상 회원 " +
+                    add(textRow("근무 " + withCommas(site::peopleOf(c)) + "명 → 표적 " + withCommas(r.targetPeople) + "명" +
+                                    (r.residentPeople > 0 ? "(직장 " + withCommas(r.workerPeople) + " · 주민 " + withCommas(r.residentPeople) + ")" : std::string()) +
+                                    " · 예상 회원 " +
                                 withCommas(r.targetPeople * st.joinRate) + "명(가정)" +
                                 (r.walk > 0 ? " · 고객까지 걸어서 평균 " + std::to_string(static_cast<int>(r.walk + 0.5)) + "분" : std::string())));
                     if (const mj::Value* comp = c.get("competition")) {
@@ -5413,6 +5472,15 @@ namespace {
                         add(textRow("반경 " + withCommas(c.num("radius")) + " m · 건물 " + withCommas(c.num("buildings")) + "동 · 업무시설 " +
                                         withCommas(c.num("officeArea")) + " m²" + (corps.empty() ? std::string() : " · 대기업 " + corps),
                                     "muted"));
+                        {   // 주민 표적(반경 안 법정동 주민 × 주거 연면적 몫)
+                            const double rt = site::residentTargetOf(c, g_ui.settings);
+                            if (rt > 0)
+                                add(tipped(textRow("주민 표적 " + withCommas(rt * g_ui.settings.residentRate) + "명 · " + site::residentDongsText(c, g_ui.settings, 3), "muted"),
+                                           g_ui.settings.audience.text() + " 주민(주민등록 " + site::populationMonth() +
+                                               ") × 반경 안 주거 건물 연면적 몫 × 주민 반영 % — 동 안에 고르게 산다고 가정"));
+                            else if (!c.get("residents"))
+                                add(textRow("주민 표적: 아직 안 셈 — [모든 후보지에 배치·분석]을 누르면 셉니다", "muted"));
+                        }
                         const std::string near = nearBigSitesText(c, 3);
                         if (!near.empty())
                             add(tipped(textRow("가까운 대기업 사업장: " + near, "muted"),
@@ -5465,6 +5533,7 @@ namespace {
                 slider("targetRate", "표적 비율 그 밖 %", st.targetRate * 100, 5, 60, 0);
             }
             slider("joinRate", "가입률 %", st.joinRate * 100, 0.5, 5, 1);
+            slider("residentRate", "주민 반영 %", st.residentRate * 100, 0, 100, 0);
         }
         }   // sites
         if (CAD_SetPluginPanelForm(g_ui.item, mj::dump(rows).c_str()) != CAD_OK)
@@ -5796,7 +5865,7 @@ namespace {
         }
         else if (v && v->kind == mj::Value::Number &&
                  (what == "wTarget" || what == "wComp" || what == "wNear" || what == "wScale" || what == "ratePublic" || what == "rateCorp" ||
-                  what == "targetRate" || what == "joinRate")) {
+                  what == "targetRate" || what == "joinRate" || what == "residentRate")) {
             site::Settings& st = g_ui.settings;
             if (what == "wTarget") st.wTarget = std::round(v->n);
             else if (what == "wComp") st.wComp = std::round(v->n);
@@ -5805,6 +5874,7 @@ namespace {
             else if (what == "wNear") st.wNear = std::round(v->n);
             else if (what == "wScale") st.wScale = std::round(v->n);
             else if (what == "targetRate") st.targetRate = std::round(v->n) / 100.0;
+            else if (what == "residentRate") st.residentRate = std::round(v->n) / 100.0;
             else st.joinRate = std::round(v->n * 10.0) / 1000.0;
             std::string err;
             if (!in.get("live") && !site::saveSettings(st, &err)) print("[후보지] 설정을 못 썼습니다: " + err);   // 놓을 때 한 번 저장

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <map>
 #include <string_view>
 
@@ -489,6 +490,62 @@ bool recordsOfA1(const std::vector<ShpFile>& files, const std::vector<std::strin
     return true;
 }
 }  // namespace
+
+bool isResidentialUsage(const std::string& u) { return u == "공동주택" || u == "단독주택"; }
+
+std::map<std::string, double> residentialAreaByDong(const std::vector<ShpFile>& files, const std::set<std::string>& codes,
+                                                    const std::atomic<bool>* cancel, std::string* err) {
+    static std::mutex mu;
+    static std::map<std::string, std::map<std::string, double>> memo;   // .dbf 경로 → 동 코드 → 연면적(훑은 동만)
+    static std::map<std::string, std::set<std::string>> scanned;        // .dbf 경로 → 훑은 동 코드
+    const std::string apt = utf8ToCp949("공동주택"), house = utf8ToCp949("단독주택");
+    std::map<std::string, double> out;
+    for (const auto& file : files) {
+        std::set<std::string> need;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto& c : codes) if (!scanned[file.dbf].count(c)) need.insert(c);
+        }
+        if (!need.empty()) {
+            std::ifstream in(fs::u8path(file.dbf), std::ios::binary);
+            DbfLayout L;
+            std::string e;
+            if (!in || !readLayout(in, L, e)) { if (err) *err = file.dbf + ": " + (e.empty() ? "못 엶" : e); continue; }
+            const Field *fPnu = L.get("A2"), *fUse = L.get("A9"), *fArea = L.get("A14");
+            if (!fPnu || !fUse || !fArea) { if (err) *err = file.dbf + ": A2·A9·A14 칸 없음"; continue; }
+            std::map<std::string, double> got;
+            const size_t chunkRecs = std::max<size_t>(1, (16u << 20) / L.recordLen);
+            std::vector<char> buf(chunkRecs * L.recordLen);
+            bool cancelled = false;
+            for (uint32_t done = 0; done < L.count;) {
+                if (cancel && cancel->load(std::memory_order_relaxed)) { cancelled = true; break; }
+                const size_t n = std::min<size_t>(chunkRecs, L.count - done);
+                if (!in.read(buf.data(), static_cast<std::streamsize>(n * L.recordLen))) break;
+                for (size_t k = 0; k < n; ++k) {
+                    const char* r = buf.data() + k * L.recordLen;
+                    if (r[0] == '*') continue;
+                    const std::string_view use = fieldOf(r, fUse);
+                    if (use != apt && use != house) continue;
+                    const std::string_view pnu = fieldOf(r, fPnu);
+                    if (pnu.size() < 10) continue;
+                    const std::string code(pnu.substr(0, 10));
+                    if (!need.count(code)) continue;
+                    got[code] += std::atof(std::string(fieldOf(r, fArea)).c_str());
+                }
+                done += static_cast<uint32_t>(n);
+            }
+            if (cancelled) { if (err) *err = "취소됨"; return out; }
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto& c : need) { scanned[file.dbf].insert(c); memo[file.dbf][c] = got.count(c) ? got[c] : 0.0; }
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto& c : codes) {
+            const auto& m = memo[file.dbf];
+            if (const auto it = m.find(c); it != m.end()) out[c] += it->second;
+        }
+    }
+    return out;
+}
 
 long long countWithin(const ShpFile& file, double cx, double cy, double r, const std::atomic<bool>* cancel) {
     std::ifstream shp(fs::u8path(file.shp), std::ios::binary);

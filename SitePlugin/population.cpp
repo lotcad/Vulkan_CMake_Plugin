@@ -25,6 +25,7 @@ namespace {
     struct Table {
         std::string path, month;
         std::map<std::string, Pop> byRegion;   // "경기도 용인시 수지구" → 나이별
+        std::map<std::string, std::pair<std::string, Pop>> byDong;   // 법정동 코드 10자리 → (이름, 나이별)
     };
     std::mutex g_mu;
     std::vector<std::string> g_folders;
@@ -73,9 +74,14 @@ namespace {
             const std::string sido = cp949ToUtf8(f[2]), sgg = cp949ToUtf8(f[3]);
             const std::string key = sgg.empty() ? sido : sido + " " + sgg;
             Pop& p = g_table.byRegion[key];
+            auto& d = g_table.byDong[f[0]];
+            const std::string emd = cp949ToUtf8(f[4]), ri = cp949ToUtf8(f[5]);
+            d.first = key + (emd.empty() ? "" : " " + emd) + (ri.empty() ? "" : " " + ri);
             for (int a = 0; a <= 110; ++a) {
                 p.male[a] += std::atof(f[9 + a].c_str());
                 p.female[a] += std::atof(f[120 + a].c_str());
+                d.second.male[a] += std::atof(f[9 + a].c_str());
+                d.second.female[a] += std::atof(f[120 + a].c_str());
             }
         }
         g_table.path = path;
@@ -122,6 +128,21 @@ double audienceShare(const std::string& address, const Audience& a, std::string*
         if (a.sex != 1) want += best->female[age];
     }
     return all > 0 ? want / all : -1;
+}
+
+double residentsOf(const std::string& dongCode, const Audience& a, std::string* name) {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_loaded) load();
+    const auto it = g_table.byDong.find(dongCode);
+    if (it == g_table.byDong.end()) return -1;
+    if (name) *name = it->second.first;
+    const Pop& p = it->second.second;
+    double n = 0;
+    for (int age = std::max(0, a.ageMin); age <= std::min(110, a.ageMax); ++age) {
+        if (a.sex != 2) n += p.male[age];
+        if (a.sex != 1) n += p.female[age];
+    }
+    return n;
 }
 
 }  // namespace site

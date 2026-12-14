@@ -11,6 +11,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -96,6 +98,12 @@ struct Building {
 // withShape = 윤곽(rings)도 담는다(후보지 지도에서 엔진 열기 없이 실제 모양으로 그릴 때)
 std::vector<Building> buildingsWithin(const std::vector<ShpFile>& files, double cx, double cy, double r,
                                       const std::atomic<bool>* cancel, std::string* err, bool withShape = false);
+
+// 주거 건물(용도 공동주택·단독주택) — 주민 표적의 몫을 잴 때
+bool isResidentialUsage(const std::string& usageUtf8);
+// 주거 건물 연면적 합 — 법정동 코드(PNU 앞 10자리)마다, codes 에 든 동만. .dbf 를 훑으므로 파일·동마다 기억해 두 번째부터 바로
+std::map<std::string, double> residentialAreaByDong(const std::vector<ShpFile>& files, const std::set<std::string>& codes,
+                                                    const std::atomic<bool>* cancel, std::string* err);
 
 // 상자 가운데가 원 안인 도형 수만(.shp 만 훑는다) — 엔진 열기(5만 동 한도)에 넘길지 미리 볼 때. 취소·못 엶 = -1
 long long countWithin(const ShpFile& file, double cx, double cy, double r, const std::atomic<bool>* cancel);
