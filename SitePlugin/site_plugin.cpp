@@ -3494,6 +3494,24 @@ namespace {
                 CAD_SetPluginTag(oid, kOwner, "map", mj::dump(t).c_str());
             };
             if (CAD_CreateCircle(P(m.cx, m.cy, 1.0), m.radius * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) { finish(id, col, m.letter); kindTag(id, "ring"); frame.push_back(id); }
+            // 경계 띠 — 원은 화면에서 1 px 라 멀리서 안 보였다. 원 둘레에 순위 색 납작한 고리(폭 = 반경 5 % · 지도 폭/250 중 큰 것,
+            // 반경 15 % 넘지 않게)를 원보다 조금 아래(강조 면보다 위)에. 잠긴 꾸밈 도면층 — 누름은 원·아래 건물이 받는다(12/15 "동그라미 경계 두께")
+            {
+                const double w = std::min(std::max({m.radius * 0.05, span / 250.0, 5.0}), m.radius * 0.15);
+                const double rIn = m.radius - w / 2, rOut = m.radius + w / 2;
+                constexpr int kSeg = 96;
+                std::vector<CAD_GeVec3> pts;
+                std::vector<uint32_t> idx;
+                for (int k = 0; k < kSeg; ++k) {
+                    const double t = 2 * 3.14159265358979 * k / kSeg;
+                    pts.push_back(P(m.cx + rIn * std::cos(t), m.cy + rIn * std::sin(t), 0.8));
+                    pts.push_back(P(m.cx + rOut * std::cos(t), m.cy + rOut * std::sin(t), 0.8));
+                    const uint32_t a = 2 * k, b = 2 * k + 1, c = 2 * ((k + 1) % kSeg), d = c + 1;
+                    for (uint32_t v : {a, b, d, a, d, c}) idx.push_back(v);
+                }
+                if (CAD_CreateMesh(pts.data(), static_cast<uint32_t>(pts.size()), idx.data(), static_cast<uint32_t>(idx.size()), nullptr, nullptr, &id) == CAD_OK)
+                    finish(id, col, m.letter, false, true);
+            }
             // 핀 = 땅에서 올라가는 가는 바늘(선, 누름 대상 아님) + 높이 뜬 머리(구, 누르면 그 후보지). 굵은 원기둥은 반투명이어도
             // 후보지 건물을 덮어 전체 지도에서 건물이 안 보였다(12/14 "핀 투명했음" · 12/15 "전체지도로도 보게 하고 싶은데 핀때문에 건물이 안보여서요")
             {
