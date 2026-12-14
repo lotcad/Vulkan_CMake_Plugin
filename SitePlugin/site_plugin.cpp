@@ -4048,7 +4048,6 @@ namespace {
                 if (!pins.empty()) t += " · " + std::to_string(fl) + "층 손질 " + std::to_string(pins.size()) + "개";
             }
             add(textRow(t, "muted"));
-            add(buttonRow("ie:open", "인테리어 편집 — 그 층만 새 탭에서(방향·개수·분위기·가구 손질)", !g_busy));
             {
                 mj::Value ck = row("check", "그 공간만 보기 — 이 후보지 배치만 남기고 나머지는 숨김", "solo");
                 ck.set("v", mj::Value::flag(g_ui.solo));
@@ -5187,7 +5186,7 @@ namespace {
                     // 고른 후보지 — 보고서 한 장처럼
                     const site::Settings& st = g_ui.settings;
                     add(textRow("후보지 " + L + " — " + std::to_string(k) + "위 · " + withCommas(r.score) + "점", "accent"));
-                    {   // 미니뷰 — 이 탭에 놓인 그 층 배치만 따로 카메라로(장면에서 숨겨도 보임)
+                    {   // 미니뷰 — 이 탭에 놓인 그 층 배치만 따로 카메라로(장면에서 숨겨도 보임). 보기만 — 고치기는 바로 아래 [인테리어 편집] 탭에서(12/14 사용자)
                         const int fl = std::max(1, static_cast<int>(c.num("floor", 1)));
                         const auto vids = interiorIdsOf(c.str("a1"), fl, allObjectIds(), nullptr, true);
                         if (!vids.empty()) {
@@ -5197,11 +5196,11 @@ namespace {
                             vw.set("ids", std::move(arr));
                             vw.set("h", mj::Value::of(240.0));
                             vw.set("dir", mj::Value::of("iso"));
-                            vw.set("move", mj::Value::flag(true));
                             add(std::move(vw));
-                            add(textRow("끌면 돌리기 · 휠 확대 · 두 번 누르면 맞춤 · 가구를 끌면 옮김(바닥·벽은 제자리) · ⤢ 크게", "muted"));
+                            add(textRow("미리보기 — ⤢ 크게 보면 자세히 · 배치를 고치려면 아래 [인테리어 편집]", "muted"));
                         } else
                             add(textRow("미니뷰 — 이 탭에 " + L + " " + std::to_string(fl) + "층 배치가 없습니다(이름을 누르면 놓고 여기에 보임)", "muted"));
+                        add(buttonRow("ie:open", "인테리어 편집 — 그 층만 새 탭에서(방향·개수·분위기·가구 손질)", !g_busy));
                     }
                     if (const mj::Value* vj = c.get("virtual"))
                         add(textRow("건물 자료에 없는 건물 — 상가정보 자리에 세운 가상 상자(" + withCommas(vj->num("w") * vj->num("d")) + " m²)", "warn"));
@@ -5369,6 +5368,10 @@ namespace {
             refreshPanel();
             return;
         }
+        if (kind == CAD_EVENT_OBJECTS_TRANSFORMED) {   // 이동 도구·기즈모·미니뷰 끌기·화살표 미세 이동·Ctrl+R 이 끝남 — 가구면 맞춰서 고정, 바닥·벽은 제자리
+            queueFurnitureCheck();
+            return;
+        }
         if (kind == CAD_EVENT_SELECTION_CHANGED || kind == CAD_EVENT_COMMAND_ENDED) {
             checkOutlineEdits();   // 외곽선을 그립·pinsert·pdelete 로 고쳤으면 저장하고 다시 배치
             queueFurnitureCheck();  // 가구를 옮기거나 돌렸으면 맞춰서 고정(다음 틱 — 엔진 명령 마무리 뒤)
@@ -5441,8 +5444,9 @@ namespace {
             mj::Value t;
             const bool ours = tagOf(obj, "interior", data) && mj::parse(data, t);
             const std::string cat = ours ? t.str("cat") : std::string();
-            if (ours && cat == "wall" && t.str("label") == "칸막이") queueFurnitureCheck();   // 칸막이 — 끈 만큼 방 크기
-            else if (ours && (cat == "wall" || cat == "floor" || t.get("program") || t.get("outline") || t.get("marker"))) {
+            // 바닥·벽·바닥판·칸막이는 가구 검사가 제자리로 돌리거나(칸막이 = 방 크기) — 옮김 알림과 겹쳐 두 번 되돌리지 않게 Undo 는 쓰지 않는다
+            if (ours && (cat == "wall" || cat == "floor" || t.get("program"))) queueFurnitureCheck();
+            else if (ours && (t.get("outline") || t.get("marker"))) {
                 CAD_Post([](void*) { CAD_Undo(); }, nullptr);
                 print("[미니뷰] 바닥·벽·외곽선은 제자리에 둡니다 — 가구를 끌어 옮기세요(외곽선은 장면에서 그립으로)");
             } else if (ours)
@@ -5700,7 +5704,7 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
         g_ui.item = 0;
         std::printf("[SitePlugin] 패널을 못 만들었습니다: %s\n", lastError().c_str());
     } else if (CAD_AddEventListener(CAD_EVENT_PLUGIN_PANEL_INPUT | CAD_EVENT_SELECTION_CHANGED | CAD_EVENT_COMMAND_ENDED | CAD_EVENT_DOCUMENT_ACTIVATED |
-                                        CAD_EVENT_DOCUMENT_CLOSED, &onPanelEvent, nullptr, g_id,
+                                        CAD_EVENT_DOCUMENT_CLOSED | CAD_EVENT_OBJECTS_TRANSFORMED, &onPanelEvent, nullptr, g_id,
                                     &g_ui.listener) != CAD_OK) {
         std::printf("[SitePlugin] 패널 입력을 못 듣습니다: %s\n", lastError().c_str());
     }
