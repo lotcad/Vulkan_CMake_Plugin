@@ -2949,10 +2949,11 @@ namespace {
 #endif
     }
 
-    // 지도 색 — "now" = 지금 색(용도 색) · "fade" = 지도는 옅게(배경 건물·도로를 회색 쪽으로, 후보지·고객 건물·원·핀·글은 그대로 → 한눈에)
-    // 옅게 할 때 원래 색(·도면층 색 여부)을 남겨 두고 지금 색으로 돌릴 때 되돌린다. 지도를 새로 만들면(표 g_mapNonce 가 바뀌면) 남긴 것은 버린다
-    std::string g_mapTone = "now";
-    std::map<uint32_t, std::pair<CAD_Color, bool>> g_mapOrig;
+    // 지도 투명도(12/14 사용자 — 콤보 대신 슬라이더 하나) — 1 = 지도 그대로 · 낮추면 배경 건물·도로가 비쳐(현황판처럼) 후보지·고객 건물·원·핀·글이 도드라짐.
+    // 바꾸기 전 불투명도를 남겨 두고 1 로 돌리면 되돌린다. 지도를 새로 만들면(표 g_mapNonce 가 바뀌면) 남긴 것은 버린다
+    double g_mapAlpha = 1.0;
+    struct MapOrig { double opacity = 1.0; CAD_Color color{}; bool byLayer = false; };
+    std::map<uint32_t, MapOrig> g_mapOrig;
     std::string g_mapOrigNonce;
     bool mapFadeable(uint32_t id) {
         std::string data;
@@ -2966,34 +2967,40 @@ namespace {
     void applyMapTone() {
         if (!activeIsMap()) return;
         if (g_mapOrigNonce != g_mapNonce) { g_mapOrig.clear(); g_mapOrigNonce = g_mapNonce; }
-        const bool fade = g_mapTone == "fade";
-        if (!fade && g_mapOrig.empty()) return;
+        const bool full = g_mapAlpha >= 0.999;
+        if (full && g_mapOrig.empty()) return;
         int n = 0;
-        CAD_BeginTransaction("지도 색");
-        if (fade) {
+        CAD_BeginTransaction("지도 투명도");
+        if (!full) {
             for (uint32_t id : allObjectIds()) {
-                if (g_mapOrig.count(id) || !mapFadeable(id)) continue;
-                CAD_Color c{};
-                bool byLayer = false;
-                if (CAD_GetColor(id, &c) != CAD_OK) continue;
-                CAD_GetObjectColorByLayer(id, &byLayer);
-                g_mapOrig[id] = {c, byLayer};
-                constexpr double g = 0.36, keep = 0.22;
-                CAD_SetColor(id, CAD_Color{c.r * keep + g * (1 - keep), c.g * keep + g * (1 - keep), c.b * keep + g * (1 - keep)});
+                auto it = g_mapOrig.find(id);
+                if (it == g_mapOrig.end()) {
+                    if (!mapFadeable(id)) continue;
+                    MapOrig o;
+                    if (CAD_GetObjectOpacity(id, &o.opacity) != CAD_OK || CAD_GetColor(id, &o.color) != CAD_OK) continue;
+                    CAD_GetObjectColorByLayer(id, &o.byLayer);
+                    it = g_mapOrig.emplace(id, o).first;
+                }
+                // 불투명도만으론 겹친 메시가 진하게 남아 — 같은 비율로 색도 회색 쪽으로(둘 다 원래 값에서)
+                const MapOrig& o = it->second;
+                const double a = g_mapAlpha, g = 0.36;
+                CAD_SetObjectOpacity(id, o.opacity * a);
+                CAD_SetColor(id, CAD_Color{o.color.r * a + g * (1 - a), o.color.g * a + g * (1 - a), o.color.b * a + g * (1 - a)});
                 ++n;
             }
         } else {
             for (const auto& [id, o] : g_mapOrig) {
                 bool ok = false;
                 if (CAD_ObjectExists(id, &ok) != CAD_OK || !ok) continue;
-                CAD_SetColor(id, o.first);
-                if (o.second) CAD_SetObjectColorByLayer(id, true);
+                CAD_SetObjectOpacity(id, o.opacity);
+                CAD_SetColor(id, o.color);
+                if (o.byLayer) CAD_SetObjectColorByLayer(id, true);
                 ++n;
             }
             g_mapOrig.clear();
         }
         CAD_EndTransaction();
-        if (n) print(std::string("[지도] ") + (fade ? "지도는 옅게 — 배경 건물·도로 " : "지금 색으로 — ") + withCommas(n) + "개");
+        if (n) print("[지도] 지도 투명도 " + std::to_string(static_cast<int>(std::lround(g_mapAlpha * 100))) + "% — 배경 건물·도로 " + withCommas(n) + "개");
     }
 
     void placeMap(const std::vector<MapSite>& sites, const std::vector<MapOut>& outs, const MapArea& area, const MapRoads& rd) {
@@ -5259,18 +5266,13 @@ namespace {
                     }
                 }
                 add(tipped(buttonRow("map", "후보지 지도", !busy), "모든 후보지·도로를 한 탭에 — 핀을 누르면 그 후보지"));
-                {   // 지도 색 — 현황을 한눈에(배경은 옅게) / 지금 색
-                    mj::Value ch = tipped(row("choice", "지도 색", "mapTone"), "지도는 옅게 = 둘레 건물·도로를 회색으로 눌러 후보지·고객 건물만 두드러지게");
-                    mj::Value opts = mj::Value::array();
-                    for (const auto& [val, name] : std::vector<std::pair<const char*, const char*>>{{"now", "지금 색"}, {"fade", "지도는 옅게"}}) {
-                        mj::Value e = mj::Value::array();
-                        e.a = {mj::Value::of(val), mj::Value::of(name)};
-                        opts.a.push_back(std::move(e));
-                    }
-                    ch.set("opts", std::move(opts));
-                    ch.set("sel", mj::Value::of(g_mapTone));
-                    ch.set("drop", mj::Value::flag(true));   // 콤보박스(펼침 목록)
-                    add(std::move(ch));
+                {   // 지도 투명도 — 100% = 지도 그대로, 낮추면(20~30%) 현황판처럼 후보지·고객 건물이 도드라짐
+                    mj::Value sl = tipped(row("slider", "지도 투명도", "mapAlpha"), "후보지 지도 탭의 둘레 건물·도로 — 1 = 그대로, 낮추면 비쳐서 후보지·고객 건물만 도드라짐 (놓으면 바뀜)");
+                    sl.set("v", mj::Value::of(g_mapAlpha));
+                    sl.set("min", mj::Value::of(0.0));
+                    sl.set("max", mj::Value::of(1.0));
+                    sl.set("dec", mj::Value::of(2.0));
+                    add(std::move(sl));
                 }
                 add(buttonRow("cmpAll", "전부 비교", cands.size() > 1));
                 add(buttonRow("cmpNone", "비교 비우기", !g_ui.cmp.empty(), true));
@@ -5547,10 +5549,11 @@ namespace {
             if (g_ui.solo) applySolo(!g_ui.settings.moveOnPick);      // 옮겼으면 시점은 이미 그 건물
             if (g_ui.cut) applyCut(false);
         }
-        else if (what == "mapTone" && (text == "now" || text == "fade")) {
-            g_mapTone = text;
+        else if (what == "mapAlpha" && v && v->kind == mj::Value::Number) {
+            if (in.get("live")) return;   // 끄는 중엔 건너뛰고 놓을 때 한 번(배경 객체가 수천 개)
+            g_mapAlpha = std::clamp(v->n, 0.0, 1.0);
             if (activeIsMap()) applyMapTone();
-            else print(std::string("[지도] 지도 색: ") + (text == "fade" ? "지도는 옅게" : "지금 색") + " — 후보지 지도 탭에서 바뀝니다");
+            else print("[지도] 지도 투명도 " + std::to_string(static_cast<int>(std::lround(g_mapAlpha * 100))) + "% — 후보지 지도 탭에서 바뀝니다");
         }
         else if (what == "cut" && v) { g_ui.cut = v->b; applyCut(g_ui.cut); if (!g_ui.cut) print("[위층 잘라 보기] 껐습니다 — 단면을 풀었습니다"); }
         else if (what == "solo" && v) { g_ui.solo = v->b; applySolo(g_ui.solo); if (!g_ui.solo) print("[그 공간만] 껐습니다 — 숨긴 것을 되살렸습니다"); }
