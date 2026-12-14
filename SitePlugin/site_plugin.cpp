@@ -5362,7 +5362,7 @@ namespace {
                     // 열 — 머리줄(열 제목) + 줄마다 칸. 엔진이 cols·cells 를 그리기 전엔 rows(한 줄 글)를 그대로 쓴다
                     mj::Value cols = mj::Value::array(), cells = mj::Value::array();
                     for (const auto& [name, w, al] : std::vector<std::tuple<const char*, double, const char*>>{
-                             {"순위", 0.12, "left"}, {"후보지", 0.12, "left"}, {"점수", 0.12, "left"}, {"주소", 0.44, "left"}, {"층", 0.20, "left"}}) {   // 12/14 사용자 "정렬 왼쪽으로"
+                             {"순위", 0.11, "left"}, {"후보지", 0.17, "left"}, {"점수", 0.11, "left"}, {"주소", 0.43, "left"}, {"층", 0.18, "left"}}) {   // 12/14 사용자 "정렬 왼쪽으로" · 후보지 열은 제목이 "후…"로 잘려 넓힘
                         mj::Value col = mj::Value::object();
                         col.set("s", mj::Value::of(name));
                         col.set("w", mj::Value::of(w));
