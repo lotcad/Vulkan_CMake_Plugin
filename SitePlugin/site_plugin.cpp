@@ -2949,6 +2949,53 @@ namespace {
 #endif
     }
 
+    // 지도 색 — "now" = 지금 색(용도 색) · "fade" = 지도는 옅게(배경 건물·도로를 회색 쪽으로, 후보지·고객 건물·원·핀·글은 그대로 → 한눈에)
+    // 옅게 할 때 원래 색(·도면층 색 여부)을 남겨 두고 지금 색으로 돌릴 때 되돌린다. 지도를 새로 만들면(표 g_mapNonce 가 바뀌면) 남긴 것은 버린다
+    std::string g_mapTone = "now";
+    std::map<uint32_t, std::pair<CAD_Color, bool>> g_mapOrig;
+    std::string g_mapOrigNonce;
+    bool mapFadeable(uint32_t id) {
+        std::string data;
+        bool has = false;
+        if (CAD_HasPluginTag(id, &has) != CAD_OK || !has) return true;   // 엔진이 연 둘레 건물(딱지 없음)
+        if (!tagOf(id, "map", data)) return false;
+        mj::Value t;
+        if (!mj::parse(data, t) || t.get("building")) return false;      // 후보지·고객 건물(색칠한 실제 건물)
+        return t.get("road") || t.get("bg");                              // 도로 · 덧그린 배경 건물
+    }
+    void applyMapTone() {
+        if (!activeIsMap()) return;
+        if (g_mapOrigNonce != g_mapNonce) { g_mapOrig.clear(); g_mapOrigNonce = g_mapNonce; }
+        const bool fade = g_mapTone == "fade";
+        if (!fade && g_mapOrig.empty()) return;
+        int n = 0;
+        CAD_BeginTransaction("지도 색");
+        if (fade) {
+            for (uint32_t id : allObjectIds()) {
+                if (g_mapOrig.count(id) || !mapFadeable(id)) continue;
+                CAD_Color c{};
+                bool byLayer = false;
+                if (CAD_GetColor(id, &c) != CAD_OK) continue;
+                CAD_GetObjectColorByLayer(id, &byLayer);
+                g_mapOrig[id] = {c, byLayer};
+                constexpr double g = 0.36, keep = 0.22;
+                CAD_SetColor(id, CAD_Color{c.r * keep + g * (1 - keep), c.g * keep + g * (1 - keep), c.b * keep + g * (1 - keep)});
+                ++n;
+            }
+        } else {
+            for (const auto& [id, o] : g_mapOrig) {
+                bool ok = false;
+                if (CAD_ObjectExists(id, &ok) != CAD_OK || !ok) continue;
+                CAD_SetColor(id, o.first);
+                if (o.second) CAD_SetObjectColorByLayer(id, true);
+                ++n;
+            }
+            g_mapOrig.clear();
+        }
+        CAD_EndTransaction();
+        if (n) print(std::string("[지도] ") + (fade ? "지도는 옅게 — 배경 건물·도로 " : "지금 색으로 — ") + withCommas(n) + "개");
+    }
+
     void placeMap(const std::vector<MapSite>& sites, const std::vector<MapOut>& outs, const MapArea& area, const MapRoads& rd) {
         // 앞 지도 탭은 닫고 새로(실제 건물은 열 때 범위가 정해진다 — 후보지가 바뀌면 범위도 바뀐다)
         if (const int old = findMapDoc(); old >= 0) CAD_CloseDocument(old);
@@ -2983,11 +3030,12 @@ namespace {
         CAD_BeginTransaction("후보지 지도");
         int count = 0;
         std::vector<uint32_t> frame;   // 시점을 맞출 것(원 · 핀 · 축척 막대 — 긴 제목 글은 빼고) — 실제 건물 전체보다 좁게
-        auto finish = [&](uint32_t id, const site::Rgb3& c, const std::string& letter) {
+        auto finish = [&](uint32_t id, const site::Rgb3& c, const std::string& letter, bool bg = false) {
             CAD_SetColor(id, CAD_Color{c.r, c.g, c.b});
             if (layer) CAD_SetObjectLayer(id, layer);
             mj::Value t = mj::Value::object();
             t.set("letter", mj::Value::of(letter));
+            if (bg) t.set("bg", mj::Value::flag(true));   // 배경 건물 — "지도는 옅게"에서 옅어짐
             CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
             ++count;
         };
@@ -3015,7 +3063,7 @@ namespace {
         };
         // 상자 여럿 → 메시 하나
         struct Box { double x, y, half, h; };
-        auto boxesMesh = [&](const std::vector<Box>& bs, const site::Rgb3& c, const std::string& letter) {
+        auto boxesMesh = [&](const std::vector<Box>& bs, const site::Rgb3& c, const std::string& letter, bool bg = false) {
             if (bs.empty()) return;
             std::vector<CAD_GeVec3> pts;
             std::vector<uint32_t> idx;
@@ -3029,18 +3077,18 @@ namespace {
             }
             uint32_t id = 0;
             if (CAD_CreateMesh(pts.data(), static_cast<uint32_t>(pts.size()), idx.data(), static_cast<uint32_t>(idx.size()), nullptr, nullptr, &id) == CAD_OK)
-                finish(id, c, letter);
+                finish(id, c, letter, bg);
         };
         // 실제 윤곽 여럿 → 메시(6만 점마다 하나) — 벽(모서리마다 사각) + 지붕(첫 고리 귀 자르기). 밑면 없음
         int shaped = 0;
-        auto prismsMesh = [&](const std::vector<const site::Building*>& bs, const site::Rgb3& c, const std::string& letter) {
+        auto prismsMesh = [&](const std::vector<const site::Building*>& bs, const site::Rgb3& c, const std::string& letter, bool bg = false) {
             std::vector<CAD_GeVec3> pts;
             std::vector<uint32_t> idx;
             auto flush = [&] {
                 if (idx.empty()) return;
                 uint32_t id = 0;
                 if (CAD_CreateMesh(pts.data(), static_cast<uint32_t>(pts.size()), idx.data(), static_cast<uint32_t>(idx.size()), nullptr, nullptr, &id) == CAD_OK)
-                    finish(id, c, letter);
+                    finish(id, c, letter, bg);
                 pts.clear();
                 idx.clear();
             };
@@ -3208,7 +3256,7 @@ namespace {
                 } else if (!colOf.count(key)) colOf[key] = usageRgb(b->usage);
                 groups[{letter, key}].push_back(b);
             }
-            for (const auto& [k, v] : groups) prismsMesh(v, colOf[k.second], k.first);
+            for (const auto& [k, v] : groups) prismsMesh(v, colOf[k.second], k.first, k.second.rfind("u:", 0) == 0);
         } else if (!rd.wideErr.empty()) print("[지도] 범위 건물을 못 읽음 — " + rd.wideErr);
         for (std::size_t i = 0; i < sites.size(); ++i) {
             const auto& m = sites[i];
@@ -3238,7 +3286,7 @@ namespace {
                 // 넓은 지도는 위에서 범위 전체를 윤곽대로 그렸다(wideTop = 고객 건물 높이). 못 읽었을 때만 상자로
                 for (const auto& cu : m.custs) if (const auto w = wideTop.find(cu.a1); w != wideTop.end()) top[cu.a1] = w->second;
                 if (shaped == 0) {
-                    boxesMesh(bg, {0.58, 0.60, 0.64}, m.letter);
+                    boxesMesh(bg, {0.58, 0.60, 0.64}, m.letter, true);
                     boxesMesh(cust, custCol, m.letter);
                 }
             }
@@ -3289,6 +3337,9 @@ namespace {
             }
         }
         CAD_EndTransaction();
+        g_mapOrig.clear();
+        g_mapOrigNonce = g_mapNonce;
+        applyMapTone();   // 고른 지도 색(옅게)이면 새 지도에도
         CAD_SetSelection(nullptr, 0, CAD_SELECT_REPLACE);
         CAD_SetView(real || shaped ? CAD_VIEW_ISOMETRIC : CAD_VIEW_TOP);
         // 실제 건물이면 원들에 맞춘다(전체 보기는 둘레 건물까지라 후보지가 작다). 3개 이상 골라야 핀 누름으로 안 읽힌다(selectCandidateFromScene)
@@ -5208,6 +5259,19 @@ namespace {
                     }
                 }
                 add(tipped(buttonRow("map", "후보지 지도", !busy), "모든 후보지·도로를 한 탭에 — 핀을 누르면 그 후보지"));
+                {   // 지도 색 — 현황을 한눈에(배경은 옅게) / 지금 색
+                    mj::Value ch = tipped(row("choice", "지도 색", "mapTone"), "지도는 옅게 = 둘레 건물·도로를 회색으로 눌러 후보지·고객 건물만 두드러지게");
+                    mj::Value opts = mj::Value::array();
+                    for (const auto& [val, name] : std::vector<std::pair<const char*, const char*>>{{"now", "지금 색"}, {"fade", "지도는 옅게"}}) {
+                        mj::Value e = mj::Value::array();
+                        e.a = {mj::Value::of(val), mj::Value::of(name)};
+                        opts.a.push_back(std::move(e));
+                    }
+                    ch.set("opts", std::move(opts));
+                    ch.set("sel", mj::Value::of(g_mapTone));
+                    ch.set("drop", mj::Value::flag(true));   // 콤보박스(펼침 목록)
+                    add(std::move(ch));
+                }
                 add(buttonRow("cmpAll", "전부 비교", cands.size() > 1));
                 add(buttonRow("cmpNone", "비교 비우기", !g_ui.cmp.empty(), true));
                 addCompare(rows, cands, ranked);
@@ -5407,6 +5471,7 @@ namespace {
         if (kind == CAD_EVENT_DOCUMENT_ACTIVATED || kind == CAD_EVENT_DOCUMENT_CLOSED) {   // 탭 바꿈 — 편집 탭인지 다시 보고, 다른 탭에서 고친 배치면 다시 배치
             g_editDoc.clear();
             syncLayoutOnTabChange();
+            if (kind == CAD_EVENT_DOCUMENT_ACTIVATED) applyMapTone();   // 지도 탭으로 오면 고른 지도 색
             refreshPanel();
             return;
         }
@@ -5481,6 +5546,11 @@ namespace {
             if (g_ui.settings.moveOnPick) focusCandidate(g_ui.sel);   // 끄면 패널만 — 시점은 "건물로 가기"로
             if (g_ui.solo) applySolo(!g_ui.settings.moveOnPick);      // 옮겼으면 시점은 이미 그 건물
             if (g_ui.cut) applyCut(false);
+        }
+        else if (what == "mapTone" && (text == "now" || text == "fade")) {
+            g_mapTone = text;
+            if (activeIsMap()) applyMapTone();
+            else print(std::string("[지도] 지도 색: ") + (text == "fade" ? "지도는 옅게" : "지금 색") + " — 후보지 지도 탭에서 바뀝니다");
         }
         else if (what == "cut" && v) { g_ui.cut = v->b; applyCut(g_ui.cut); if (!g_ui.cut) print("[위층 잘라 보기] 껐습니다 — 단면을 풀었습니다"); }
         else if (what == "solo" && v) { g_ui.solo = v->b; applySolo(g_ui.solo); if (!g_ui.solo) print("[그 공간만] 껐습니다 — 숨긴 것을 되살렸습니다"); }
