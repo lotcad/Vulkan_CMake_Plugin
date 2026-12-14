@@ -6017,7 +6017,16 @@ namespace {
             g_ui.sel = text;
             g_ui.tab = "sites";
             g_ui.confirmRm.clear();
-            if (const mj::Value* d = in.get("dbl"); d && d->b) focusCandidate(text);
+            // 두 번 누름: 엔진의 dbl 또는 같은 핀을 0.45초 안에 다시 누름. 다른 핀을 처음 누르면 고르기 → 패널을 다시 그리면서
+            // 엔진이 두 번째 누름에 dbl 을 붙이지 못하므로(맥 실제 마우스로 확인) 여기서도 센다
+            static std::string lastPin;
+            static std::chrono::steady_clock::time_point lastAt;
+            const auto now = std::chrono::steady_clock::now();
+            const bool quick = text == lastPin && now - lastAt < std::chrono::milliseconds(450);
+            lastPin = text;
+            lastAt = now;
+            const mj::Value* d = in.get("dbl");
+            if ((d && d->b) || quick) { focusCandidate(text); lastPin.clear(); }
         }
         else if (what == "addr") { g_ui.addr = text; startAddress(text); }
         else if (what == "find") startAddress(g_ui.addr);
