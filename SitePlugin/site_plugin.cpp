@@ -67,6 +67,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -3065,7 +3066,45 @@ namespace {
         if (n) print("[지도] 지도 투명도 " + std::to_string(static_cast<int>(std::lround(g_mapAlpha * 100))) + "% — 배경 건물·도로 " + withCommas(n) + "개");
     }
 
+    // 후보지 지도 진행바(12/14 사용자 "오래 걸리면 waiting · 진행바") — 작업 스레드가 단계를 올리고, 엔진 틱이 0.25초마다 패널을 다시 그린다.
+    // 마지막 "그리는 중"은 엔진 스레드에서 한 번에 그려 그동안 화면이 멈추므로, 그 단계를 패널에 먼저 보인 뒤 다음 틱에 그린다
+    struct MapProg {
+        std::atomic<bool> on{false};
+        std::atomic<int> step{0};
+        int total = 1;
+        std::chrono::steady_clock::time_point start, painted;
+        std::mutex mu;
+        std::string what;
+    };
+    MapProg g_mapProg;
+    bool g_mapProgPosted = false;
+    void mapProgSet(int step, const std::string& what) {
+        std::lock_guard<std::mutex> lk(g_mapProg.mu);
+        g_mapProg.step = step;
+        g_mapProg.what = what;
+    }
+    std::string mapProgWhat() {
+        std::lock_guard<std::mutex> lk(g_mapProg.mu);
+        return g_mapProg.what;
+    }
+    void mapProgTick(void*) {
+        g_mapProgPosted = false;
+        if (g_cancel) g_mapProg.on = false;
+        if (!g_mapProg.on) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - g_mapProg.painted >= std::chrono::milliseconds(250)) { g_mapProg.painted = now; refreshPanel(); }
+        if (CAD_Post(&mapProgTick, nullptr) == CAD_OK) g_mapProgPosted = true;
+    }
+    void mapProgBegin(int total, const std::string& what) {
+        g_mapProg.total = std::max(1, total);
+        g_mapProg.start = g_mapProg.painted = std::chrono::steady_clock::now();
+        mapProgSet(0, what);
+        g_mapProg.on = true;
+        refreshPanel();
+        if (!g_mapProgPosted && CAD_Post(&mapProgTick, nullptr) == CAD_OK) g_mapProgPosted = true;
+    }
     void placeMap(const std::vector<MapSite>& sites, const std::vector<MapOut>& outs, const MapArea& area, const MapRoads& rd) {
+        g_mapProg.on = false;   // 진행바는 여기서 끝(끝에 refreshPanel)
         // 앞 지도 탭은 닫고 새로(실제 건물은 열 때 범위가 정해진다 — 후보지가 바뀌면 범위도 바뀐다)
         if (const int old = findMapDoc(); old >= 0) CAD_CloseDocument(old);
         int32_t made = -1;
@@ -3551,10 +3590,16 @@ namespace {
         print("[지도] 후보지 " + std::to_string(sites.size()) + "곳 둘레 건물을 읽는 중…" +
               (area.ok ? " (실제 건물 반경 " + kmText(area.r) + ")" : std::string(" (범위가 넓어 " + kmText(area.r) + " 전체 건물을 윤곽대로)")));
         const std::string roadFile = site::findRoadFile(loadDirs());
-        runInBackground([sites, area0 = area, roadFile]() -> Finish {
+        // 단계: (건물 수 세기) · 도로 · 범위 건물 · 후보지마다 둘레 건물 · 그리기
+        const int total = (area.ok ? 1 : 0) + 1 + 1 + static_cast<int>(sites.size()) + 1;
+        mapProgBegin(total, area.ok ? "범위 안 건물 수 세는 중" : "도로 읽는 중");
+        CAD_ShowMessage("후보지 지도 만드는 중… (패널에 진행바)", 2.0);
+        runInBackground([sites, area0 = area, roadFile, total]() -> Finish {
             MapArea area = area0;
+            int step = 0;
             if (area.ok) {   // 엔진 열기 한도(5만 동) — 넘을 듯하면 엔진에 맡기지 않고 모든 파일을 윤곽대로
                 const long long n = site::countWithin(area.file, area.cx, area.cy, area.r, &g_cancel);
+                mapProgSet(++step, "도로 읽는 중");
                 if (n < 0 || n > kMapOpenMaxCount) area.ok = false;
             }
             auto outs = std::make_shared<std::vector<MapOut>>(sites.size());
@@ -3563,6 +3608,7 @@ namespace {
             std::vector<site::RoadDetail> detail;   // 후보지 원 안은 골목까지
             for (const auto& m : sites) detail.push_back({m.cx, m.cy, m.radius + 100.0});
             if (!roadFile.empty()) rd->roads = site::roadsWithin(roadFile, area.cx, area.cy, area.r, roadMaxClass(area.r), detail, &g_cancel, &rd->err);
+            mapProgSet(++step, "범위 건물 읽는 중");
             {   // 범위 전체 건물을 윤곽대로 — 넓게 흩어졌으면 모든 파일, 엔진이 열면 그 파일에 없는 것만(경기처럼 한 시도가 여러 파일로 나뉘어 겹친다)
                 std::vector<site::ShpFile> all;
                 for (const auto& m : sites)
@@ -3572,11 +3618,21 @@ namespace {
                             all.push_back(f);
                 if (!all.empty()) rd->wide = site::buildingsWithin(all, area.cx, area.cy, area.r, &g_cancel, &rd->wideErr, true);
             }
-            for (std::size_t i = 0; i < sites.size() && !g_cancel; ++i)
+            for (std::size_t i = 0; i < sites.size() && !g_cancel; ++i) {
+                mapProgSet(++step, sites[i].letter + " 둘레 건물 읽는 중");
                 if (!sites[i].files.empty())
                     (*outs)[i].near = site::buildingsWithin(sites[i].files, sites[i].cx, sites[i].cy, sites[i].radius, &g_cancel, &(*outs)[i].err);
                 else (*outs)[i].err = "건물 자료 파일이 없음";
-            return [sites, outs, area, rd] { placeMap(sites, *outs, area, *rd); };
+            }
+            return [sites, outs, area, rd, total] {
+                // 그리기는 엔진 스레드에서 한 번에(그동안 화면이 멈춘다) — "그리는 중"을 패널에 먼저 보이고 다음 틱에
+                mapProgSet(total - 1, "그리는 중(잠깐 멈춤)");
+                g_mapProg.painted = std::chrono::steady_clock::now();
+                refreshPanel();
+                g_busy = true;   // 다음 틱까지 다른 일이 끼지 않게(runFinish 가 다시 내린다)
+                auto* f = new Finish([sites, outs, area, rd] { placeMap(sites, *outs, area, *rd); });
+                if (CAD_Post(&runFinish, f) != CAD_OK) { delete f; g_busy = false; placeMap(sites, *outs, area, *rd); }
+            };
         });
     }
 
@@ -3965,6 +4021,18 @@ namespace {
         if (!s.empty() || std::string(t) != "sep") v.set("s", mj::Value::of(s));
         return v;
     }
+
+    // 패널 줄 — 단계 차례로 차는 막대 + 무엇을 하는지 · 몇 초째
+    mj::Value mapProgRow() {
+        const int secs = static_cast<int>(std::chrono::duration<double>(std::chrono::steady_clock::now() - g_mapProg.start).count());
+        const int st = std::clamp(g_mapProg.step.load(), 0, g_mapProg.total - 1);
+        // 단계·초를 앞에 — 패널이 좁아 뒤가 잘려도 살아 있는 게 보이게
+        mj::Value pr = row("progress", "지도 만드는 중 " + std::to_string(st + 1) + "/" + std::to_string(g_mapProg.total) + " · " + std::to_string(secs) + "초 — " +
+                                           mapProgWhat());
+        pr.set("v", mj::Value::of((st + 0.5) / g_mapProg.total));
+        return pr;
+    }
+
     mj::Value textRow(const std::string& s, const char* c = nullptr) {
         mj::Value v = row("text", s);
         if (c) v.set("c", mj::Value::of(c));
@@ -5402,7 +5470,8 @@ namespace {
                         add(std::move(ck));
                     }
                 }
-                add(tipped(buttonRow("map", "후보지 지도", !busy), "모든 후보지·도로를 한 탭에 — 핀을 누르면 그 후보지"));
+                add(tipped(buttonRow("map", g_mapProg.on ? "후보지 지도 만드는 중…" : "후보지 지도", !busy), "모든 후보지·도로를 한 탭에 — 핀을 누르면 그 후보지"));
+                if (g_mapProg.on) add(mapProgRow());
                 {   // 지도 투명도 — 100% = 지도 그대로, 낮추면(20~30%) 현황판처럼 후보지·고객 건물이 도드라짐
                     mj::Value sl = tipped(row("slider", "지도 투명도", "mapAlpha"), "후보지 지도 탭의 둘레 건물·도로 — 1 = 그대로, 낮추면 비쳐서 후보지·고객 건물만 도드라짐 (놓으면 바뀜)");
                     sl.set("v", mj::Value::of(g_mapAlpha));
