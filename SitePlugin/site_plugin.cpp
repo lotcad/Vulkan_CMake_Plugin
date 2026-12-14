@@ -50,6 +50,7 @@
 #include "shp_search.h"
 #include "site_report.h"
 
+#include <tuple>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -5165,6 +5166,16 @@ namespace {
                 {
                     mj::Value ls = row("list", {}, "cands");
                     mj::Value lr = mj::Value::array();
+                    // 열 — 머리줄(열 제목) + 줄마다 칸. 엔진이 cols·cells 를 그리기 전엔 rows(한 줄 글)를 그대로 쓴다
+                    mj::Value cols = mj::Value::array(), cells = mj::Value::array();
+                    for (const auto& [name, w, al] : std::vector<std::tuple<const char*, double, const char*>>{
+                             {"순위", 0.12, "left"}, {"후보지", 0.12, "center"}, {"점수", 0.12, "right"}, {"주소", 0.44, "left"}, {"층", 0.20, "left"}}) {
+                        mj::Value col = mj::Value::object();
+                        col.set("s", mj::Value::of(name));
+                        col.set("w", mj::Value::of(w));
+                        col.set("align", mj::Value::of(al));
+                        cols.a.push_back(std::move(col));
+                    }
                     g_ui.candOrder.clear();
                     int selAt = -1;
                     for (const auto& r : ranked) {
@@ -5173,9 +5184,18 @@ namespace {
                         if (L == g_ui.sel) selAt = k;
                         ++k;
                         g_ui.candOrder.push_back(L);
-                        lr.a.push_back(mj::Value::of(std::to_string(k) + "위  " + L + "  " + withCommas(r.score) + "점 · " + shortAddress(c)));
+                        const std::string sa = shortAddress(c);
+                        lr.a.push_back(mj::Value::of(std::to_string(k) + "위  " + L + "  " + withCommas(r.score) + "점 · " + sa));
+                        const std::size_t dot = sa.find(" · ");
+                        mj::Value cell = mj::Value::array();
+                        for (const std::string& t : {std::to_string(k) + "위", L, withCommas(r.score), sa.substr(0, dot),
+                                                     dot == std::string::npos ? std::string() : sa.substr(dot + std::strlen(" · "))})
+                            cell.a.push_back(mj::Value::of(t));
+                        cells.a.push_back(std::move(cell));
                     }
                     ls.set("rows", std::move(lr));
+                    ls.set("cols", std::move(cols));
+                    ls.set("cells", std::move(cells));
                     ls.set("sel", mj::Value::of(static_cast<double>(selAt)));
                     add(std::move(ls));
                     bool first = true;
