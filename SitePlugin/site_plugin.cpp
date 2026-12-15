@@ -6369,6 +6369,31 @@ namespace {
             if (CAD_GetDocumentTitle(i, t, sizeof t) >= 0 && title == t) return i;
         return -1;
     }
+    int firstSiteDoc() {   // 인테리어가 아닌 첫 탭
+        char t[512];
+        for (int32_t i = 0; i < CAD_GetDocumentCount(); ++i)
+            if (CAD_GetDocumentTitle(i, t, sizeof t) >= 0 && std::string(t).find("인테리어") == std::string::npos) return i;
+        return -1;
+    }
+    // 편집 탭에서 돌아갈 상권 탭 — 건물 파일 이름이 같은 탭이 여럿이면(A·B 가 같은 시도) 그 건물이 있는 탭.
+    // 다른 탭의 객체는 그 탭을 켜야 보여 잠깐씩 켜 본다(g_docProbe 동안 탭 바꿈 알림은 건너뜀)
+    bool g_docProbe = false;
+    int backDocOf(const EditTab& et) {
+        std::vector<int32_t> same;
+        char t[512];
+        for (int32_t i = 0; i < CAD_GetDocumentCount(); ++i)
+            if (!et.from.empty() && CAD_GetDocumentTitle(i, t, sizeof t) >= 0 && et.from == t) same.push_back(i);
+        if (same.empty()) return firstSiteDoc();   // 처음 탭이 닫혔으면
+        if (same.size() == 1) return same.front();
+        int found = same.front();
+        const int32_t cur = CAD_GetActiveDocument();
+        g_docProbe = true;
+        for (int32_t i : same)
+            if (CAD_ActivateDocument(i) == CAD_OK && !sceneIdsOfKey(et.a1).empty()) { found = i; break; }
+        CAD_ActivateDocument(cur);
+        g_docProbe = false;
+        return found;
+    }
     std::string editTitle(const std::string& L, int floor) { return L + " " + std::to_string(floor) + "층 인테리어"; }
 
     void makeEditTab(const std::string& L, const std::string& a1, const std::string& label, int floor, int floors, double fh,
@@ -6376,6 +6401,7 @@ namespace {
         const std::string title = editTitle(L, floor);
         int32_t doc = -1;
         if (CAD_NewDocument(title.c_str(), &doc) != CAD_OK) { print("[인테리어] 새 탭을 못 열었습니다: " + lastError()); return; }
+        CAD_SetVisualStyle(CAD_STYLE_SHADED_EDGE);   // 가구 윤곽이 또렷하게 — 스타일은 탭마다라 다른 탭은 그대로, 열 때 한 번이라 바꾸면 바꾼 대로
         // 외벽 — 그 층 하나 높이, 안팎 두 겹(어느 쪽에서 봐도 보이게). 원점 = 건물 상자 가운데(1 m 반올림), 장면 mm
         const double ox = std::round(0.5 * (shape.box[0] + shape.box[2])), oy = std::round(0.5 * (shape.box[1] + shape.box[3]));
         std::vector<CAD_GeVec3> pts;
@@ -6390,7 +6416,8 @@ namespace {
                 pts.push_back({(b.first - ox) * 1000.0, (b.second - oy) * 1000.0, 0});
                 pts.push_back({(b.first - ox) * 1000.0, (b.second - oy) * 1000.0, fh});
                 pts.push_back({(a.first - ox) * 1000.0, (a.second - oy) * 1000.0, fh});
-                idx.insert(idx.end(), {i0, i0 + 1, i0 + 2, i0, i0 + 2, i0 + 3, i0, i0 + 2, i0 + 1, i0, i0 + 3, i0 + 2});
+                // 안쪽 면은 반대 대각선으로 나눈다 — 같은 대각선이면 삼각형 넷이 한 선에 붙어 셰이딩+엣지에서 벽을 가로지르는 선이 그어진다
+                idx.insert(idx.end(), {i0, i0 + 1, i0 + 2, i0, i0 + 2, i0 + 3, i0, i0 + 3, i0 + 1, i0 + 1, i0 + 3, i0 + 2});
             }
         }
         uint32_t env = 0;
@@ -7412,6 +7439,7 @@ namespace {
     }
 
     void onPanelEvent(int kind, uint32_t id, void*) {
+        if (g_docProbe) return;   // 돌아갈 탭을 찾느라 잠깐 켜 보는 중
         if (kind == CAD_EVENT_DOCUMENT_ACTIVATED || kind == CAD_EVENT_DOCUMENT_CLOSED) {   // 탭 바꿈 — 편집 탭인지 다시 보고, 다른 탭에서 고친 배치면 다시 배치
             g_editDoc.clear();
             syncLayoutOnTabChange();
@@ -7621,13 +7649,11 @@ namespace {
             const std::string k = what.substr(3);
             if (k == "back") {
                 if (inEdit) g_placeOnReturn = et.letter;
-                int d = inEdit && !et.from.empty() ? findDocByTitle(et.from) : -1;
-                if (d < 0)   // 처음 탭이 닫혔으면 — 인테리어가 아닌 첫 탭
-                    for (int32_t i = 0; i < CAD_GetDocumentCount() && d < 0; ++i) {
-                        char t[512];
-                        if (CAD_GetDocumentTitle(i, t, sizeof t) >= 0 && std::string(t).find("인테리어") == std::string::npos) d = i;
-                    }
-                if (d >= 0) CAD_ActivateDocument(d);
+                const int d = inEdit ? backDocOf(et) : firstSiteDoc();
+                if (d >= 0) {
+                    CAD_ActivateDocument(d);
+                    onPanelEvent(CAD_EVENT_DOCUMENT_ACTIVATED, 0, nullptr);   // 찾는 동안 막아 둔 탭 바꿈 일을 한 번
+                }
                 else print("[인테리어] 돌아갈 상권 탭이 없습니다");
             }
             else if (L.empty()) print("[인테리어] 후보지를 고르세요");
