@@ -72,6 +72,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <array>
 #include <set>
 #include <string>
 #include <thread>
@@ -3131,10 +3132,48 @@ namespace {
     };
     struct MapOut { std::vector<site::Building> near; std::string err; };
     std::string g_mapSig, g_mapSigPending;   // 지금 지도 탭을 만든 입력 · 만드는 중인 입력(mapSignature — 같으면 다시 안 만든다)
+    // 아파트 단지 — 공동주택 건물을 (법정동, 건물 이름 A24)로 묶은 것. 지도에 "단지 이름 · N개 동" (12/15 사용자 "아파트 같은 것도 표기")
+    struct MapApt { std::string name, dong; int n = 0; double area = 0, cx = 0, cy = 0, top = 0; };
     struct MapRoads {
         std::vector<site::Road> roads; std::string file, err;
         std::vector<site::Building> wide; std::string wideErr;   // 엔진으로 못 열 때 — 지도 범위 전체 건물(윤곽)
+        std::vector<MapApt> apts;
     };
+    // 동 번호가 아닌 딸린 건물(상가·관리동 등) — 단지의 "N개 동"에서 뺀다
+    bool aptSideBlock(const std::string& block) {
+        static const char* const kSide[] = {"상가", "관리", "경비", "주민", "유치원", "어린이", "노인", "경로", "커뮤니티", "근린", "주차", "기계", "전기", "펌프", "부속"};
+        for (const char* k : kSide) if (block.find(k) != std::string::npos) return true;
+        return false;
+    }
+    // 공동주택을 단지로 — 연면적 8,000 m² 넘는 것만(빌라 몇 동은 빼고 아파트 단지만). 가운데 = 건축면적 무게 평균
+    struct AptAcc { std::map<std::string, MapApt> acc; std::map<std::string, double> wsum; std::set<std::string> seen; };
+    void addApartments(const std::vector<site::Building>& bs, AptAcc& g) {
+        auto& acc = g.acc; auto& wsum = g.wsum;
+        for (const auto& b : bs) {
+            if (b.usage != "공동주택" || b.name.empty() || !g.seen.insert(b.a1).second) continue;   // 여러 파일에 겹친 건물은 한 번만
+            std::string bare;   // 띄어쓰기만 다른 이름("○○마을 주공아파트" · "○○마을주공아파트")은 한 단지
+            for (char ch : b.name) if (ch != ' ') bare += ch;
+            const std::string key = b.dong + "\t" + bare;
+            auto& a = acc[key];
+            if (a.name.empty()) { a.name = b.name; a.dong = b.dong; }
+            if (!aptSideBlock(b.block)) ++a.n;
+            a.area += b.area;
+            const double w = std::max(b.footprint, 1.0);
+            a.cx += b.cx * w; a.cy += b.cy * w; wsum[key] += w;
+            a.top = std::max(a.top, b.height > 0 ? b.height : std::max(b.floors, 1) * 3.0);
+        }
+    }
+    std::vector<MapApt> finishApartments(AptAcc& g) {
+        auto& acc = g.acc; auto& wsum = g.wsum;
+        std::vector<MapApt> out;
+        for (auto& [k, a] : acc) {
+            if (a.n < 1 || a.area < 8000.0) continue;
+            a.cx /= wsum[k]; a.cy /= wsum[k];
+            out.push_back(a);
+        }
+        std::sort(out.begin(), out.end(), [](const MapApt& x, const MapApt& y) { return x.area > y.area; });
+        return out;
+    }
     // 넓은 지도 건물 꼭짓점 한도 — 넘으면 후보지 원 밖은 큰 건물부터 이만큼만. 12/13 시험(M 맥 · Vulkan): 서울 남부~용인 반경 17 km
     // 43만 동 = 열기 15초 · 메모리 +1 GB · 돌리며 초당 85 틱. 그보다 넓으면(서울 전체 등) 원 밖 작은 건물부터 뺀다. 시험용 LOTCAD_SITE_MAP_POINTS(0 = 한도 없음)
     constexpr std::size_t kMapWidePoints = 4000000;
@@ -3685,6 +3724,13 @@ namespace {
             }
             for (const auto& [k, v] : groups) prismsMesh(v, colOf[k.second], k.first, k.second.rfind("u:", 0) == 0);
         } else if (!rd.wideErr.empty()) print("[지도] 범위 건물을 못 읽음 — " + rd.wideErr);
+        // 글 상자(파일 좌표 m: x0,y0,x1,y1) — 아파트 이름표가 고객·후보지 이름표와 겹치지 않게
+        std::vector<std::array<double, 4>> taken;
+        auto textW = [](const std::string& s, double h) {   // 넉넉히 — 한글 한 자 ≈ 1.1 h, 그 밖(숫자·영문·기호) ≈ 0.65 h
+            double w = 0;
+            for (unsigned char ch : s) { if (ch >= 0xE0) w += 1.1 * h; else if (ch < 0x80) w += 0.65 * h; }
+            return w;
+        };
         for (std::size_t i = 0; i < sites.size(); ++i) {
             const auto& m = sites[i];
             const site::Rgb3 col = rankColor(m.rank);
@@ -3721,8 +3767,20 @@ namespace {
             for (std::size_t n = 0; n < named.size() && n < 4; ++n) {
                 const auto* b = named[n].second.second;
                 const auto tz = top.find(b->a1);
-                text(b->cx, b->cy, (tz != top.end() && tz->second > 0 ? tz->second : std::clamp(std::max(b->floors, 1) * 3.5, 3.0, 200.0)) + 5,
-                     named[n].second.first->name + " · " + withCommas(named[n].second.first->people) + "명", txt * 0.4, {0.95, 0.88, 0.62}, m.letter);
+                const std::string lab = named[n].second.first->name + " · " + withCommas(named[n].second.first->people) + "명";
+                // 붙은 건물들(오피스텔 몇 채 등)의 이름표가 한데 포개지지 않게 — 겹치면 한 줄씩 위로(최대 5줄)
+                const double ch = txt * 0.4, cw = textW(lab, ch);
+                double ly = b->cy;
+                for (int tries = 0; tries < 5; ++tries) {
+                    bool hit = false;
+                    for (const auto& t : taken)
+                        if (b->cx < t[2] && t[0] < b->cx + cw && ly - ch * 0.4 < t[3] && t[1] < ly + ch * 1.4) { hit = true; break; }
+                    if (!hit) break;
+                    ly += ch * 1.9;
+                }
+                text(b->cx, ly, (tz != top.end() && tz->second > 0 ? tz->second : std::clamp(std::max(b->floors, 1) * 3.5, 3.0, 200.0)) + 5,
+                     lab, ch, {0.95, 0.88, 0.62}, m.letter);
+                taken.push_back({b->cx, ly - ch * 0.4, b->cx + cw, ly + ch * 1.4});
             }
             uint32_t id = 0;
             // 원·핀 딱지에 kind — 패널에서 고른 후보지를 지도에서 강조할 때 찾는다(applySelHighlight)
@@ -3769,7 +3827,45 @@ namespace {
             text(m.cx + m.radius + txt * 0.4, m.cy - txt * 0.9, 0, m.label + " · 표적 " + withCommas(m.target) + "명 · 반경 " + kmText(m.radius), txt * 0.6,
                  {0.85, 0.85, 0.90}, m.letter);
             text(m.cx + pinR * 2.2, m.cy + pinR, pinH, m.letter, txt, col, m.letter);
+            taken.push_back({m.cx + m.radius + txt * 0.4, m.cy - txt * 0.9, m.cx + m.radius + txt * 0.4 + txt * 14, m.cy + txt * 1.7});
             if (!outs[i].err.empty()) print("  " + m.letter + ": 둘레 건물을 못 읽음 — " + outs[i].err);
+        }
+        // 아파트 단지 이름 — 상권에서 둘레 단지가 곧 고객(12/15 사용자 "아파트 같은 것도 표기되었음 좋겠네요 · 상권 볼 땐 이런 게 중요하니깐").
+        // 후보지 원 안 단지 먼저, 그다음 큰 단지부터 · 이름표끼리·고객 이름표와 겹치면 건너뜀 · 최대 40곳. 잠긴 꾸밈 도면층(누름은 아래 건물이)
+        int aptLabels = 0;
+        {
+            const double ah = txt * 0.32, pad = ah * 0.6;
+            std::vector<std::pair<int, const MapApt*>> order;
+            for (const auto& a : rd.apts) {
+                bool inside = false;
+                for (const auto& m : sites) if (std::hypot(a.cx - m.cx, a.cy - m.cy) <= m.radius) inside = true;
+                order.push_back({inside ? 0 : 1, &a});
+            }
+            std::stable_sort(order.begin(), order.end(), [](const auto& x, const auto& y) { return x.first < y.first; });   // rd.apts 는 이미 큰 차례
+            for (const auto& [in, a] : order) {
+                if (aptLabels >= 40) break;
+                std::string nm = a->name;   // "주공아파트"처럼 짧은 이름은 어디인지 — 법정동 붙임
+                if (nm.size() <= 15) {
+                    const auto sp = a->dong.rfind(' ');
+                    const std::string d = sp == std::string::npos ? a->dong : a->dong.substr(sp + 1);
+                    if (!d.empty()) nm += " (" + d + ")";
+                }
+                const std::string lab = nm + " · " + std::to_string(a->n) + "개 동";
+                const double w = textW(lab, ah);
+                const std::array<double, 4> bx{a->cx - w / 2, a->cy - ah * 0.6, a->cx + w / 2, a->cy + ah * 0.8};   // 글 밑줄 아래(받침)까지
+                bool hit = false;
+                for (const auto& t : taken)
+                    if (bx[0] < t[2] + pad && t[0] < bx[2] + pad && bx[1] < t[3] + pad && t[1] < bx[3] + pad) { hit = true; break; }
+                if (hit) continue;
+                if (const uint32_t id = text(bx[0], a->cy - ah / 2, a->top + 4, lab, ah, {0.62, 0.92, 0.78}, "", true)) {
+                    mj::Value t = mj::Value::object();
+                    t.set("letter", mj::Value::of(""));
+                    t.set("apt", mj::Value::flag(true));
+                    CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
+                    taken.push_back(bx);
+                    ++aptLabels;
+                }
+            }
         }
         // 1위에서 다른 곳까지
         for (std::size_t i = 1; i < sites.size(); ++i) {
@@ -3879,6 +3975,7 @@ namespace {
                                              (wideSkipped ? ", 후보지 원 밖 작은 건물 " + withCommas(static_cast<double>(wideSkipped)) + "동 생략" : std::string()) + ")"
                                        : std::string(area.ok ? " · 실제 건물을 못 열어 상자로" : "")) +
                         (roadPieces ? " · 도로 " + kmText(roadKm * 1000.0) : rd.file.empty() ? std::string(" · 도로 자료 없음(gis_osm_roads_free_1.shp 를 자료 폴더에)") : std::string());
+        if (aptLabels) s += " · 아파트 단지 이름 " + std::to_string(aptLabels) + "곳(범위 안 단지 " + std::to_string(rd.apts.size()) + "곳)";
         for (std::size_t i = 1; i < sites.size(); ++i) s += " · " + sites[0].letter + "–" + sites[i].letter + " " + kmText(std::hypot(sites[i].cx - sites[0].cx, sites[i].cy - sites[0].cy));
         print(s);
         refreshPanel();
@@ -4008,6 +4105,14 @@ namespace {
                             std::none_of(all.begin(), all.end(), [&](const site::ShpFile& g) { return g.shp == f.shp; }))
                             all.push_back(f);
                 if (!all.empty()) rd->wide = site::buildingsWithin(all, area.cx, area.cy, area.r, &g_cancel, &rd->wideErr, true);
+                // 아파트 단지 이름 — 엔진이 여는 파일은 윤곽 없이 이름·용도만 따로 읽는다
+                AptAcc acc;
+                addApartments(rd->wide, acc);
+                if (area.ok && !g_cancel) {
+                    std::string aerr;
+                    addApartments(site::buildingsWithin({area.file}, area.cx, area.cy, area.r, &g_cancel, &aerr), acc);
+                }
+                rd->apts = finishApartments(acc);
             }
             for (std::size_t i = 0; i < sites.size() && !g_cancel; ++i) {
                 mapProgSet(++step, sites[i].letter + " 둘레 건물 읽는 중");
