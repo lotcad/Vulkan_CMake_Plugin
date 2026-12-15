@@ -400,7 +400,13 @@ Competition countCompetitors(const std::vector<ShopFile>& files, const std::vect
             res.nearest.push_back(std::move(c));
         }
     }
-    std::sort(res.nearest.begin(), res.nearest.end(), [](const Competitor& a, const Competitor& b) { return a.dist < b.dist; });
+    // 보이는 거리(1 m)가 같으면 이름 · 자리 차례 — 좌표가 cm 만 달라도(칸 자료는 경위도 1e-7°) 같은 목록이 나오게
+    std::sort(res.nearest.begin(), res.nearest.end(), [](const Competitor& a, const Competitor& b) {
+        const long long da = std::llround(a.dist), db = std::llround(b.dist);
+        if (da != db) return da < db;
+        if (a.name != b.name) return a.name < b.name;
+        return a.where < b.where;
+    });
     if (res.nearest.size() > maxList) res.nearest.resize(maxList);
     res.ok = true;
     return res;

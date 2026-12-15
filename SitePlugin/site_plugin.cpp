@@ -43,6 +43,7 @@
 #include "claude_ai.h"
 #include "customers.h"
 #include "data_packs.h"
+#include "geo_tiles.h"
 #include "region_centers.h"
 #include "bigsites.h"
 #include "interior_layout.h"
@@ -127,6 +128,7 @@ namespace {
     }
 
     std::vector<std::string> loadDirs() {
+        if (site::geo::enabled()) return {site::geo::builtFolder()};   // 칸 방식 — 받은 칸으로 엮은 파일만(지금 자료 폴더는 안 봄)
         if (const char* only = std::getenv("LOTCAD_SITE_DATA_DIR"); only && *only) return splitDirs(only);   // 시험·이동식 — 이것만
         std::ifstream in(configPath());
         std::string all, line;
@@ -418,7 +420,113 @@ namespace {
 
     std::string busyText() { return g_importing ? "새 지역 자료를 푸는 중입니다 — 끝나면 다시 하세요" : "앞의 일이 아직 끝나지 않았습니다"; }
 
+    // ── 격자 칸 자료(geo_tiles) — 숨김 설정: LOTCAD_SITE_TILES(칸 자료 주소 · 폴더) 또는 ~/.lotcad/site_tiles.txt 첫 줄 ─────
+    // 켜져 있으면 지금 자료 묶음 대신 필요한 시군구 칸만 그때그때 받아 같은 모양 파일로 엮어 쓴다(12/15 사용자 "격자로 해서 그때그때" ·
+    // "부분적으로 된다 이럼 안됨" — 모든 기능이 칸만으로 되는 게 확인될 때까지 기본은 끔). 기능마다 필요한 둘레를 먼저 엮고,
+    // 못 받으면(인터넷 없음 · 미리 받지 않은 지역) 반쪽 결과 없이 멈추고 알린다
+    void configureTiles() {
+        std::string src, dir;
+        if (const char* e = std::getenv("LOTCAD_SITE_TILES"); e && *e) src = e;
+        else {
+            std::ifstream in(configPath().parent_path() / "site_tiles.txt");
+            std::getline(in, src);
+            std::getline(in, dir);
+        }
+        if (const char* e = std::getenv("LOTCAD_SITE_TILES_DIR"); e && *e) dir = e;
+        auto trim = [](std::string& t) {
+            while (!t.empty() && (t.back() == ' ' || t.back() == '\r' || t.back() == '"')) t.pop_back();
+            while (!t.empty() && (t.front() == ' ' || t.front() == '"')) t.erase(t.begin());
+            if (!t.empty() && t[0] == '~') if (const char* h = std::getenv("HOME")) t = h + t.substr(1);
+        };
+        trim(src);
+        trim(dir);
+        if (src.empty()) { site::geo::configure("", ""); return; }
+        if (dir.empty()) {
+#ifdef _WIN32
+            const char* home = std::getenv("USERPROFILE");
+#else
+            const char* home = std::getenv("HOME");
+#endif
+            dir = (std::filesystem::u8path(home ? home : ".") / "LotCAD_GIS" / std::filesystem::u8path("칸")).u8string();
+        }
+        site::geo::configure(src, dir);
+    }
+
+    int g_tilesGen = -1;
+    // 엮은 파일이 바뀌었으면 색인·인구를 다시(엔진 스레드)
+    void syncTiles() {
+        if (!site::geo::enabled()) return;
+        const int g = site::geo::generation();
+        if (g == g_tilesGen) return;
+        g_tilesGen = g;
+        dataIndex();
+        site::setPopulationFolders({});
+        site::setPopulationFolders(loadDirs());
+    }
+
+    std::mutex g_tileMsgMu;
+    std::string g_tileMsg;
+    std::atomic<bool> g_tileWorking{false};
+    bool g_tilePosted = false, g_tilesJustReady = false;
+    void tileProg(const std::string& s) {   // 작업 스레드
+        std::printf("[SitePlugin] 칸 자료: %s\n", s.c_str());
+        std::lock_guard<std::mutex> lk(g_tileMsgMu);
+        g_tileMsg = s;
+    }
+    void tilesTick(void*) {   // 받는 동안 패널 맨 위 줄에 어디를 받는지
+        g_tilePosted = false;
+        if (g_cancel || !g_tileWorking) return;
+        std::string m;
+        { std::lock_guard<std::mutex> lk(g_tileMsgMu); m = g_tileMsg; }
+        if (!m.empty() && "칸 자료 받는 중: " + m != g_status) { g_status = "칸 자료 받는 중: " + m; refreshPanel(); }
+        if (CAD_Post(&tilesTick, nullptr) == CAD_OK) g_tilePosted = true;
+    }
+    std::string tilesOfflineHint() {
+        return ". 인터넷 연결을 확인하세요 — 인터넷 없이 쓰려면, 인터넷이 될 때 그 지역을 미리 받아 두세요(패널 ① '이 지역 미리 받기' · sitetiles 명령)";
+    }
+    // 칸 자료 일 — job 은 작업 스레드. 되면 then(엔진 스레드), 못 되면 알리고 멈춘다
+    void tileWork(const std::string& tag, std::function<bool(std::string*)> job, std::function<void()> then) {
+        if (g_busy) { print(tag + " " + busyText()); return; }
+        print(tag + " 칸 자료를 받는 중… (패널 맨 위에 어디를 받는지)");
+        CAD_ShowMessage("칸 자료 받는 중…", 2.0);
+        { std::lock_guard<std::mutex> lk(g_tileMsgMu); g_tileMsg.clear(); }
+        g_tileWorking = true;
+        if (!g_tilePosted && CAD_Post(&tilesTick, nullptr) == CAD_OK) g_tilePosted = true;
+        runInBackground([job = std::move(job), then = std::move(then), tag]() -> Finish {
+            auto err = std::make_shared<std::string>();
+            const bool ok = job(err.get());
+            return [ok, err, then, tag] {
+                g_tileWorking = false;
+                syncTiles();
+                if (!ok) {
+                    print(tag + " 이 지역 칸 자료가 없습니다: " + (err->empty() ? std::string("알 수 없음") : *err) + tilesOfflineHint());
+                    CAD_ShowMessage("칸 자료를 못 받았습니다 — 명령줄을 보세요", 5.0);
+                    refreshPanel();
+                    return;
+                }
+                print(tag + " 칸 자료 준비됨 — 있는 시도: " + g_dataSummary);
+                g_tilesJustReady = true;
+                if (then) then();
+                g_tilesJustReady = false;
+                refreshPanel();
+            };
+        });
+    }
+    // 점들({x, y, 반경 m})의 둘레 시군구가 다 엮여 있으면 true(그대로 계속). 아니면 받으러 가고 false — 끝나면 again 을 다시 부른다
+    bool tilesReady(const std::string& tag, const std::vector<std::array<double, 3>>& pts, std::function<void()> again) {
+        if (!site::geo::enabled() || pts.empty()) return true;
+        if (g_tilesJustReady || site::geo::readyNear(pts)) { syncTiles(); return true; }
+        tileWork(tag, [pts](std::string* e) {
+            std::set<std::string> codes;
+            for (const auto& p : pts)
+                for (const auto& c : site::geo::missingNear(p[0], p[1], p[2])) if (c != "population") codes.insert(c);
+            return site::geo::ensureSigungu({codes.begin(), codes.end()}, &g_cancel, e, &tileProg);
+        }, std::move(again));
+        return false;
+    }
+
     std::string needFileText(const std::string& code) {
+        if (site::geo::enabled()) return "칸 자료에 " + site::sidoShort(code) + " 건물이 아직 없습니다(지금은 서울·경기)";
         return site::sidoShort(code) + " 자료가 없습니다 — 국가공간정보포털의 GIS건물통합정보 '" + site::sidoFull(code) +
                "' (AL_D010_" + code + "_날짜.zip)를 받아 다운로드 폴더에 두면 다음 찾기 때 자동으로 풉니다";
     }
@@ -481,6 +589,7 @@ namespace {
         refreshPanel();
     }
     void startDataPacks() {
+        if (site::geo::enabled()) return;   // 칸 방식 — 묶음은 안 받는다
         const std::string base = site::packsBaseUrl();
         if (base.empty() || site::packsRunning()) return;
         const auto dirs = loadDirs();
@@ -548,7 +657,26 @@ namespace {
     }
 
     // 주소의 시도·시군 이름으로 훑을 파일을 고른다. 없는 시도면 다운로드 폴더의 zip 을 풀고 다시, 그래도 없으면 필요한 파일을 알린다.
-    void startFileSearch(site::AddressQuery q, bool triedImport = false) {
+    void startFileSearch(site::AddressQuery q, bool triedImport = false, bool tilesDone = false) {
+        if (site::geo::enabled() && !tilesDone) {   // 칸 방식 — 그 주소가 든 시군구를 먼저 엮는다
+            std::vector<std::string> rest;
+            for (const auto& n : q.names) if (site::sidoOfWord(n).empty()) rest.push_back(n);
+            if (rest.empty()) { print("[주소] 시도 말고 동 이름이나 건물 이름도 적으세요 (예: 부산 우동 1234)"); return; }
+            const auto sidos = site::regionsOfWords(q.names);
+            tileWork("[주소]", [rest, sidos, q](std::string* e) {
+                auto codes = site::geo::sigunguOfAddress(rest, q.jibun, q.san, &g_cancel, e, &tileProg);
+                if (!sidos.empty())
+                    codes.erase(std::remove_if(codes.begin(), codes.end(), [&](const std::string& c) {
+                        return std::none_of(sidos.begin(), sidos.end(), [&](const std::string& s) { return c.compare(0, s.size(), s) == 0; });
+                    }), codes.end());
+                if (codes.empty()) {
+                    if (e->empty()) *e = "칸 자료에 그런 주소가 없습니다(지금은 서울·경기) — 법정동 이름과 지번을 확인하세요";
+                    return false;
+                }
+                return site::geo::ensureSigungu(codes, &g_cancel, e, &tileProg);
+            }, [q] { startFileSearch(q, true, true); });
+            return;
+        }
         const auto idx = dataIndex();
         const auto regions = site::regionsOfWords(q.names);
         // 시도 이름 낱말은 뺀다 — 자료(A4)는 "강원특별자치도"인데 "강원도"·"부산시"로 적어도 찾게(시도는 파일로 가린다)
@@ -559,7 +687,7 @@ namespace {
         else q.names.clear();
         std::vector<std::string> have, missing;
         for (const auto& c : regions) (idx.has(c) ? have : missing).push_back(c);
-        if (!missing.empty() && !triedImport) {
+        if (!missing.empty() && !triedImport && !site::geo::enabled()) {
             auto zips = site::findNewZips(idx, loadDirs());
             std::vector<site::ZipFound> want;
             for (const auto& z : zips) if (std::find(missing.begin(), missing.end(), z.code) != missing.end()) want.push_back(z);
@@ -934,7 +1062,7 @@ namespace {
 
     void onAroundDone(const std::vector<site::Building>& all, const std::string& err, double seconds) {
         if (!err.empty()) print("[주변] " + err);
-        if (all.empty()) { print("[주변] 반경 안에 건물이 없습니다"); return; }
+        if (all.empty()) { if (err.empty()) print("[주변] 반경 안에 건물이 없습니다"); return; }
         site::CustomerScan sc = site::scanCustomers(all, g_around.centreA1s, kMaxCustomers);
         std::string corpText, kindText;
         int corpCount = 0;
@@ -1138,11 +1266,29 @@ namespace {
         if (groups.empty()) { dataFiles("[주변]"); return; }
         print("[주변] 반경 " + std::to_string(static_cast<int>(g_around.radius)) + " m 안 건물을 모으는 중…");
         const double radius = g_around.radius;
-        runInBackground([groups = std::move(groups), a1s, radius, virt, vx = vs.x, vy = vs.y]() -> Finish {
+        runInBackground([groups0 = std::move(groups), a1s, radius, virt, vx = vs.x, vy = vs.y]() -> Finish {
             const auto t0 = std::chrono::steady_clock::now();
             auto err = std::make_shared<std::string>();
             auto bs = std::make_shared<std::vector<site::Building>>();
             double box[4] = {0, 0, 0, 0};
+            auto groups = groups0;
+            // 칸 방식 — 중심을 찾은 뒤 반경에 닿는 시군구를 엮고(새로 엮었으면 다시 모음), 못 엮으면 반쪽 결과 없이 멈춘다
+            for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) {
+                if (!site::geo::enabled() || g_cancel || (!virt && box[2] == 0 && box[0] == 0)) break;
+                const int gen = site::geo::generation();
+                std::string e;
+                const double cx0 = virt ? vx : 0.5 * (box[0] + box[2]), cy0 = virt ? vy : 0.5 * (box[1] + box[3]);
+                if (!site::geo::ensureNear(cx0, cy0, radius, &g_cancel, &e, &tileProg)) {
+                    bs->clear();
+                    *err = "반경이 닿는 지역의 칸 자료가 없습니다: " + e + tilesOfflineHint();
+                    break;
+                }
+                if (site::geo::generation() == gen) break;
+                groups = site::filesByProjection(site::indexData(site::findShpFiles({site::geo::builtFolder()})));
+                bs->clear();
+                err->clear();
+            }
             for (const auto& files : groups) {
                 if (virt) {   // 가상 상자 — 가운데를 안다
                     box[0] = box[2] = vx;
@@ -1156,9 +1302,11 @@ namespace {
                 *bs = site::buildingsWithin(files, 0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3]), radius, &g_cancel, err.get());
                 break;
             }
+            }
             const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             const double cx = 0.5 * (box[0] + box[2]), cy = 0.5 * (box[1] + box[3]);
             return [bs, err, secs, cx, cy] {
+                syncTiles();
                 g_around.centre[0] = cx;
                 g_around.centre[1] = cy;
                 onAroundDone(*bs, *err, secs);
@@ -1268,6 +1416,7 @@ namespace {
     std::string defaultReportPath() {
         const auto dirs = loadDirs();
         std::filesystem::path base = dirs.empty() ? configPath().parent_path() : std::filesystem::u8path(dirs.front());
+        if (site::geo::enabled()) base = std::filesystem::u8path(site::geo::builtFolder()).parent_path();   // 엮은 파일 폴더 말고 칸 폴더
         return (base / "reports" / std::filesystem::u8path("상권비교_" + site::nowText("%Y%m%d_%H%M") + ".pdf")).u8string();
     }
 
@@ -2249,8 +2398,17 @@ namespace {
         std::string err;
         if (!site::loadCandidates(cands, &err)) { print("[가게] " + err); return; }
         if (cands.empty()) { if (!quiet) print("[가게] 후보지가 없습니다 — 주소로 찾고 주변 고객을 골라 저장하면 생깁니다"); return; }
+        if (site::geo::enabled()) {   // 칸 방식 — 후보지마다 반경 둘레(경쟁 가게·주민)를 먼저
+            std::vector<std::array<double, 3>> pts;
+            for (const auto& c : cands) {
+                if (!only.empty() && c.str("letter") != only) continue;
+                const auto& ce = c.arr("centre");
+                if (ce.size() >= 2 && ce[0].n != 0) pts.push_back({ce[0].n, ce[1].n, c.num("radius", 500)});
+            }
+            if (!tilesReady(layoutOnly ? "[인테리어]" : "[가게]", pts, [quiet, only, layoutOnly] { startAnalysis(quiet, only, layoutOnly); })) return;
+        }
         auto shops = site::findShopFiles(loadDirs());
-        if (!g_shopImportTried && !layoutOnly) {   // 다운로드 폴더의 새 상가정보 zip — 한 번 풀고 다시
+        if (!g_shopImportTried && !layoutOnly && !site::geo::enabled()) {   // 다운로드 폴더의 새 상가정보 zip — 한 번 풀고 다시
             const std::string zip = site::findNewShopZip(shops, loadDirs());
             if (!zip.empty()) {
                 g_shopImportTried = true;
@@ -2554,6 +2712,7 @@ namespace {
 
     void showVirtualSite(const VSite& vs, std::function<void(uint32_t)> then) {
         if (g_busy) { print("[주소] " + busyText()); return; }
+        if (!tilesReady("[주소]", {{vs.x, vs.y, 2000.0}}, [vs, then] { showVirtualSite(vs, then); })) return;   // 기준 건물을 2 km 까지 찾는다
         auto files = filesAt(vs.sido, vs.x, vs.y);
         if (files.empty()) {
             print("[주소] 그 자리를 담은 건물 자료 파일이 없습니다(" + (vs.sido.empty() ? std::string("시도 모름") : site::sidoShort(vs.sido)) +
@@ -2913,6 +3072,7 @@ namespace {
         if (ids.empty()) {
             const auto& ce = c.arr("centre");
             if (ce.size() < 2 || a1.empty()) { print("[후보지] " + letter + " 의 자리를 모릅니다(예전 목록)"); return; }
+            if (!tilesReady("[후보지]", {{ce[0].n, ce[1].n, kOpenRadiusM}}, [letter] { focusCandidate(letter); })) return;
             const auto files = filesAt(site::sidoOfWord(label.substr(0, label.find(' '))), ce[0].n, ce[1].n);
             for (const auto& f : files) {
                 if (!openAround(f, ce[0].n, ce[1].n, kOpenRadiusM, "[후보지]")) return;
@@ -3739,6 +3899,25 @@ namespace {
         std::string err;
         if (!site::loadCandidates(cands, &err)) { print("[지도] " + err); return; }
         if (cands.empty()) { print("[지도] 후보지가 없습니다 — ① 에서 주소로 찾고 고객을 골라 저장하세요"); return; }
+        if (site::geo::enabled()) {   // 칸 방식 — 후보지 원 + 1 km 둘레, 실제 건물을 열 만큼 좁으면 그 범위 전체도
+            std::vector<std::array<double, 3>> pts;
+            double x0 = 1e18, y0 = 1e18, x1 = -1e18, y1 = -1e18;
+            for (const auto& c : cands) {
+                const auto& ce = c.arr("centre");
+                if (ce.size() < 2) continue;
+                const double r = c.num("radius", 500);
+                pts.push_back({ce[0].n, ce[1].n, r + kMapMarginM});
+                x0 = std::min(x0, ce[0].n - r); y0 = std::min(y0, ce[1].n - r);
+                x1 = std::max(x1, ce[0].n + r); y1 = std::max(y1, ce[1].n + r);
+            }
+            if (!pts.empty()) {
+                const double ax = (x0 + x1) / 2, ay = (y0 + y1) / 2;
+                double ar = 0;
+                for (const auto& p : pts) ar = std::max(ar, std::hypot(p[0] - ax, p[1] - ay) + p[2]);
+                if (ar <= kMapOpenMaxM) pts.push_back({ax, ay, ar});
+            }
+            if (!tilesReady("[지도]", pts, [] { startMap(); })) return;
+        }
         const auto ranked = site::rankCandidates(cands, g_ui.settings);
         std::vector<MapSite> sites;
         int k = 0;
@@ -3794,7 +3973,7 @@ namespace {
         }
         print("[지도] 후보지 " + std::to_string(sites.size()) + "곳 둘레 건물을 읽는 중…" +
               (area.ok ? " (실제 건물 반경 " + kmText(area.r) + ")" : std::string(" (범위가 넓어 " + kmText(area.r) + " 전체 건물을 윤곽대로)")));
-        const std::string roadFile = site::findRoadFile(loadDirs());
+        const std::string roadFile = site::geo::enabled() ? std::string() : site::findRoadFile(loadDirs());   // 칸 방식은 작업 스레드에서 그 범위만
         // 단계: (건물 수 세기) · 도로 · 범위 건물 · 후보지마다 둘레 건물 · 그리기
         const int total = (area.ok ? 1 : 0) + 1 + 1 + static_cast<int>(sites.size()) + 1;
         mapProgBegin(total, area.ok ? "범위 안 건물 수 세는 중" : "도로 읽는 중");
@@ -3810,9 +3989,14 @@ namespace {
             auto outs = std::make_shared<std::vector<MapOut>>(sites.size());
             auto rd = std::make_shared<MapRoads>();
             rd->file = roadFile;
+            if (site::geo::enabled()) {   // 범위 칸의 도로 — 40 km 넘게 넓으면 큰길만 든 멀리 단계(그때는 고속·큰길만 그린다)
+                int miss = 0;
+                rd->file = site::geo::osmFile("roads", area.cx - area.r, area.cy - area.r, area.cx + area.r, area.cy + area.r, area.r > 40000, &rd->err, &miss);
+                if (miss) rd->err = "도로 칸 " + std::to_string(miss) + "개를 못 받아 빼고 그립니다 — " + rd->err;
+            }
             std::vector<site::RoadDetail> detail;   // 후보지 원 안은 골목까지
             for (const auto& m : sites) detail.push_back({m.cx, m.cy, m.radius + 100.0});
-            if (!roadFile.empty()) rd->roads = site::roadsWithin(roadFile, area.cx, area.cy, area.r, roadMaxClass(area.r), detail, &g_cancel, &rd->err);
+            if (!rd->file.empty()) rd->roads = site::roadsWithin(rd->file, area.cx, area.cy, area.r, roadMaxClass(area.r), detail, &g_cancel, &rd->err);
             mapProgSet(++step, "범위 건물 읽는 중");
             {   // 범위 전체 건물을 윤곽대로 — 넓게 흩어졌으면 모든 파일, 엔진이 열면 그 파일에 없는 것만(경기처럼 한 시도가 여러 파일로 나뉘어 겹친다)
                 std::vector<site::ShpFile> all;
@@ -4211,7 +4395,70 @@ namespace {
         for (const auto& f : files) print("  " + f.shp);
     }
 
+    // ── 이 지역 미리 받기(sitetiles · 패널 ① 칸) — 인터넷 없이 쓸 시군구의 건물·가게·도로·철길·물 칸과 표를 모두 받아 둔다 ──
+    std::string g_tilesPre;   // 패널 칸에 친 글
+    void startPrefetch(const std::string& text) {
+        if (!site::geo::enabled()) { print("[칸] 칸 방식이 꺼져 있습니다 — 지금은 자료 묶음(자료 폴더)을 씁니다"); return; }
+        std::vector<std::string> words;
+        {
+            std::string w;
+            for (char ch : text + " ") {
+                if (ch == ' ' || ch == ',') { if (!w.empty()) words.push_back(w); w.clear(); }
+                else w += ch;
+            }
+        }
+        auto done = std::make_shared<std::string>();
+        const bool list = words.empty() || words.front() == "?";
+        tileWork("[칸]", [words, list, done](std::string* e) {
+            const auto all = site::geo::regions(e);
+            if (all.empty()) return false;
+            if (list) {
+                for (const auto& r : all) if (r.built) *done += (done->empty() ? "" : " · ") + r.name;
+                return true;
+            }
+            std::vector<site::geo::Region> want;
+            for (const auto& r : all) {
+                bool ok = !r.name.empty();
+                for (const auto& w : words) ok = ok && (r.name.find(w) != std::string::npos || r.code == w);
+                if (ok) want.push_back(r);
+            }
+            if (want.empty()) {
+                *e = "칸 자료에 그런 시군구가 없습니다(지금은 서울·경기) — 예: 송파구 · 화성시 · 수원시 장안구";
+                return false;
+            }
+            if (want.size() > 12) { *e = "맞는 시군구가 " + std::to_string(want.size()) + "곳이라 많습니다 — 시도·시 이름을 같이 적으세요"; return false; }
+            for (const auto& r : want) {
+                if (!site::geo::prefetch(r.code, &g_cancel, e, &tileProg)) return false;
+                *done += (done->empty() ? "" : " · ") + r.name;
+            }
+            return true;
+        }, [list, done] {
+            if (list) { print("[칸] 엮어 둔 시군구: " + (done->empty() ? std::string("없음") : *done)); return; }
+            print("[칸] 미리 받았습니다: " + *done + " — 이제 인터넷 없이도 이 지역의 주소·고객·분석·지도를 씁니다");
+            CAD_ShowMessage(("미리 받음: " + *done).c_str(), 5.0);
+        });
+    }
+    void gotTilesRegion(const CAD_EdInputResult* r, void*) {
+        if (r->status == CAD_ED_RESULT_CANCEL) return;
+        startPrefetch(r->status == CAD_ED_RESULT_NONE ? std::string("?") : inputText(r));
+    }
+    void onSiteTiles(void*) {
+        if (!site::geo::enabled()) { print("[칸] 칸 방식이 꺼져 있습니다 — 지금은 자료 묶음(자료 폴더)을 씁니다"); return; }
+        CAD_EdInputOptions o = {};
+        o.size = sizeof o;
+        o.flags = CAD_ED_ALLOW_SPACES;
+        o.onDone = &gotTilesRegion;
+        if (CAD_EdGetString("미리 받을 시군구 (예: 송파구 · 화성시, Enter = 받아 둔 목록):", &o) != CAD_OK) print("[칸] 물을 수 없습니다: " + lastError());
+    }
+
     void onAddrData(void*) {
+        if (site::geo::enabled()) {
+            const auto idx = dataIndex();
+            print("[자료] 칸 방식 — 칸 자료 " + site::geo::source() + " · 받은 칸 " +
+                  std::filesystem::u8path(site::geo::builtFolder()).parent_path().u8string() + " · 엮은 시도: " + g_dataSummary +
+                  " (주소·분석·지도를 할 때 필요한 시군구를 그때그때 받습니다. 인터넷 없이 쓰려면 sitetiles 로 미리 받기)");
+            return;
+        }
         const auto idx = dataIndex();
         print("[자료] 있는 시도: " + g_dataSummary);
         for (const auto& set : idx.sets)
@@ -4271,7 +4518,7 @@ namespace {
     mj::Value g_baseItems = mj::Value::array();
     std::thread g_baseThread;
     std::atomic<bool> g_baseCancel{false};
-    struct BaseDone { std::string key; mj::Value items; };
+    struct BaseDone { std::string key; mj::Value items; bool partial = false; };
     std::string basePath() { return (std::filesystem::u8path(site::candidatesPath()).parent_path() / "panel_basemap.json").u8string(); }
     void baseFinish(void* user) {
         std::unique_ptr<BaseDone> d(static_cast<BaseDone*>(user));
@@ -4279,6 +4526,7 @@ namespace {
         g_baseBusyKey.clear();
         g_baseKey = d->key;
         g_baseItems = std::move(d->items);
+        if (d->partial) { refreshPanel(); return; }   // 칸을 다 못 받았다(인터넷 없음) — 이번 실행만 쓰고 남기지 않는다
         mj::Value v = mj::Value::object();
         v.set("key", mj::Value::of(g_baseKey));
         v.set("items", g_baseItems);
@@ -4302,9 +4550,10 @@ namespace {
         }
         if (!g_baseBusyKey.empty()) return nullptr;   // 다른 상자를 읽는 중 — 끝나면 다시 그리며 이 상자를 건다
         const auto dirs = loadDirs();
-        const std::string roadF = site::findRoadFile(dirs), waterF = site::findOsmFile(dirs, "gis_osm_water_a_free_1.shp"),
-                          railF = site::findOsmFile(dirs, "gis_osm_railways_free_1.shp");
-        if (roadF.empty() && waterF.empty() && railF.empty()) { g_baseKey = key; g_baseItems = mj::Value::array(); return &g_baseItems; }
+        const bool tiles = site::geo::enabled();   // 칸 방식 — 파일은 작업 스레드에서 그 상자 칸으로
+        const std::string roadF0 = tiles ? "" : site::findRoadFile(dirs), waterF0 = tiles ? "" : site::findOsmFile(dirs, "gis_osm_water_a_free_1.shp"),
+                          railF0 = tiles ? "" : site::findOsmFile(dirs, "gis_osm_railways_free_1.shp");
+        if (!tiles && roadF0.empty() && waterF0.empty() && railF0.empty()) { g_baseKey = key; g_baseItems = mj::Value::array(); return &g_baseItems; }
         if (g_baseThread.joinable()) g_baseThread.join();
         g_baseBusyKey = key;
         g_baseCancel = false;
@@ -4313,6 +4562,20 @@ namespace {
             const double W0 = x1 - x0, H = y1 - y0, cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
             const double W = W0 * 1.9, rx0 = cx - W / 2, rx1 = cx + W / 2;
             const double tol = std::max(W0, H) / 600.0, r = std::hypot(W, H) / 2;
+            std::string roadF = roadF0, waterF = waterF0, railF = railF0;
+            const double waterMin = std::pow(std::max(W0, H) / 120.0, 2);
+            const double waterGrow = std::max(W, H) * 0.5;   // 칸 방식 — 가장자리에 걸친 호수·강을 통째로 그리려고 둘레까지 받는다
+            int miss = 0;
+            if (tiles) {   // 가로 30 km 까지는 자세히 칸(작은 길·물까지 지금 묶음과 같게), 넘으면 큰길·큰 물만 든 멀리 칸
+                const bool far = W0 > 30000;
+                std::string e;
+                int m = 0;
+                waterF = site::geo::osmFile("water", rx0, y0, rx1, y1, far, &e, &m, waterMin, waterGrow);
+                miss += m;
+                if (!g_baseCancel) { railF = site::geo::osmFile("railways", cx - r, cy - r, cx + r, cy + r, far, &e, &m); miss += m; }
+                if (!g_baseCancel) { roadF = site::geo::osmFile("roads", cx - r, cy - r, cx + r, cy + r, far, &e, &m); miss += m; }
+                if (miss) std::printf("[SitePlugin] 패널 지도 바탕: 칸 %d개를 못 받아 빼고 그림 — %s\n", miss, e.c_str());
+            }
             // 끝이 맞닿은(1 m 안) 같은 종류 토막을 잇는다 — 오픈스트리트맵 도로는 짧은 토막이 많아 굵은 선이 끊겨 보인다
             auto chain = [](std::vector<site::Road> in) {
                 std::vector<site::Road> out;
@@ -4353,14 +4616,15 @@ namespace {
             };
             std::string err;
             if (!waterF.empty())   // 물(면) — 맨 아래
-                for (auto& ring : site::ringsWithin(waterF, rx0, y0, rx1, y1, std::pow(std::max(W0, H) / 120.0, 2), &g_baseCancel, &err)) {
+                for (auto& ring : tiles ? site::ringsWithin(waterF, rx0 - waterGrow, y0 - waterGrow, rx1 + waterGrow, y1 + waterGrow, 0.0, &g_baseCancel, &err)
+                                        : site::ringsWithin(waterF, rx0, y0, rx1, y1, waterMin, &g_baseCancel, &err)) {
                     auto pts = site::simplifyLine(ring, tol);
                     if (pts.size() < 4) continue;
                     mj::Value v = mj::Value::object();
                     v.set("k", mj::Value::of("poly"));
                     v.set("pts", ptsOf(pts));
                     v.set("fill", mj::Value::of("#24384C"));
-                    v.set("c", mj::Value::of("#2E4A63"));
+                    v.set("c", mj::Value::of(tiles ? "#24384C" : "#2E4A63"));   // 칸 방식은 물이 칸 경계에서 잘려 있다 — 테두리를 채움색으로(이음매가 안 보이게)
                     v.set("w", mj::Value::of(0.8));
                     items.a.push_back(std::move(v));
                 }
@@ -4395,7 +4659,7 @@ namespace {
                 }
             }
             if (g_baseCancel) return;
-            auto* d = new BaseDone{key, std::move(items)};
+            auto* d = new BaseDone{key, std::move(items), miss > 0};
             if (CAD_Post(&baseFinish, d) != CAD_OK) delete d;
         });
         return nullptr;
@@ -5938,11 +6202,18 @@ namespace {
         add(textRow("① 주소 + 층 (예: 역삼동 737 3층, 해운대구 우동 1234 2/15층 카페)"));
         {
             const bool dl = site::packsRunning() && site::packProgress().total > 0;
-            add(textRow("자료: " + (g_importing ? std::string("새 지역 푸는 중…") : g_dataSummary + (dl ? " (받는 중…)" : "")),
-                        g_importing || dl ? "warn" : "muted"));
+            if (site::geo::enabled())
+                add(tipped(textRow("자료: 칸 방식 · 엮은 시도 " + (g_dataSummary.empty() ? std::string("없음") : g_dataSummary), g_tileWorking ? "warn" : "muted"),
+                           "필요한 시군구 칸을 그때그때 받습니다(" + site::geo::source() + "). 인터넷 없이 쓸 지역은 아래 칸에 적고 Enter"));
+            else
+                add(textRow("자료: " + (g_importing ? std::string("새 지역 푸는 중…") : g_dataSummary + (dl ? " (받는 중…)" : "")),
+                            g_importing || dl ? "warn" : "muted"));
         }
         add(fieldRow("addr", "주소 (Enter = 찾기)", g_ui.addr));
         add(buttonRow("find", "찾기", !busy && !g_ui.addr.empty()));
+        if (site::geo::enabled())
+            add(tipped(fieldRow("tilesPre", "이 지역 미리 받기 (시군구, Enter)", g_tilesPre),
+                       "인터넷 없이 쓸 시군구(예: 송파구 · 화성시)와 둘레 약 3 km 이웃 시군구의 건물·가게·도로·인구 칸을 모두 받아 둡니다. ? = 받아 둔 목록"));
         add(row("sep"));
 
         add(textRow("② 주변 고객 — 고른 건물 둘레"));
@@ -6430,6 +6701,7 @@ namespace {
             } else if (second) { focusCandidate(text); lastPin.clear(); }
         }
         else if (what == "addr") { g_ui.addr = text; startAddress(text); }
+        else if (what == "tilesPre") { g_tilesPre = text; startPrefetch(text); }
         else if (what == "find") startAddress(g_ui.addr);
         else if (what == "radius" && v) g_ui.radius = std::round(v->n / 50.0) * 50.0;
         else if (what == "around") startAround(g_ui.radius, true);
@@ -6736,6 +7008,7 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
     g_id = pluginId;
     if (CAD_RegisterCommand("addr",     "주소 찾기",      &onAddr,     nullptr, g_id) != CAD_OK) return false;
     if (CAD_RegisterCommand("addrdata", "주소 자료 폴더", &onAddrData, nullptr, g_id) != CAD_OK) return false;
+    CAD_RegisterCommand("sitetiles", "이 지역 미리 받기", &onSiteTiles, nullptr, g_id);
 
     CAD_AddUiItem(0, "상권", "주소 찾기",      "addr",     "", g_id, nullptr);
     CAD_AddUiItem(0, "상권", "주소 자료 폴더", "addrdata", "", g_id, nullptr);
@@ -6805,8 +7078,13 @@ LOT_PLUGIN_ABI_EXPORT bool CAD_PluginLoad(unsigned int pluginId) {
         std::printf("[SitePlugin] 패널 입력을 못 듣습니다: %s\n", lastError().c_str());
     }
     g_ui.settings = site::loadSettings();
+    configureTiles();   // 칸 방식(숨김 설정) — 켜져 있으면 자료 폴더 대신 엮은 파일
     site::setPopulationFolders(loadDirs());   // 주민등록 인구(고객 성별·연령대)
-    {   // 다운로드 폴더에 새 지역 zip 이 있으면 바로 푼다
+    if (site::geo::enabled()) {
+        g_tilesGen = site::geo::generation();
+        dataIndex();
+        std::printf("[SitePlugin] 칸 방식 — 칸 자료 %s · 엮은 파일 %s\n", site::geo::source().c_str(), site::geo::builtFolder().c_str());
+    } else {   // 다운로드 폴더에 새 지역 zip 이 있으면 바로 푼다
         const auto idx = dataIndex();
         auto zips = site::findNewZips(idx, loadDirs());
         // 없는 지도 자료는 GitHub 에서(진행바는 패널) — 다운로드 폴더 zip 을 다 푼 뒤에(푼 것은 직접 넣은 자료라 그 시도 묶음은 안 받는다.

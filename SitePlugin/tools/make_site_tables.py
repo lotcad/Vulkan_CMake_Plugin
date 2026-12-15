@@ -99,7 +99,7 @@ def write_table(out, tid, name, version, source, rule, parts):
             f.write(data)
         meta[sido] = [len(data), rows]
     table = {"id": tid, "name": name, "version": version, "source": source, "license": LICENSE,
-             "rule": rule, "key": "법정동 코드 10자리", "parts": meta}
+             "rule": rule, "key": "법정동 코드 10자리", "split": 2, "parts": meta}
     with open(os.path.join(d, "table.json"), "w", encoding="utf-8") as f:
         json.dump(table, f, ensure_ascii=False, indent=1)
     total = sum(m[0] for m in meta.values())
@@ -134,7 +134,7 @@ def main():
     if not csvs:
         raise SystemExit("주민등록 인구 CSV 가 없음")
     path = csvs[-1]   # 끝의 _YYYYMMDD 로 가장 새것
-    parts, month = {}, ""
+    parts, month, date = {}, "", ""
     with open(path, encoding="cp949", newline="") as f:
         next(f)
         for line in f:
@@ -142,17 +142,19 @@ def main():
             if len(c) < 231:
                 continue
             month = month or c[1][:7]
+            date = date or c[1]
             name = " ".join(x for x in c[2:6] if x)
             m = [int(float(x or 0)) for x in c[9:120]]
             w = [int(float(x or 0)) for x in c[120:231]]
             obj, n = parts.setdefault(c[0][:2], ({"month": "", "ages": 111, "dong": {}}, 0))
-            obj["dong"][c[0]] = {"name": name, "m": m, "f": w}
+            obj["dong"][c[0]] = {"name": name, "p": c[2:6], "m": m, "f": w}
             parts[c[0][:2]] = (obj, n + 1)
     for obj, _ in parts.values():
         obj["month"] = month
+        obj["date"] = date
     write_table(out, "population", "법정동 성별 연령별 주민등록 인구(0~110세)", month.replace("-", ""),
                 "행정안전부 지역별(법정동) 성별 연령별 주민등록 인구수(공공데이터포털 15099158) — " + os.path.basename(path),
-                "원본 CSV 의 모든 행(동·리) 그대로 · m/f = 0~110세 남·녀(110 = 110세 이상) · 합계 행은 원본에 없음",
+                "원본 CSV 의 모든 행(동·리) 그대로 · p = [시도명, 시군구명, 읍면동명, 리명] 원본 칸 · m/f = 0~110세 남·녀(110 = 110세 이상) · date = 기준연월 원본 · 합계 행은 원본에 없음",
                 parts)
 
 
