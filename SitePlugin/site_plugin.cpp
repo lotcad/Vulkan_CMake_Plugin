@@ -473,12 +473,12 @@ namespace {
         std::lock_guard<std::mutex> lk(g_tileMsgMu);
         g_tileMsg = s;
     }
-    void tilesTick(void*) {   // 받는 동안 패널 맨 위 줄에 어디를 받는지
+    std::chrono::steady_clock::time_point g_tilePainted;
+    void tilesTick(void*) {   // 받는 동안 패널 진행바를 0.4 초마다 다시(12/15 사용자 "받을 때는 진행바 뜨게")
         g_tilePosted = false;
         if (g_cancel || !g_tileWorking) return;
-        std::string m;
-        { std::lock_guard<std::mutex> lk(g_tileMsgMu); m = g_tileMsg; }
-        if (!m.empty() && "칸 자료 받는 중: " + m != g_status) { g_status = "칸 자료 받는 중: " + m; refreshPanel(); }
+        const auto now = std::chrono::steady_clock::now();
+        if (now - g_tilePainted >= std::chrono::milliseconds(400)) { g_tilePainted = now; refreshPanel(); }
         if (CAD_Post(&tilesTick, nullptr) == CAD_OK) g_tilePosted = true;
     }
     std::string tilesOfflineHint() {
@@ -487,10 +487,12 @@ namespace {
     // 칸 자료 일 — job 은 작업 스레드. 되면 then(엔진 스레드), 못 되면 알리고 멈춘다
     void tileWork(const std::string& tag, std::function<bool(std::string*)> job, std::function<void()> then) {
         if (g_busy) { print(tag + " " + busyText()); return; }
-        print(tag + " 칸 자료를 받는 중… (패널 맨 위에 어디를 받는지)");
+        print(tag + " 칸 자료를 받는 중… (패널 맨 위 진행바에 얼마나 받았는지)");
         CAD_ShowMessage("칸 자료 받는 중…", 2.0);
         { std::lock_guard<std::mutex> lk(g_tileMsgMu); g_tileMsg.clear(); }
         g_tileWorking = true;
+        g_tilePainted = std::chrono::steady_clock::now();
+        refreshPanel();
         if (!g_tilePosted && CAD_Post(&tilesTick, nullptr) == CAD_OK) g_tilePosted = true;
         runInBackground([job = std::move(job), then = std::move(then), tag]() -> Finish {
             auto err = std::make_shared<std::string>();
@@ -4871,6 +4873,21 @@ namespace {
         return pr;
     }
 
+    // 칸 자료 받기 진행바 — 몇 % · 지금 받는 곳(시군구 · 칸 수)
+    mj::Value tilesProgRow() {
+        std::string m;
+        { std::lock_guard<std::mutex> lk(g_tileMsgMu); m = g_tileMsg; }
+        const double f = site::geo::progress();
+        std::string s = "칸 자료 받는 중";
+        if (f >= 0) s += " " + std::to_string(static_cast<int>(std::lround(f * 100))) + "%";
+        if (!m.empty()) s += " — " + m;
+        mj::Value pr = row("progress", s);
+        pr.set("v", mj::Value::of(f >= 0 ? std::clamp(f, 0.0, 1.0) : -1.0));
+        pr.set("tip", mj::Value::of("필요한 시군구의 건물·가게·도로·인구 칸을 받아 이 PC 에 둡니다(" + site::geo::source() +
+                                    "). 한 번 받은 곳은 다시 받지 않고, 인터넷이 없어도 씁니다. 다 받으면 하던 일을 이어서 합니다."));
+        return pr;
+    }
+
     mj::Value textRow(const std::string& s, const char* c = nullptr) {
         mj::Value v = row("text", s);
         if (c) v.set("c", mj::Value::of(c));
@@ -6179,6 +6196,7 @@ namespace {
         add(textRow("주소 → 주변 고객 → 후보지 → 층 배치", "accent"));
         if (!g_status.empty()) add(textRow(g_status, busy ? "warn" : "muted"));
         if (site::packsRunning() && site::packProgress().total > 0) add(packsProgRow());   // 지도 자료 받는 중 — 어느 탭에서든
+        if (g_tileWorking) add(tilesProgRow());   // 칸 자료 받는 중 — 어느 탭에서든
         EditTab editT;
         const bool editing = activeEditTab(editT);   // 인테리어 편집 탭 — 그 탭 줄만
         if (editing) addEditPanel(rows, editT);

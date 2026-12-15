@@ -174,17 +174,29 @@ bool runCurl(const std::string& cfg, const std::atomic<bool>* cancel, std::strin
 #endif
 }
 
+// ── 진행(패널 진행바) — 일 하나 = 단계 여러 개(시군구마다 · 인구 · 합치기 · 도로…), 단계 안은 받은 칸 수 ──
+std::mutex g_pgMu;
+int g_units = 0, g_unitDone = 0;
+std::size_t g_fDone = 0, g_fTotal = 0;
+bool g_pgOuter = false;   // 미리 받기처럼 바깥 일이 단계를 정했으면 안쪽(ensureSigungu)은 새로 정하지 않는다
+void pgJob(int units) { std::lock_guard<std::mutex> lk(g_pgMu); g_units = units; g_unitDone = 0; g_fDone = g_fTotal = 0; }
+void pgUnit() { std::lock_guard<std::mutex> lk(g_pgMu); ++g_unitDone; g_fDone = g_fTotal = 0; }
+void pgFetch(std::size_t done, std::size_t total) { std::lock_guard<std::mutex> lk(g_pgMu); g_fDone = done; g_fTotal = total; }
+
 // rels 를 캐시에 — 이미 있으면 그대로(force 면 다시). 다 있으면 true, 아니면 못 받은 수를 err 에
 bool fetchMany(const std::vector<std::string>& rels, bool force, const std::atomic<bool>* cancel, std::string* err, int* missingOut = nullptr) {
     std::vector<std::string> need;
     std::error_code ec;
     for (const auto& r : rels) if (force || !fs::exists(cachePath(r), ec)) need.push_back(r);
+    if (need.size() > 1) pgFetch(0, need.size());
     if (!need.empty()) {
         const std::string base = src();
         if (base.empty()) { if (err) *err = "칸 자료 주소가 없습니다"; return false; }
         if (!isUrl(base)) {
+            std::size_t n = 0;
             for (const auto& r : need) {
                 if (cancel && cancel->load()) break;
+                if (need.size() > 1 && ++n % 20 == 0) pgFetch(n, need.size());
                 const fs::path from = fs::u8path(base) / fs::u8path(r), to = cachePath(r);
                 fs::create_directories(to.parent_path(), ec);
                 const fs::path tmp = to.u8string() + ".part";
@@ -195,19 +207,20 @@ bool fetchMany(const std::vector<std::string>& rels, bool force, const std::atom
         } else {
             std::string b = base;
             while (!b.empty() && b.back() == '/') b.pop_back();
-            for (std::size_t i = 0; i < need.size(); i += 400) {   // 한 번에 400개씩
+            for (std::size_t i = 0; i < need.size(); i += 100) {   // 한 번에 100개씩(진행바가 움직이게)
+                if (need.size() > 1) pgFetch(i, need.size());
                 if (cancel && cancel->load()) break;
                 const fs::path cfg = fs::u8path(folder()) / "cache" / "fetch.cfg";
                 fs::create_directories(cfg.parent_path(), ec);
                 std::string text;
-                for (std::size_t k = i; k < std::min(need.size(), i + 400); ++k) {
+                for (std::size_t k = i; k < std::min(need.size(), i + 100); ++k) {
                     text += "url = \"" + b + "/" + need[k] + "\"\n";
                     text += "output = \"" + cachePath(need[k]).u8string() + ".part\"\n";
                 }
                 if (!writeAll(cfg, text)) { if (err) *err = "받기 목록을 못 씀"; return false; }
                 std::string e;
                 runCurl(cfg.u8string(), cancel, &e);   // 몇 개 못 받아도 나머지는 남긴다
-                for (std::size_t k = i; k < std::min(need.size(), i + 400); ++k) {
+                for (std::size_t k = i; k < std::min(need.size(), i + 100); ++k) {
                     const fs::path to = cachePath(need[k]), tmp = to.u8string() + ".part";
                     if (fs::exists(tmp, ec) && fs::file_size(tmp, ec) > 0) fs::rename(tmp, to, ec);
                     else fs::remove(tmp, ec);
@@ -882,6 +895,11 @@ bool ensureSigungu(const std::vector<std::string>& codes, const std::atomic<bool
     bool changed = false, ok = true;
     std::string firstErr;
     std::set<std::string> mergeSidos;
+    if (!g_pgOuter) {
+        int units = st.pop != P->version ? 2 : 1;   // 인구 · 합치기
+        for (const auto& c : want) if (st.bld[c] != B->version || st.shops[c] != S->version) ++units;
+        pgJob(units);
+    }
     // 옛 모양(시군구마다 엮은 파일)이 남아 있으면 그 시도도 합친다
     {
         std::error_code ec;
@@ -895,14 +913,17 @@ bool ensureSigungu(const std::vector<std::string>& codes, const std::atomic<bool
         if (cancel && cancel->load()) { if (err) *err = "끊음"; return false; }
         if (!g_regions.count(c)) { if (firstErr.empty()) firstErr = "칸 자료에 시군구 " + c + " 가 없습니다"; ok = false; continue; }
         std::string e;
-        if (st.bld[c] != B->version) {
+        const bool bldWork = st.bld[c] != B->version;
+        if (bldWork) {
             if (buildBuildings(c, cancel, &e, prog)) { st.bld[c] = B->version; changed = true; mergeSidos.insert(c.substr(0, 2)); }
-            else { ok = false; if (firstErr.empty()) firstErr = e; st.bld.erase(c); continue; }
+            else { ok = false; if (firstErr.empty()) firstErr = e; st.bld.erase(c); pgUnit(); continue; }
         }
-        if (st.shops[c] != S->version) {
+        const bool work = st.shops[c] != S->version;
+        if (work) {
             if (buildShops(c, cancel, &e, prog)) { st.shops[c] = S->version; changed = true; }
             else { ok = false; if (firstErr.empty()) firstErr = e; st.shops.erase(c); }
         }
+        if (work || bldWork) pgUnit();
     }
     for (const auto& sd : mergeSidos) {   // 시도마다 엮은 시군구 조각을 한 파일로
         if (cancel && cancel->load()) { if (err) *err = "끊음"; return false; }
@@ -922,7 +943,9 @@ bool ensureSigungu(const std::vector<std::string>& codes, const std::atomic<bool
         if (prog) prog("주민등록 인구");
         if (buildPopulation(cancel, &e, ver)) { st.pop = ver; changed = true; }
         else { ok = false; if (firstErr.empty()) firstErr = e; }
+        pgUnit();
     }
+    pgUnit();   // 합치기까지
     if (changed) { saveState(st); ++g_gen; }
     if (!ok && err) *err = firstErr;
     return ok;
@@ -961,6 +984,13 @@ bool ensureNear(double x, double y, double r, const std::atomic<bool>* cancel, s
     return ensureSigungu(codes, cancel, err, prog);
 }
 
+double progress() {
+    std::lock_guard<std::mutex> lk(g_pgMu);
+    const double sub = g_fTotal ? static_cast<double>(g_fDone) / static_cast<double>(g_fTotal) : 0.0;
+    if (g_units > 0) return std::min(1.0, (g_unitDone + 0.9 * sub) / g_units);
+    return g_fTotal ? sub : -1.0;
+}
+
 bool readyNear(const std::vector<std::array<double, 3>>& pts) {
     std::unique_lock<std::recursive_mutex> lk(g_mu, std::try_to_lock);
     if (!lk.owns_lock() || !enabled() || !g_manifestOk || g_regions.empty()) return false;
@@ -972,6 +1002,7 @@ std::vector<std::string> sigunguOfAddress(const std::vector<std::string>& names,
                                           const std::atomic<bool>* cancel, std::string* err, const Progress& prog) {
     std::lock_guard<std::recursive_mutex> lk(g_mu);
     std::vector<std::string> out;
+    if (!g_pgOuter) pgJob(0);   // 주소 색인 받기만 — 받은 칸 수로
     if (!loadDongs(err) || !loadRegions(err)) return out;
     if (names.empty()) { if (err) *err = "동 이름을 함께 적으세요"; return out; }
     // 법정동 이름에 든 낱말(지역 낱말) — 지번이 있으면 모든 낱말이 법정동 이름에 들어야 한다(searchBuildings 와 같은 규칙)
@@ -1140,7 +1171,22 @@ bool prefetch(const std::string& code, const std::atomic<bool>* cancel, std::str
     for (const auto& [c, r] : g_regions)
         if (c != code && std::any_of(r.near.begin(), r.near.end(), [&](const std::string& k) { return around.count(k) > 0; })) codes.push_back(c);
     if (prog && codes.size() > 1) prog(rit->second.name + " 과 둘레 약 3 km 의 이웃 시군구 " + std::to_string(codes.size() - 1) + "곳");
-    if (!ensureSigungu(codes, cancel, err, prog)) return false;
+    {   // 진행바 단계: 엮을 시군구마다 · 인구 · 합치기 · 도로·물·주소 칸
+        const State st0 = loadState();
+        const Layer* B = layer("buildings", err);
+        const Layer* S = layer("shops", err);
+        const Table* P = table("population", err);
+        int units = 2 + (P && st0.pop != P->version ? 1 : 0);
+        for (const auto& c : codes) {
+            const auto b = st0.bld.find(c), s = st0.shops.find(c);
+            if (!B || !S || b == st0.bld.end() || b->second != B->version || s == st0.shops.end() || s->second != S->version) ++units;
+        }
+        pgJob(units);
+    }
+    g_pgOuter = true;
+    const bool built = ensureSigungu(codes, cancel, err, prog);
+    g_pgOuter = false;
+    if (!built) return false;
     // 도로·철길·물 자세히(그 시군구와 둘레 약 3 km 칸) · 멀리(그 시도 모든 시군구 칸 — 패널 바탕이 넓게 보여도) · 건물 멀리 · 주소 색인
     std::vector<std::string> rels;
     std::set<std::string> sidoFar, bldFar = rit->second.bfar;

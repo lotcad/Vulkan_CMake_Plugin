@@ -48,6 +48,9 @@ std::vector<std::string> sigunguOfAddress(const std::vector<std::string>& names,
 std::string osmFile(const std::string& layer, double x0, double y0, double x1, double y1, bool far, std::string* err, int* missing = nullptr,
                     double minArea = 0, double grow = 0);
 
+// 지금 받기·엮기가 어디까지 왔나(0~1, 모르면 −1) — 패널 진행바(엔진 스레드에서 불러도 된다)
+double progress();
+
 struct Region { std::string code, name; bool built = false; };
 std::vector<Region> regions(std::string* err);   // 칸 자료에 있는 시군구 전부
 // 이 지역 미리 받기 — 그 시군구의 건물·가게·도로·철길·물 칸(자세히·멀리)과 표를 모두 받고 엮는다
