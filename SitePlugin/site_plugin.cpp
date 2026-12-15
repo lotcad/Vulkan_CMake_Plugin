@@ -44,6 +44,8 @@
 #include "customers.h"
 #include "data_packs.h"
 #include "geo_tiles.h"
+#include "ground.h"
+#include "access.h"
 #include "region_centers.h"
 #include "bigsites.h"
 #include "interior_layout.h"
@@ -68,6 +70,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1390,7 +1393,7 @@ namespace {
         if (!loadRegistry(cands, "[후보지]")) return;
         const auto ri = site::rankInfo(cands);
         std::string s = "[후보지] " + std::to_string(cands.size()) + "곳 · 할 가게: " + g_ui.settings.concept + " (점수 차례 — 표적 고객" +
-                        (ri.comp ? "·경쟁 적음" : "") + "·가까움·" + (ri.capacity ? "규모(들어가는 기구)" : "규모(업무시설 밀도)") + "):";
+                        (ri.comp ? "·경쟁 적음" : "") + "·가까움·" + (ri.capacity ? "규모(들어가는 기구)" : "규모(업무시설 밀도)") + (ri.access ? "·교통" : "") + "):";
         int k = 0;
         for (const auto& r : site::rankCandidates(cands, g_ui.settings)) {
             const auto& c = cands[r.index];
@@ -2236,6 +2239,8 @@ namespace {
         site::Pins pins;                // 손으로 고친 가구(그 층)
         site::InteriorProgram prog;     // 가게 글 설정표 + 이 후보지만 고친 것(custom)
         std::vector<site::ShpFile> resFiles;   // 주민 몫을 잴 건물 자료(비면 이미 있음 — 다시 안 잼)
+        bool access = false;                   // 교통(버스·전철·주차·언덕)을 잰다
+        site::access::Sources acc;             // 그 자료(땅 높이는 작업 스레드에서 받는다)
     };
     // 주민 표적의 몫 — 반경 안 주거 연면적 ÷ 그 법정동 전체 주거 연면적(동마다). 몫만 남기고 사람 수는 셀 때 인구 자료로(성·연령을 바꿔도 다시 안 훑게)
     struct ResidentShare { std::string code; double inArea = 0, allArea = 0; };
@@ -2281,7 +2286,7 @@ namespace {
         return j;
     }
     struct AnalysisOut { bool shapeOk = false; site::BuildingShape shape; site::FloorPlan fp, raw; site::Competition comp; std::string err;
-                         ResidentScan res; };   // raw = 고정 반영 전(보고서 평면)
+                         ResidentScan res; site::access::Scan acc; bool accOk = false; std::string accErr; };   // raw = 고정 반영 전(보고서 평면)
     bool g_shopImportTried = false;
     std::string g_compLabels;   // 마지막 분석에서 경쟁으로 센 업종(④ 에 보임) — "필라테스·요가 · 피부 관리실"
     std::string g_focusAfter;                    // 분석이 끝나면 이 후보지로(패널 층 단추)
@@ -2366,6 +2371,11 @@ namespace {
                 } else {
                     c.erase("competition");
                 }
+                if (o.accOk) {
+                    c.set("access", site::access::toJson(o.acc));
+                    const std::string sm = site::access::summary(*c.get("access"));
+                    if (!sm.empty()) line += " · 교통 " + sm;
+                } else if (!o.accErr.empty()) line += " · 교통 못 잼(" + o.accErr + ")";
                 if (o.res.ok) {
                     c.set("residents", residentsJson(o.res, it.radius));
                     const double rt = site::residentTargetOf(c, g_ui.settings);
@@ -2470,6 +2480,16 @@ namespace {
         const site::InteriorProgram prog = *read;
         const auto classes = competitorClassesFor(prog);
         const auto files = dataIndex().all();
+        // 교통 자료 — 오픈스트리트맵 정류장·역·주차장(Geofabrik 한국 자료) · 공공 주차장 CSV. 칸 방식이면 작업 스레드에서 후보지 둘레
+        // transport·parking 칸을 받아 같은 모양으로 엮는다(geo::accessFiles), 아니면 이 PC 자료 폴더에서
+        site::access::Sources accSrc;
+        if (!layoutOnly && !site::geo::enabled()) {
+            const auto dirs = loadDirs();
+            accSrc.transport = site::findOsmFile(dirs, "gis_osm_transport_free_1.shp");
+            accSrc.parkPoints = site::findOsmFile(dirs, "gis_osm_traffic_free_1.shp");
+            accSrc.parkAreas = site::findOsmFile(dirs, "gis_osm_traffic_a_free_1.shp");
+            accSrc.parkCsv = site::access::findParkingCsv(dirs);
+        }
         std::vector<AnalysisItem> items;
         for (const auto& c : cands) {
             if (!only.empty() && c.str("letter") != only) continue;
@@ -2498,6 +2518,11 @@ namespace {
                 if (!layoutOnly && it.cx != 0 && (!rj || std::fabs(rj->num("radius") - it.radius) > 0.5))
                     it.resFiles = filesAt(it.sido, it.cx, it.cy);
             }
+            if (!layoutOnly && it.cx != 0) {
+                it.access = true;
+                it.acc = accSrc;
+                it.acc.buildings = filesAt(it.sido, it.cx, it.cy, site::access::kParkR + 200);
+            }
             if (!it.a1.empty()) items.push_back(std::move(it));
         }
         if (layoutOnly && items.empty()) { print("[인테리어] " + only + " 가 목록에 없습니다"); return; }
@@ -2517,6 +2542,26 @@ namespace {
                 if (o.shapeOk && o.fp.ok && !items[i].pins.empty())
                     site::applyPins(o.fp, items[i].pins, items[i].prog.hasHall ? items[i].prog.hallUnit.name : std::string());
                 if (!items[i].resFiles.empty()) o.res = scanResidents(items[i].resFiles, items[i].cx, items[i].cy, items[i].radius);
+                if (items[i].access && !g_cancel) {
+                    site::access::Sources src = items[i].acc;
+                    site::ground::Grid grid;
+                    std::string ge;
+                    const double R = std::clamp(items[i].radius, 300.0, 1000.0) + 100;
+                    if (site::ground::load(items[i].cx - R, items[i].cy - R, items[i].cx + R, items[i].cy + R, grid, &ge) && !grid.empty()) src.ground = &grid;
+                    if (site::geo::enabled()) {   // 칸 방식 — 정류장·역(역은 3 km 까지 찾음) · 주차장 칸
+                        const double B = site::access::kRailZero * 2 + 100;
+                        site::geo::AccessFiles af;
+                        std::string ae;
+                        site::geo::accessFiles(items[i].cx - B, items[i].cy - B, items[i].cx + B, items[i].cy + B, af, &ae);
+                        src.transport = af.transport;
+                        src.parkPoints = af.parkPoints;
+                        src.parkAreas = af.parkAreas;
+                        src.parkCsv = af.parkCsv;
+                        if (!ae.empty()) o.accErr += (o.accErr.empty() ? "" : " · ") + ae;
+                    }
+                    o.acc = site::access::measure(src, items[i].cx, items[i].cy, items[i].radius, &g_cancel, &o.accErr);
+                    o.accOk = !g_cancel && (o.acc.transit || o.acc.parking || o.acc.hill);
+                }
                 if (!layoutOnly && !classes.empty() && !shops.empty() && items[i].cx != 0)
                     o.comp = site::countCompetitors(site::shopFilesFor(shops, items[i].sido.empty() ? "11" : items[i].sido), classes, items[i].cx,
                                                     items[i].cy, items[i].radius, 10, &g_cancel);
@@ -3046,6 +3091,10 @@ namespace {
     }
 
     constexpr const char* kMapTitle = "후보지 지도";
+    constexpr const char* kGroundPlainLayer = "땅 높이";                 // 한 가지 색(도면층 색 따름)
+    constexpr const char* kGroundBandLayer = "땅 높이 — 높이별 색";
+    constexpr const char* kGroundSlopeLayer = "땅 높이 — 경사";
+    constexpr const char* kGroundContourLayer = "등고선";
     constexpr const char* kMapDecoLayer = "후보지 지도 · 글";      // 잠금 — 누름 대상 아님
     constexpr const char* kMapRoadNameLayer = "도로 이름";         // 잠금 — 누름 대상 아님
 
@@ -3173,6 +3222,8 @@ namespace {
         std::vector<site::Road> roads; std::string file, err;
         std::vector<site::Building> wide; std::string wideErr;   // 엔진으로 못 열 때 — 지도 범위 전체 건물(윤곽)
         std::vector<MapApt> apts;
+        site::ground::Grid ground; std::string groundErr;   // 땅 높이(칸 방식에서 ground 층이 있을 때만)
+        std::vector<site::Building> engineShapes;   // 엔진이 여는 파일의 건물 윤곽 — 땅 높이가 있을 때만(건물 밑 땅을 바닥 높이로 깎을 때)
     };
     // 동 번호가 아닌 딸린 건물(상가·관리동 등) — 단지의 "N개 동"에서 뺀다
     bool aptSideBlock(const std::string& block) {
@@ -3343,6 +3394,17 @@ namespace {
         CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
     }
     // 지금 지도 탭의 띠를 설정 굵기로 — force 가 아니면 띠가 이미 그 굵기일 때 건너뜀(탭에 올 때)
+    // 지금 탭의 땅 보기 — 패널 "지형 색"(한 가지 · 높이별 · 경사) 고른 도면층만 보이고, 등고선은 체크대로. 없는 도면층은 건너뜀
+    void applyGroundLayers() {
+        const int v = std::clamp(g_ui.settings.groundView, 0, 2);
+        const std::pair<const char*, bool> want[] = {{kGroundPlainLayer, v == 0}, {kGroundBandLayer, v == 1}, {kGroundSlopeLayer, v == 2},
+                                                     {kGroundContourLayer, g_ui.settings.contours}};
+        for (const auto& [nm, on] : want) {
+            uint32_t L = 0;
+            if (CAD_FindLayer(nm, &L) == CAD_OK) CAD_SetLayerVisible(L, on);
+        }
+    }
+
     void applyRingWidth(bool force) {
         if (!activeIsMap()) return;
         const double f = g_ui.settings.ringWidth;
@@ -3482,6 +3544,20 @@ namespace {
         refreshPanel();
         if (!g_mapProgPosted && CAD_Post(&mapProgTick, nullptr) == CAD_OK) g_mapProgPosted = true;
     }
+    // 지금 지도 탭의 땅 높이(그릴 높이 m, 과장 곱함) — 지도를 그린 뒤 고르는 후보지 강조 판을 땅에 깔 때 쓴다
+    struct MapGround {
+        int doc = -1;
+        site::ground::Grid grid;
+        double ox = 0, oy = 0, gx = 1, gMiss = 0, gLon[3] = {0, 0, 0}, gLat[3] = {0, 0, 0};
+        double at(double x, double y) const {   // x,y = 5186 m
+            double z = 0;
+            const double dx = x - ox, dy = y - oy;
+            if (!grid.atLonLat(gLon[0] + gLon[1] * dx + gLon[2] * dy, gLat[0] + gLat[1] * dx + gLat[2] * dy, z)) z = gMiss;
+            return z * gx;
+        }
+    };
+    MapGround g_mapGround;
+
     void placeMap(const std::vector<MapSite>& sites, const std::vector<MapOut>& outs, const MapArea& area, const MapRoads& rd) {
         g_mapProg.on = false;   // 진행바는 여기서 끝(끝에 refreshPanel)
         // 앞 지도 탭은 닫고 새로(실제 건물은 열 때 범위가 정해진다 — 후보지가 바뀌면 범위도 바뀐다)
@@ -3511,6 +3587,56 @@ namespace {
         else { ox = std::round(ox / 100) * 100; oy = std::round(oy / 100) * 100; }
         const auto byA1 = real ? sceneIdsByA1() : std::map<std::string, std::vector<uint32_t>>{};
         auto P = [&](double x, double y, double z) { return CAD_GeVec3{(x - ox) * 1000.0, (y - oy) * 1000.0, z * 1000.0}; };
+        // 땅 높이(칸 방식 ground 층 — site::ground) — G = 그 자리 표고(m, 해발 그대로 × 높이 과장, 꺼져 있으면 0). PG = 땅 위 z.
+        // 표고 그대로 = 웹 엔진 geo 땅과 같은 기준(12/15 m5 와 맞춤 — .lot 를 같이 열어도 높이가 맞고, 땅이 엔진 격자 판(z 0) 위라 빗금이 안 비친다)
+        const site::ground::Grid* grd = rd.ground.empty() ? nullptr : &rd.ground;
+        if (!rd.groundErr.empty()) print("[지도] 땅 높이 — " + rd.groundErr);
+        const double gx = std::clamp(g_ui.settings.groundScale, 1.0, 5.0);   // 높이 과장(패널 "높이 과장")
+        const double g0 = 0;   // 표고 기준(0 = 해발 0)
+        double gMiss = 0, gLon[3] = {0, 0, 0}, gLat[3] = {0, 0, 0};   // 이 범위(수 km)는 5186 → 경위도를 아핀으로(오차 cm)
+        if (grd) {
+            double lo, la, lx, ax, ly, ay;
+            site::ground::to4326(ox, oy, lo, la);
+            site::ground::to4326(ox + 1000, oy, lx, ax);
+            site::ground::to4326(ox, oy + 1000, ly, ay);
+            gLon[0] = lo; gLon[1] = (lx - lo) / 1000; gLon[2] = (ly - lo) / 1000;
+            gLat[0] = la; gLat[1] = (ax - la) / 1000; gLat[2] = (ay - la) / 1000;
+            // 자료 없는 점(바다 밖 등)은 범위에서 가장 낮은 땅으로
+            double bx0 = x0, by0 = y0, bx1 = x1, by1 = y1;
+            if (area.r > 0) { bx0 = std::min(bx0, area.cx - area.r); by0 = std::min(by0, area.cy - area.r); bx1 = std::max(bx1, area.cx + area.r); by1 = std::max(by1, area.cy + area.r); }
+            double lowest = 1e9;
+            for (int j = 0; j <= 60; ++j)
+                for (int i = 0; i <= 60; ++i) {
+                    const double dx = bx0 + (bx1 - bx0) * i / 60 - ox, dy = by0 + (by1 - by0) * j / 60 - oy;
+                    double z = 0;
+                    if (grd->atLonLat(gLon[0] + gLon[1] * dx + gLon[2] * dy, gLat[0] + gLat[1] * dx + gLat[2] * dy, z)) lowest = std::min(lowest, z);
+                }
+            gMiss = lowest < 1e8 ? lowest : 0.0;
+        }
+        g_mapGround = MapGround{};
+        if (grd) {
+            g_mapGround.doc = CAD_GetActiveDocument();
+            g_mapGround.grid = *grd;
+            g_mapGround.ox = ox; g_mapGround.oy = oy; g_mapGround.gx = gx; g_mapGround.gMiss = gMiss;
+            std::copy(gLon, gLon + 3, g_mapGround.gLon);
+            std::copy(gLat, gLat + 3, g_mapGround.gLat);
+        }
+        auto G = [&](double x, double y) -> double {
+            if (!grd) return 0.0;
+            double z = 0;
+            const double dx = x - ox, dy = y - oy;
+            if (!grd->atLonLat(gLon[0] + gLon[1] * dx + gLon[2] * dy, gLat[0] + gLat[1] * dx + gLat[2] * dy, z)) z = gMiss;
+            return (z - g0) * gx;
+        };
+        auto PG = [&](double x, double y, double z) { return P(x, y, z + G(x, y)); };
+        // 원 둘레에서 가장 높은 땅 — 원·띠를 그 높이에(비탈에서 땅에 묻히지 않게)
+        auto ringTop = [&](double cx, double cy, double r) {
+            if (!grd) return 0.0;
+            double t = -1e9;
+            for (int k = 0; k < 96; ++k) t = std::max(t, G(cx + r * std::cos(k * 6.283185307 / 96), cy + r * std::sin(k * 6.283185307 / 96)));
+            return std::max(t, G(cx, cy));
+        };
+        std::map<uint32_t, double> lifted;   // 엔진이 연 건물을 땅 높이로 올린 양(m) — 지붕 높이 읽을 때 뺀다
         const double span = std::max(x1 - x0, y1 - y0);
         const double txt = std::max(40.0, span / 32.0);       // 이름표 높이(m) — 멀리 떨어져도 보이게
         const double pinR = std::max(14.0, span / 220.0), pinH = std::max(120.0, span / 25.0);
@@ -3538,9 +3664,372 @@ namespace {
         };
         auto text = [&](double x, double y, double z, const std::string& s, double h, const site::Rgb3& c, const std::string& letter, bool deco = false) -> uint32_t {
             uint32_t id = 0;
-            if (CAD_CreateText(P(x, y, z), s.c_str(), h * 1000.0, nullptr, &id) == CAD_OK) { finish(id, c, letter, false, deco); return id; }
+            if (CAD_CreateText(PG(x, y, z + (grd ? 3.0 : 0.0)), s.c_str(), h * 1000.0, nullptr, &id) == CAD_OK) { finish(id, c, letter, false, deco); return id; }
             return 0;
         };
+        // 땅 — 범위 전체를 약 20~30 m 격자로. 보기 셋(도면층 하나씩, 고른 것만 보임 — 패널 "지형 색"):
+        //   "땅 높이" 한 가지 색(도면층 색 따름) · "땅 높이 — 높이별 색"(높이 띠마다 메시) · "땅 높이 — 경사"(걷기 힘든 비탈만 칠함)
+        // + "등고선"(켜고 끄기). 모두 잠긴 도면층(누름은 위 건물·핀이). 12/15 사용자 "높이별 색이랑 등고선" · "다른 뷰에서 볼 수 있게"
+        // 범위 건물을 윤곽대로 그릴 것(엔진이 연 건물은 빼고) — 땅을 만들기 전에 고른다(그 건물 밑 땅을 바닥 높이로 깎으려고)
+        const bool wideOn = !rd.wide.empty() && (real || !area.ok);
+        std::map<std::string, std::pair<std::size_t, int>> roleOf;   // A1 → (후보지, 1 고객 · 2 후보지 건물)
+        std::vector<std::pair<const site::Building*, int>> wideKeep;   // 건물 · 후보지(-1 = 원 밖)
+        std::size_t wideSkipped = 0;
+        if (wideOn) {
+            for (std::size_t i = 0; i < sites.size(); ++i) {
+                for (const auto& cu : sites[i].custs) roleOf[cu.a1] = {i, 1};
+                roleOf[sites[i].a1] = {i, 2};
+            }
+            auto siteAt = [&](double x, double y) -> int {
+                for (std::size_t i = 0; i < sites.size(); ++i)
+                    if (std::hypot(x - sites[i].cx, y - sites[i].cy) <= sites[i].radius) return static_cast<int>(i);
+                return -1;
+            };
+            auto npts = [](const site::Building& b) { std::size_t n = 0; for (const auto& r : b.rings) n += r.size(); return n; };
+            std::vector<std::pair<const site::Building*, int>> outside;
+            std::size_t used = 0;
+            for (const auto& b : rd.wide) {
+                if (b.rings.empty() || byA1.count(b.a1)) continue;   // 엔진이 이미 연 건물은 두 번 안 그린다
+                const auto rl = roleOf.find(b.a1);
+                const int at = rl != roleOf.end() ? static_cast<int>(rl->second.first) : siteAt(b.cx, b.cy);
+                if (at >= 0) { wideKeep.push_back({&b, at}); used += npts(b); }
+                else outside.push_back({&b, -1});
+            }
+            std::size_t budget = kMapWidePoints;   // 시험용 LOTCAD_SITE_MAP_POINTS(0 = 한도 없음)
+            if (const char* ev = std::getenv("LOTCAD_SITE_MAP_POINTS")) { const long long v = std::atoll(ev); budget = v > 0 ? static_cast<std::size_t>(v) : SIZE_MAX; }
+            std::sort(outside.begin(), outside.end(), [](const auto& a, const auto& b) { return a.first->footprint > b.first->footprint; });
+            for (const auto& o : outside) {
+                const std::size_t n = npts(*o.first);
+                if (used + n > budget) { ++wideSkipped; continue; }
+                used += n;
+                wideKeep.push_back(o);
+            }
+        }
+        int groundPts = 0, contourLines = 0;
+        double contourStep = 0;
+        // 그린 땅 면(건물 터를 깎은 격자) — 도로는 이 면을 따라간다. 격자 칸 안은 그린 삼각형(a,b,d · a,d,c)과 같게 보간
+        std::vector<double> hzD;
+        double dX0 = 0, dY0 = 0, dStep = 1;
+        int dNx = 0, dNy = 0;
+        auto GD = [&](double x, double y) -> double {
+            if (hzD.empty()) return G(x, y);
+            const double fi = std::clamp((x - dX0) / dStep, 0.0, dNx - 1.000001), fj = std::clamp((y - dY0) / dStep, 0.0, dNy - 1.000001);
+            const int i = std::min(static_cast<int>(fi), dNx - 2), j = std::min(static_cast<int>(fj), dNy - 2);
+            const double u = fi - i, v = fj - j;
+            auto Z = [&](int a, int b) { return hzD[static_cast<std::size_t>(b) * dNx + a]; };
+            const double za = Z(i, j), zb = Z(i + 1, j), zc = Z(i, j + 1), zd = Z(i + 1, j + 1);
+            return u >= v ? za + u * (zb - za) + v * (zd - zb) : za + v * (zc - za) + u * (zd - zc);
+        };
+        std::map<const site::Building*, double> wideBase;   // 윤곽대로 그리는 건물의 바닥(그릴 높이 m)
+        if (grd) {
+            double gx0 = x0 - txt * 3, gy0 = y0 - txt * 3, gx1 = x1 + txt * 3, gy1 = y1 + txt * 3;
+            if (area.r > 0) { gx0 = std::min(gx0, area.cx - area.r); gy0 = std::min(gy0, area.cy - area.r); gx1 = std::max(gx1, area.cx + area.r); gy1 = std::max(gy1, area.cy + area.r); }
+            const double step = std::max(10.0, std::max(gx1 - gx0, gy1 - gy0) / 400.0);   // 약 400×400 점(좁은 지도는 13 m 안팎 — 건물 터를 깎을 만큼)
+            const int nx = static_cast<int>(std::ceil((gx1 - gx0) / step)) + 1, ny = static_cast<int>(std::ceil((gy1 - gy0) / step)) + 1;
+            std::vector<double> hz(static_cast<std::size_t>(nx) * ny);   // 그릴 높이(과장 곱함, 가장 낮은 땅 = 0)
+            for (int j = 0; j < ny; ++j)
+                for (int i = 0; i < nx; ++i) hz[static_cast<std::size_t>(j) * nx + i] = G(gx0 + i * step, gy0 + j * step);
+            auto H = [&](int a, int b) { return hz[static_cast<std::size_t>(std::clamp(b, 0, ny - 1)) * nx + std::clamp(a, 0, nx - 1)]; };
+            auto real0 = [&](double h) { return h / gx + g0; };   // 그릴 높이 → 실제 표고(m)
+            // 건물 바닥 = 윤곽 꼭짓점 자리 땅 중 가장 낮은 곳(비탈에서 뜨지 않게). 그 건물이 걸친 땅 격자는 바닥 높이까지 깎는다 —
+            // 30 m 땅 자료와 20 m 격자는 건물 터(비탈을 깎아 만든 평평한 자리)를 못 담아서, 오르막 쪽이 땅에 묻히고 긴 건물은 통째로 묻혔다
+            // (12/15 사용자 "높이때문에 건물이 묻혀있는건지 확인" — 동탄 A 2 km 6,799동 중 1 m 넘게 묻힘 2,712동 · 통째로 36동 →
+            //  깎은 뒤 169동 · 0동, 벽 밑 틈 2 m 넘게 387동(이웃 건물 바닥 차이를 2 m 안으로 나눈 탓) — 좁은 지도 격자 20 → 13 m).
+            // 깎은 땅은 그리는 면(과 도로)에만 — 높이별 색·경사·등고선은 원래 땅 자료로 잰다
+            hzD = hz;
+            dX0 = gx0; dY0 = gy0; dStep = step; dNx = nx; dNy = ny;
+            using Ring = std::vector<std::pair<double, double>>;
+            // 건물 터 깎기 — 윤곽 안 격자점은 바닥 높이까지, 윤곽이 지나는 칸의 바깥 꼭짓점도 바닥 높이까지(빈 땅이면) ·
+            // 그 점이 다른 건물 밑이면 2 m 까지만(이웃이 뜨지 않게). 모든 건물을 모은 뒤 한 번에(다른 건물 밑인지 알아야 해서)
+            const double padOut = 2.0 * gx;
+            std::deque<std::vector<Ring>> boxStore;
+            std::vector<std::pair<const std::vector<Ring>*, double>> padList;
+            std::vector<uint8_t> occ(hz.size(), 0);   // 어느 건물 윤곽 안인 격자점
+            std::vector<double> bareLo(hz.size(), 1e300), bareHi(hz.size(), -1e300);   // 빈 땅 점에 걸친 건물들 바닥(가장 낮은 · 높은)
+            auto insideOf = [](const std::vector<Ring>& rings, double px, double py) {   // 짝홀 — 구멍 고리는 빠진다
+                bool in = false;
+                for (const auto& r : rings)
+                    for (std::size_t k = 0, m = r.size() - 1; k < r.size(); m = k++)
+                        if ((r[k].second > py) != (r[m].second > py) &&
+                            px < (r[m].first - r[k].first) * (py - r[k].second) / (r[m].second - r[k].second) + r[k].first) in = !in;
+                return in;
+            };
+            auto boxRange = [&](const std::vector<Ring>& rings, int& i0, int& i1, int& j0, int& j1) {
+                double mnx = 1e300, mny = 1e300, mxx = -1e300, mxy = -1e300;
+                for (const auto& r : rings) for (const auto& q : r) { mnx = std::min(mnx, q.first); mny = std::min(mny, q.second); mxx = std::max(mxx, q.first); mxy = std::max(mxy, q.second); }
+                if (mnx > mxx) return false;
+                i0 = std::max(0, static_cast<int>(std::ceil((mnx - gx0) / step))); i1 = std::min(nx - 1, static_cast<int>(std::floor((mxx - gx0) / step)));
+                j0 = std::max(0, static_cast<int>(std::ceil((mny - gy0) / step))); j1 = std::min(ny - 1, static_cast<int>(std::floor((mxy - gy0) / step)));
+                return true;
+            };
+            auto padRings = [&](const std::vector<Ring>& rings, double base) {
+                padList.push_back({&rings, base});
+                int i0 = 0, i1 = -1, j0 = 0, j1 = -1;
+                if (boxRange(rings, i0, i1, j0, j1))
+                    for (int j = j0; j <= j1; ++j)
+                        for (int i = i0; i <= i1; ++i)
+                            if (insideOf(rings, gx0 + i * step, gy0 + j * step)) occ[static_cast<std::size_t>(j) * nx + i] = 1;
+            };
+            auto applyPad = [&](const std::vector<Ring>& rings, double base) {
+                auto inside = [&](double px, double py) { return insideOf(rings, px, py); };
+                auto lowerAt = [&](int i, int j, bool in) {
+                    if (i < 0 || j < 0 || i >= nx || j >= ny) return;
+                    const std::size_t at = static_cast<std::size_t>(j) * nx + i;
+                    if (in) hzD[at] = std::min(hzD[at], base - 0.3);
+                    else if (occ[at]) hzD[at] = std::min(hzD[at], std::max(base - 0.3, hz[at] - padOut));
+                    else { bareLo[at] = std::min(bareLo[at], base); bareHi[at] = std::max(bareHi[at], base); }
+                };
+                for (const auto& r : rings)
+                    for (std::size_t k = 0; k < r.size(); ++k) {
+                        const auto& a = r[k];
+                        const auto& e = r[(k + 1) % r.size()];
+                        const int n = static_cast<int>(std::ceil(std::hypot(e.first - a.first, e.second - a.second) / (step * 0.25))) + 1;   // 가장자리가 지나는 칸
+                        for (int q = 0; q <= n; ++q) {
+                            const int i = static_cast<int>(std::floor((a.first + (e.first - a.first) * q / n - gx0) / step));
+                            const int j = static_cast<int>(std::floor((a.second + (e.second - a.second) * q / n - gy0) / step));
+                            for (int dj = 0; dj < 2; ++dj)
+                                for (int di = 0; di < 2; ++di) lowerAt(i + di, j + dj, inside(gx0 + (i + di) * step, gy0 + (j + dj) * step));
+                        }
+                    }
+                int i0 = 0, i1 = -1, j0 = 0, j1 = -1;
+                if (!boxRange(rings, i0, i1, j0, j1)) return;
+                for (int j = j0; j <= j1; ++j)
+                    for (int i = i0; i <= i1; ++i)
+                        if (inside(gx0 + i * step, gy0 + j * step)) lowerAt(i, j, true);
+            };
+            // 바닥 = 윤곽 꼭짓점 자리 땅(자료 높이 · 그린 면 중 낮은 쪽) 가운데 가장 낮은 곳 — 모든 건물 바닥을 깎기 전 땅으로 먼저 정한다(순서 탓 없이)
+            auto lowestUnder = [&](const std::vector<Ring>& rings) {
+                double z = 1e300;
+                for (const auto& r : rings) for (const auto& q : r) z = std::min({z, G(q.first, q.second), GD(q.first, q.second)});
+                return z;
+            };
+            // 윤곽대로 그릴 건물도 같은 규칙 — 바닥은 아무 터도 깎기 전 땅으로 먼저(순서 탓이 없게)
+            for (const auto& [b, at] : wideKeep) wideBase[b] = lowestUnder(b->rings);
+            // 땅 객체를 만들기 전에(그때는 장면에 엔진 건물만 있다). 같은 양끼리 한 번에 옮김
+            if (real) {
+                std::map<uint32_t, const site::Building*> shapeOf;   // 장면 id → 윤곽(엔진 파일을 플러그인이 따로 읽은 것 · A1 로 잇는다)
+                {
+                    std::map<std::string, const site::Building*> byA;
+                    for (const auto& b : rd.engineShapes) if (!b.rings.empty()) byA.emplace(b.a1, &b);
+                    for (const auto& [a1, ids] : byA1)
+                        if (const auto f = byA.find(a1); f != byA.end()) for (uint32_t id2 : ids) shapeOf[id2] = f->second;
+                }
+                struct Eng { uint32_t id; CAD_GeVec3 lo, hi; };
+                std::vector<Eng> eng;
+                for (uint32_t id2 : allObjectIds()) {
+                    CAD_GeVec3 lo{}, hi{};
+                    if (CAD_GetBoundsWorld(id2, &lo, &hi) != CAD_OK) continue;
+                    eng.push_back({id2, lo, hi});
+                }
+                std::map<long long, std::vector<uint32_t>> byDz;   // 10 cm 단위
+                for (const auto& en : eng) {
+                    const uint32_t id2 = en.id;
+                    const CAD_GeVec3 lo = en.lo, hi = en.hi;
+                    const double ax = lo.x / 1000 + ox, ay = lo.y / 1000 + oy, bx = hi.x / 1000 + ox, by = hi.y / 1000 + oy;
+                    const auto sf = shapeOf.find(id2);
+                    const std::vector<Ring> box{{{ax, ay}, {bx, ay}, {bx, by}, {ax, by}}};
+                    const std::vector<Ring>& rings = sf != shapeOf.end() ? sf->second->rings : box;   // 윤곽을 못 찾으면 상자
+                    const long long k = std::llround(lowestUnder(rings) * 10);
+                    if (sf != shapeOf.end()) padRings(sf->second->rings, lo.z / 1000 + k / 10.0);
+                    else { boxStore.push_back(box); padRings(boxStore.back(), lo.z / 1000 + k / 10.0); }
+                    if (k != 0) byDz[k].push_back(id2);
+                }
+                for (const auto& [k, ids] : byDz) {
+                    if (CAD_EntityMove(ids.data(), static_cast<uint32_t>(ids.size()), CAD_GeVec3{0, 0, k * 100.0}) != CAD_OK) continue;
+                    for (uint32_t id2 : ids) lifted[id2] = k / 10.0;
+                }
+            }
+            for (const auto& [b, at] : wideKeep) padRings(b->rings, wideBase[b]);
+            for (const auto& [rings, base] : padList) applyPad(*rings, base);
+            // 빈 땅 점 — 걸친 건물 중 낮은 바닥까지 깎되, 높은 건물 바닥보다 2 m 넘게는 안 내린다(높은 쪽 벽 밑이 뜨지 않게 · 낮은 쪽은 조금 묻힘)
+            for (std::size_t at = 0; at < hzD.size(); ++at)
+                if (bareLo[at] < 1e299) hzD[at] = std::min(hzD[at], std::max(bareLo[at], bareHi[at] - padOut) - 0.3);
+            auto HD = [&](int a, int b) { return hzD[static_cast<std::size_t>(std::clamp(b, 0, ny - 1)) * nx + std::clamp(a, 0, nx - 1)]; };
+            std::vector<CAD_GeVec3> allPts, allNrm;
+            allPts.reserve(hz.size());
+            allNrm.reserve(hz.size());
+            for (int j = 0; j < ny; ++j)
+                for (int i = 0; i < nx; ++i) {
+                    allPts.push_back(P(gx0 + i * step, gy0 + j * step, HD(i, j)));
+                    const double ddx = (HD(i + 1, j) - HD(i - 1, j)) / (2 * step), ddy = (HD(i, j + 1) - HD(i, j - 1)) / (2 * step), L = std::sqrt(ddx * ddx + ddy * ddy + 1);
+                    allNrm.push_back({-ddx / L, -ddy / L, 1 / L});
+                }
+            groundPts = static_cast<int>(allPts.size());
+            auto layerOf = [&](const char* name, const CAD_Color* firstColor) -> uint32_t {
+                uint32_t L = 0;
+                bool made = false;
+                if (CAD_FindLayer(name, &L) != CAD_OK) made = CAD_CreateLayer(name, &L) == CAD_OK;
+                if (CAD_FindLayer(name, &L) != CAD_OK) return 0;
+                CAD_SetLayerLocked(L, false);
+                if (made && firstColor) CAD_SetLayerColor(L, *firstColor);
+                return L;
+            };
+            auto tagGround = [&](uint32_t id, const char* kind) {
+                mj::Value t = mj::Value::object();
+                t.set("letter", mj::Value::of(""));
+                t.set("ground", mj::Value::of(kind));
+                CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
+                ++count;
+            };
+            // 사각 칸(i,j)마다 두 삼각형 — keep(i,j) 가 고른 칸만 쓰는 점을 새로 번호 매겨 메시 하나로(byLayer = 도면층 색 따름)
+            auto cellsMesh = [&](uint32_t L, const std::function<bool(int, int)>& keep, const CAD_Color* col, const char* kind) {
+                std::vector<int32_t> remap(allPts.size(), -1);
+                std::vector<CAD_GeVec3> pts, nrm;
+                std::vector<uint32_t> idx;
+                auto use = [&](uint32_t v) {
+                    if (remap[v] < 0) { remap[v] = static_cast<int32_t>(pts.size()); pts.push_back(allPts[v]); nrm.push_back(allNrm[v]); }
+                    return static_cast<uint32_t>(remap[v]);
+                };
+                for (int j = 0; j + 1 < ny; ++j)
+                    for (int i = 0; i + 1 < nx; ++i) {
+                        if (!keep(i, j)) continue;
+                        const uint32_t a = static_cast<uint32_t>(j * nx + i), b = a + 1, c = a + static_cast<uint32_t>(nx), d = c + 1;
+                        for (uint32_t q : {a, b, d, a, d, c}) idx.push_back(use(q));
+                    }
+                if (idx.empty()) return;
+                uint32_t id = 0;
+                if (CAD_CreateMesh(pts.data(), static_cast<uint32_t>(pts.size()), idx.data(), static_cast<uint32_t>(idx.size()), nrm.data(), nullptr, &id) != CAD_OK) return;
+                if (L) CAD_SetObjectLayer(id, L);
+                if (col) CAD_SetColor(id, *col);
+                else if (L) CAD_SetObjectColorByLayer(id, true);
+                tagGround(id, kind);
+            };
+            // 1) 한 가지 색 — 땅 색 = 도면층 색(도면층 창에서 "땅 높이" 색을 바꾸면 따라 바뀜, 12/15 "지형도 색상을 다른 걸로"). 처음 만들 때만 기본 색
+            const CAD_Color base{0.17, 0.19, 0.17};
+            const uint32_t plainL = layerOf(kGroundPlainLayer, &base);
+            cellsMesh(plainL, [](int, int) { return true; }, nullptr, "plain");
+            // 2) 높이별 색 — 실제 표고를 보기 좋은 간격(5·10·20·25·50·100 m)으로 6~9 띠, 낮은 초록 → 노랑 → 갈색 → 밝은 회갈색
+            double lo = 1e9, hi = -1e9;
+            for (double h : hz) { lo = std::min(lo, real0(h)); hi = std::max(hi, real0(h)); }
+            auto nice = [](double raw) { for (double c : {5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0}) if (raw <= c) return c; return 500.0; };
+            const double band = nice(std::max(1.0, (hi - lo) / 7.0));
+            const int b0 = static_cast<int>(std::floor(lo / band)), b1 = static_cast<int>(std::floor(hi / band));
+            const uint32_t bandL = layerOf(kGroundBandLayer, nullptr);
+            static const double kPal[5][3] = {{0.16, 0.33, 0.20}, {0.36, 0.45, 0.22}, {0.55, 0.50, 0.26}, {0.52, 0.38, 0.24}, {0.62, 0.58, 0.54}};
+            for (int b = b0; b <= b1; ++b) {
+                const double t = b1 > b0 ? static_cast<double>(b - b0) / (b1 - b0) : 0.0, f = t * 4;
+                const int k = std::min(3, static_cast<int>(f));
+                const double u = f - k;
+                const CAD_Color c{kPal[k][0] + (kPal[k + 1][0] - kPal[k][0]) * u, kPal[k][1] + (kPal[k + 1][1] - kPal[k][1]) * u, kPal[k][2] + (kPal[k + 1][2] - kPal[k][2]) * u};
+                cellsMesh(bandL, [&](int i, int j) {
+                    const double m = real0((H(i, j) + H(i + 1, j) + H(i, j + 1) + H(i + 1, j + 1)) / 4);
+                    return static_cast<int>(std::floor(m / band)) == b;
+                }, &c, "band");
+            }
+            // 3) 경사 — 칸의 실제 기울기(과장 빼고): 5 % 아래 어둡게(한 가지 색과 같은 톤) · 5~10 % 노랑 · 10~15 % 주황 · 15 % 넘음 빨강.
+            // 걸어서 오기 힘든 곳이 바로 보이게(12/15 사용자 "교통과 언덕 이런 것도 영향")
+            // 칸 하나(20 m)로 재면 평지 도심의 자잘한 들쭉날쭉(건물 지운 자리 등)이 빨갛게 잡혀서, 앞뒤 k 칸씩 약 80~100 m 에 걸쳐 잰다
+            const int sk = std::max(1, static_cast<int>(std::lround((80.0 / step - 1) / 2)));
+            const double sBase = (2 * sk + 1) * step;
+            auto slopeOf = [&](int i, int j) {
+                const double dx = ((H(i + 1 + sk, j) + H(i + 1 + sk, j + 1)) - (H(i - sk, j) + H(i - sk, j + 1))) / (2 * sBase) / gx;
+                const double dy = ((H(i, j + 1 + sk) + H(i + 1, j + 1 + sk)) - (H(i, j - sk) + H(i + 1, j - sk))) / (2 * sBase) / gx;
+                return std::hypot(dx, dy) * 100.0;   // %
+            };
+            const uint32_t slopeL = layerOf(kGroundSlopeLayer, nullptr);
+            static const double kCut[5] = {-1, 5, 10, 15, 1e9};
+            static const CAD_Color kSlopeCol[4] = {{0.17, 0.19, 0.17}, {0.62, 0.56, 0.20}, {0.78, 0.45, 0.16}, {0.78, 0.20, 0.16}};
+            for (int c = 0; c < 4; ++c)
+                cellsMesh(slopeL, [&](int i, int j) { const double sl = slopeOf(i, j); return sl > kCut[c] && sl <= kCut[c + 1]; }, &kSlopeCol[c], "slope");
+            // 4) 등고선 — 실제 표고 간격(5·10·20·25·50·100 m, 범위를 12 줄쯤으로), 다섯 번째마다 굵게·밝게 + 높이 숫자. 땅 위 0.6 m
+            contourStep = nice(std::max(1.0, (hi - lo) / 12.0));
+            const uint32_t conL = layerOf(kGroundContourLayer, nullptr);
+            std::vector<std::array<double, 2>> labelsAt;   // 숫자 자리(겹치지 않게)
+            for (double lv = std::ceil(lo / contourStep) * contourStep; lv <= hi; lv += contourStep) {
+                const double zl = (lv - g0) * gx;   // 그릴 높이
+                // 마칭 스퀘어 — 칸 변 위 교차점(변 번호로 이어 붙인다)
+                using Key = std::pair<long long, int>;   // (점 번호, 0 가로 변 · 1 세로 변)
+                std::map<Key, std::vector<Key>> adj;
+                auto edgeKey = [&](int i, int j, int dir) { return Key{static_cast<long long>(j) * nx + i, dir}; };
+                auto cross = [&](double a, double b) { return (a < zl) != (b < zl); };
+                for (int j = 0; j + 1 < ny; ++j)
+                    for (int i = 0; i + 1 < nx; ++i) {
+                        std::vector<Key> ks;
+                        if (cross(H(i, j), H(i + 1, j))) ks.push_back(edgeKey(i, j, 0));           // 아래 변
+                        if (cross(H(i + 1, j), H(i + 1, j + 1))) ks.push_back(edgeKey(i + 1, j, 1));   // 오른 변
+                        if (cross(H(i, j + 1), H(i + 1, j + 1))) ks.push_back(edgeKey(i, j + 1, 0));   // 위 변
+                        if (cross(H(i, j), H(i, j + 1))) ks.push_back(edgeKey(i, j, 1));           // 왼 변
+                        if (ks.size() == 2) { adj[ks[0]].push_back(ks[1]); adj[ks[1]].push_back(ks[0]); }
+                        else if (ks.size() == 4) {   // 안장 — 가운데 값으로 짝
+                            const bool hiC = (H(i, j) + H(i + 1, j) + H(i, j + 1) + H(i + 1, j + 1)) / 4 >= zl;
+                            const bool hiA = H(i, j) >= zl;
+                            if (hiC == hiA) { adj[ks[0]].push_back(ks[1]); adj[ks[1]].push_back(ks[0]); adj[ks[2]].push_back(ks[3]); adj[ks[3]].push_back(ks[2]); }
+                            else { adj[ks[0]].push_back(ks[3]); adj[ks[3]].push_back(ks[0]); adj[ks[1]].push_back(ks[2]); adj[ks[2]].push_back(ks[1]); }
+                        }
+                    }
+                auto ptOf = [&](const Key& k) {
+                    const int i = static_cast<int>(k.first % nx), j = static_cast<int>(k.first / nx);
+                    const int i2 = k.second == 0 ? i + 1 : i, j2 = k.second == 0 ? j : j + 1;
+                    const double a = H(i, j), b = H(i2, j2), t = std::fabs(b - a) < 1e-9 ? 0.5 : (zl - a) / (b - a);
+                    return std::array<double, 2>{gx0 + (i + (i2 - i) * t) * step, gy0 + (j + (j2 - j) * t) * step};
+                };
+                const bool major = std::fmod(std::fabs(lv), contourStep * 5) < 1e-6;
+                const CAD_Color col = major ? CAD_Color{0.86, 0.78, 0.58} : CAD_Color{0.55, 0.50, 0.40};
+                std::set<Key> done;
+                for (const auto& [k0, nb] : adj) {
+                    if (done.count(k0)) continue;
+                    // 사슬 끝(이웃 1개)부터 — 고리면 아무 데서나
+                    Key start = k0;
+                    {
+                        std::set<Key> seen{k0};
+                        Key prev = k0, cur = k0;
+                        while (true) {
+                            const auto& n = adj[cur];
+                            if (n.size() < 2) { start = cur; break; }
+                            const Key nxt = n[0] == prev ? n[1] : n[0];
+                            if (seen.count(nxt)) break;
+                            seen.insert(nxt);
+                            prev = cur;
+                            cur = nxt;
+                        }
+                    }
+                    std::vector<std::array<double, 2>> chain;
+                    Key prev{-1, -1}, cur = start;
+                    while (!done.count(cur)) {
+                        done.insert(cur);
+                        chain.push_back(ptOf(cur));
+                        const auto& n = adj[cur];
+                        Key nxt{-1, -1};
+                        for (const auto& q : n) if (!(q == prev) && !done.count(q)) { nxt = q; break; }
+                        if (nxt.first < 0) {   // 고리면 처음으로 닫기
+                            for (const auto& q : n) if (q == start && chain.size() > 2) chain.push_back(chain.front());
+                            break;
+                        }
+                        prev = cur;
+                        cur = nxt;
+                    }
+                    if (chain.size() < 3) continue;
+                    std::vector<CAD_GeVec3> pl;
+                    pl.reserve(chain.size());
+                    for (const auto& q : chain) pl.push_back(P(q[0], q[1], zl + 0.6));
+                    uint32_t id = 0;
+                    if (CAD_CreatePolyline(pl.data(), static_cast<uint32_t>(pl.size()), false, nullptr, &id) != CAD_OK) continue;
+                    if (conL) CAD_SetObjectLayer(id, conL);
+                    CAD_SetColor(id, col);
+                    if (major) CAD_SetObjectProperty(id, "lineweight", "50");
+                    tagGround(id, "contour");
+                    ++contourLines;
+                    // 굵은 선에 높이 숫자 — 사슬 가운데, 다른 숫자와 지도 폭/15 넘게 떨어진 곳만(최대 40개)
+                    if (major && chain.size() > 12 && labelsAt.size() < 40) {
+                        const auto& mid = chain[chain.size() / 2];
+                        bool near = false;
+                        for (const auto& q : labelsAt) if (std::hypot(q[0] - mid[0], q[1] - mid[1]) < std::max(gx1 - gx0, gy1 - gy0) / 15) near = true;
+                        if (!near) {
+                            uint32_t tid = 0;
+                            char lab[32];
+                            std::snprintf(lab, sizeof lab, "%.0f m", lv);
+                            if (CAD_CreateText(P(mid[0], mid[1], zl + 1.5), lab, std::max(6.0, txt * 0.22) * 1000.0, nullptr, &tid) == CAD_OK) {
+                                if (conL) CAD_SetObjectLayer(tid, conL);
+                                CAD_SetColor(tid, CAD_Color{0.90, 0.84, 0.66});
+                                tagGround(tid, "contour");
+                                labelsAt.push_back(mid);
+                            }
+                        }
+                    }
+                }
+            }
+            applyGroundLayers();   // 고른 보기만 보이게
+        }
         // 엔진이 연 실제 건물에 색·딱지만(도면층 = 용도 그대로) — 누르면 ⑤ 가 그 후보지
         int tinted = 0;
         auto mark = [&](const std::string& a1, const site::Rgb3& c, const std::string& letter, double* topM) {
@@ -3553,7 +4042,10 @@ namespace {
                 CAD_SetColor(id, CAD_Color{c.r, c.g, c.b});
                 CAD_SetPluginTag(id, kOwner, "map", mj::dump(t).c_str());
                 CAD_GeVec3 lo{}, hi{};
-                if (topM && CAD_GetBoundsWorld(id, &lo, &hi) == CAD_OK) *topM = std::max(*topM, hi.z / 1000.0);
+                if (topM && CAD_GetBoundsWorld(id, &lo, &hi) == CAD_OK) {
+                    const auto lf = lifted.find(id);   // 땅으로 올린 양은 빼고 건물 높이만(이름표는 그 자리 땅 위에 얹는다)
+                    *topM = std::max(*topM, hi.z / 1000.0 - (lf != lifted.end() ? lf->second : 0.0));
+                }
                 ++tinted;
             }
             return true;
@@ -3568,8 +4060,9 @@ namespace {
             for (const auto& b : bs) {
                 const uint32_t base = static_cast<uint32_t>(pts.size());
                 const double xs[4] = {b.x - b.half, b.x + b.half, b.x + b.half, b.x - b.half}, ys[4] = {b.y - b.half, b.y - b.half, b.y + b.half, b.y + b.half};
+                const double gb = G(b.x, b.y);
                 for (int z = 0; z < 2; ++z)
-                    for (int q = 0; q < 4; ++q) pts.push_back(P(xs[q], ys[q], z ? b.h : 0.0));
+                    for (int q = 0; q < 4; ++q) pts.push_back(P(xs[q], ys[q], z ? gb + b.h : G(xs[q], ys[q]) - (grd ? 1.0 : 0.0)));
                 for (uint32_t q : k) idx.push_back(base + q);
             }
             uint32_t id = 0;
@@ -3591,14 +4084,18 @@ namespace {
             };
             std::vector<uint32_t> tri;
             for (const auto* b : bs) {
-                const double h = mapBuildingHeight(*b);
+                // 땅 높이가 있으면 바닥 = 윤곽 밑 가장 낮은 땅(그 밑 땅은 이 높이까지 깎아 그렸다), 벽 밑은 그린 땅까지(조금 묻음), 지붕은 바닥 + 높이로 평평하게
+                const auto wb = wideBase.find(b);
+                const double base = grd ? (wb != wideBase.end() ? wb->second : G(b->cx, b->cy)) : 0.0;
+                const double h = base + mapBuildingHeight(*b);
+                auto foot = [&](double x, double y) { return std::min(base, GD(x, y)) - 0.5; };
                 for (const auto& ring : b->rings)
                     for (std::size_t k = 0; k < ring.size(); ++k) {
                         const auto& a = ring[k];
                         const auto& e = ring[(k + 1) % ring.size()];
                         const uint32_t b0 = static_cast<uint32_t>(pts.size());
-                        pts.push_back(P(a.first, a.second, 0));
-                        pts.push_back(P(e.first, e.second, 0));
+                        pts.push_back(P(a.first, a.second, grd ? foot(a.first, a.second) : 0));
+                        pts.push_back(P(e.first, e.second, grd ? foot(e.first, e.second) : 0));
                         pts.push_back(P(e.first, e.second, h));
                         pts.push_back(P(a.first, a.second, h));
                         for (uint32_t q : {0u, 1u, 2u, 0u, 2u, 3u}) idx.push_back(b0 + q);
@@ -3654,12 +4151,20 @@ namespace {
                         roadKm += L / 1000.0;
                         const double ux = (bx - ax) / L, uy = (by - ay) / L, nx = -uy * hw, ny = ux * hw;
                         ax -= ux * hw; ay -= uy * hw; bx += ux * hw; by += uy * hw;   // 꺾인 곳 틈을 메우게 양 끝을 반 폭 늘림
-                        const uint32_t b0 = static_cast<uint32_t>(pts.size());
-                        pts.push_back(P(ax + nx, ay + ny, z));
-                        pts.push_back(P(ax - nx, ay - ny, z));
-                        pts.push_back(P(bx - nx, by - ny, z));
-                        pts.push_back(P(bx + nx, by + ny, z));
-                        for (uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) idx.push_back(b0 + k);
+                        // 땅 높이가 있으면 10 m 마다 끊어 그린 땅(건물 터 깎은 면)을 따라가게(땅 메시와 꺾이는 자리가 달라 1 m 띄움)
+                        const int pieces = grd ? std::max(1, static_cast<int>(std::ceil((L + 2 * hw) / 10.0))) : 1;
+                        const double lift = grd ? 1.0 : 0.0;
+                        for (int s = 0; s < pieces; ++s) {
+                            const double t0 = static_cast<double>(s) / pieces, t1 = static_cast<double>(s + 1) / pieces;
+                            const double sx = ax + (bx - ax) * t0, sy = ay + (by - ay) * t0, ex = ax + (bx - ax) * t1, ey = ay + (by - ay) * t1;
+                            const double zs = z + lift + GD(sx, sy), ze = z + lift + GD(ex, ey);
+                            const uint32_t b0 = static_cast<uint32_t>(pts.size());
+                            pts.push_back(P(sx + nx, sy + ny, zs));
+                            pts.push_back(P(sx - nx, sy - ny, zs));
+                            pts.push_back(P(ex - nx, ey - ny, ze));
+                            pts.push_back(P(ex + nx, ey + ny, ze));
+                            for (uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) idx.push_back(b0 + k);
+                        }
                         if (pts.size() > 60000) flush();
                     }
                 }
@@ -3693,8 +4198,9 @@ namespace {
                 const double w = rh * 0.9 * static_cast<double>(nm.size()) / 3.0;   // 대충 한 글자 = 3바이트 ≈ 높이 0.9
                 const double sx = n.mx - std::cos(ang) * w / 2 + std::sin(ang) * rh / 2, sy = n.my - std::sin(ang) * w / 2 - std::cos(ang) * rh / 2;
                 uint32_t id = 0;
-                if (CAD_CreateText(P(sx, sy, 0.6), nm.c_str(), rh * 1000.0, nullptr, &id) != CAD_OK) continue;
-                if (std::fabs(ang) > 1e-3) CAD_EntityRotate(&id, 1, P(sx, sy, 0.6), CAD_GeVec3{0, 0, 1}, ang);
+                const double nz = 0.6 + (grd ? 1.5 : 0.0);
+                if (CAD_CreateText(PG(sx, sy, nz), nm.c_str(), rh * 1000.0, nullptr, &id) != CAD_OK) continue;
+                if (std::fabs(ang) > 1e-3) CAD_EntityRotate(&id, 1, PG(sx, sy, nz), CAD_GeVec3{0, 0, 1}, ang);
                 CAD_SetColor(id, CAD_Color{0.92, 0.90, 0.80});
                 if (nameLayer) CAD_SetObjectLayer(id, nameLayer);   // 잠긴 도면층 — 이름 글이 핀 누름을 가로채지 않게(투명도로 옅어지지도 않음)
                 else if (roadLayer) CAD_SetObjectLayer(id, roadLayer);
@@ -3708,40 +4214,10 @@ namespace {
         // 넓은 지도 — 범위 전체 건물을 윤곽대로(엔진과 같은 높이·용도 색). 후보지 원 안은 모두, 원 밖은 꼭짓점 한도까지 큰 건물부터.
         // 고객 건물 = 그 후보지 색, 후보지 건물 = 순위 색, 원 안 건물은 그 후보지 글자 딱지(누르면 ⑤ 가 그 후보지)
         std::map<std::string, double> wideTop;
-        std::size_t wideSkipped = 0;
-        if (!rd.wide.empty() && (real || !area.ok)) {
-            std::map<std::string, std::pair<std::size_t, int>> roleOf;   // A1 → (후보지, 1 고객 · 2 후보지 건물)
-            for (std::size_t i = 0; i < sites.size(); ++i) {
-                for (const auto& cu : sites[i].custs) roleOf[cu.a1] = {i, 1};
-                roleOf[sites[i].a1] = {i, 2};
-            }
-            auto siteAt = [&](double x, double y) -> int {
-                for (std::size_t i = 0; i < sites.size(); ++i)
-                    if (std::hypot(x - sites[i].cx, y - sites[i].cy) <= sites[i].radius) return static_cast<int>(i);
-                return -1;
-            };
-            auto npts = [](const site::Building& b) { std::size_t n = 0; for (const auto& r : b.rings) n += r.size(); return n; };
-            std::vector<std::pair<const site::Building*, int>> keep, outside;   // 건물 · 후보지(-1 = 원 밖)
-            std::size_t used = 0;
-            for (const auto& b : rd.wide) {
-                if (b.rings.empty() || byA1.count(b.a1)) continue;   // 엔진이 이미 연 건물은 두 번 안 그린다
-                const auto rl = roleOf.find(b.a1);
-                const int at = rl != roleOf.end() ? static_cast<int>(rl->second.first) : siteAt(b.cx, b.cy);
-                if (at >= 0) { keep.push_back({&b, at}); used += npts(b); }
-                else outside.push_back({&b, -1});
-            }
-            std::size_t budget = kMapWidePoints;   // 시험용 LOTCAD_SITE_MAP_POINTS(0 = 한도 없음)
-            if (const char* ev = std::getenv("LOTCAD_SITE_MAP_POINTS")) { const long long v = std::atoll(ev); budget = v > 0 ? static_cast<std::size_t>(v) : SIZE_MAX; }
-            std::sort(outside.begin(), outside.end(), [](const auto& a, const auto& b) { return a.first->footprint > b.first->footprint; });
-            for (const auto& o : outside) {
-                const std::size_t n = npts(*o.first);
-                if (used + n > budget) { ++wideSkipped; continue; }
-                used += n;
-                keep.push_back(o);
-            }
+        if (wideOn) {
             std::map<std::pair<std::string, std::string>, std::vector<const site::Building*>> groups;   // (글자, 색 열쇠)
             std::map<std::string, site::Rgb3> colOf;
-            for (const auto& [b, at] : keep) {
+            for (const auto& [b, at] : wideKeep) {
                 const std::string letter = at >= 0 ? sites[static_cast<std::size_t>(at)].letter : std::string();
                 std::string key = "u:" + b->usage;
                 const auto rl = roleOf.find(b->a1);
@@ -3826,7 +4302,8 @@ namespace {
             // 반경 15 % 넘지 않게 × 설정 '원 굵기')를 원보다 조금 아래(강조 면보다 위)에. 잠긴 꾸밈 도면층 — 누름은 원·아래 건물이 받는다
             // (12/15 "동그라미 경계 두께" · "선도 조절할 수 있게"). 기본 폭은 원 딱지 bw(mm)에 — 굵기를 바꿀 때 다시 만든다(applyRingWidth)
             const double bw = std::min(std::max({m.radius * 0.05, span / 250.0, 5.0}), m.radius * 0.15) * 1000.0;
-            if (CAD_CreateCircle(P(m.cx, m.cy, 1.0), m.radius * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) {
+            const double rz = ringTop(m.cx, m.cy, m.radius) + (grd ? 2.0 : 0.0);   // 땅 높이가 있으면 둘레 가장 높은 땅 위
+            if (CAD_CreateCircle(P(m.cx, m.cy, rz + 1.0), m.radius * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) {
                 finish(id, col, m.letter);
                 mj::Value t = mj::Value::object();
                 t.set("letter", mj::Value::of(m.letter));
@@ -3836,7 +4313,7 @@ namespace {
                 frame.push_back(id);
             }
             if (const double f = g_ui.settings.ringWidth; f > 0) {
-                const CAD_GeVec3 c = P(m.cx, m.cy, 0.8);
+                const CAD_GeVec3 c = P(m.cx, m.cy, rz + 0.8);
                 if ((id = makeRingBand(c.x, c.y, c.z, m.radius * 1000.0, bw * f, CAD_Color{col.r, col.g, col.b}))) {
                     finish(id, col, m.letter, false, true);
                     tagRingBand(id, m.letter, f);
@@ -3845,10 +4322,10 @@ namespace {
             // 핀 = 땅에서 올라가는 가는 바늘(선, 누름 대상 아님) + 높이 뜬 머리(구, 누르면 그 후보지). 굵은 원기둥은 반투명이어도
             // 후보지 건물을 덮어 전체 지도에서 건물이 안 보였다(12/14 "핀 투명했음" · 12/15 "전체지도로도 보게 하고 싶은데 핀때문에 건물이 안보여서요")
             {
-                CAD_GeVec3 needle[2] = {P(m.cx, m.cy, 0), P(m.cx, m.cy, pinH)};
+                CAD_GeVec3 needle[2] = {PG(m.cx, m.cy, 0), PG(m.cx, m.cy, pinH)};
                 if (CAD_CreatePolyline(needle, 2, false, nullptr, &id) == CAD_OK) { finish(id, col, m.letter, false, true); frame.push_back(id); }
             }
-            if (CAD_CreateSphere(P(m.cx, m.cy, pinH), pinR * 1.6 * 1000.0, nullptr, &id) == CAD_OK) {
+            if (CAD_CreateSphere(PG(m.cx, m.cy, pinH), pinR * 1.6 * 1000.0, nullptr, &id) == CAD_OK) {
                 finish(id, col, m.letter);
                 CAD_SetObjectOpacity(id, 0.8);
                 kindTag(id, "pin");
@@ -3904,10 +4381,16 @@ namespace {
             const auto& a = sites[0];
             const auto& b = sites[i];
             const double d = std::hypot(b.cx - a.cx, b.cy - a.cy);
-            CAD_GeVec3 seg[2] = {P(a.cx, a.cy, 2), P(b.cx, b.cy, 2)};
+            // 땅 높이가 있으면 50 m 마다 땅을 따라(언덕에 묻히지 않게)
+            const int nseg = grd ? std::clamp(static_cast<int>(d / 50.0), 1, 400) : 1;
+            std::vector<CAD_GeVec3> seg;
+            for (int k = 0; k <= nseg; ++k) {
+                const double t = static_cast<double>(k) / nseg;
+                seg.push_back(PG(a.cx + (b.cx - a.cx) * t, a.cy + (b.cy - a.cy) * t, grd ? 4.0 : 2.0));
+            }
             uint32_t id = 0;
             // 선은 1위 핀 밑동에서 시작한다 — 누를 수 있으면 1위 핀 아래를 누를 때 다른 후보지로 가 버린다(잠긴 도면층)
-            if (CAD_CreatePolyline(seg, 2, false, nullptr, &id) == CAD_OK) finish(id, {0.45, 0.45, 0.50}, b.letter, false, true);
+            if (CAD_CreatePolyline(seg.data(), static_cast<uint32_t>(seg.size()), false, nullptr, &id) == CAD_OK) finish(id, {0.45, 0.45, 0.50}, b.letter, false, true);
             text((a.cx + b.cx) / 2, (a.cy + b.cy) / 2, 3, a.letter + "–" + b.letter + " " + kmText(d), txt * 0.55, {0.80, 0.80, 0.86}, b.letter, true);
         }
         // 대기업 사업장(bigsites.h — 삼성 화성·기흥·평택, SK하이닉스 이천·용인 …) — 지도 안이면 그 자리에 원 + 이름,
@@ -3922,16 +4405,17 @@ namespace {
                 const std::string tail = dist + (bs->approx ? " · 자리 대략" : "");
                 uint32_t id = 0;
                 if (dc + bs->r * 0.3 <= edge) {
-                    if (CAD_CreateCircle(P(bs->x, bs->y, 1.5), bs->r * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) finish(id, corpCol, "", false, true);
+                    if (CAD_CreateCircle(P(bs->x, bs->y, 1.5 + ringTop(bs->x, bs->y, bs->r)), bs->r * 1000.0, CAD_GeVec3{0, 0, 1}, nullptr, &id) == CAD_OK) finish(id, corpCol, "", false, true);
                     text(bs->x - bs->r * 0.7, bs->y + bs->r + txt * 1.3, 0, std::string(bs->name) + note, txt * 1.0, corpCol, "", true);
                     text(bs->x - bs->r * 0.7, bs->y + bs->r + txt * 0.3, 0, tail, txt * 0.65, corpCol, "", true);
                     continue;
                 }
                 const double ux = (bs->x - area.cx) / dc, uy = (bs->y - area.cy) / dc;
                 const double ex = area.cx + ux * edge, ey = area.cy + uy * edge, a = txt * 1.6;
-                CAD_GeVec3 shaft[2] = {P(ex - ux * a * 2, ey - uy * a * 2, 1.5), P(ex, ey, 1.5)};
-                CAD_GeVec3 head[3] = {P(ex - ux * a - uy * a * 0.5, ey - uy * a + ux * a * 0.5, 1.5), P(ex, ey, 1.5),
-                                      P(ex - ux * a + uy * a * 0.5, ey - uy * a - ux * a * 0.5, 1.5)};
+                const double az = 1.5 + G(ex, ey) + (grd ? 3.0 : 0.0);
+                CAD_GeVec3 shaft[2] = {P(ex - ux * a * 2, ey - uy * a * 2, az), P(ex, ey, az)};
+                CAD_GeVec3 head[3] = {P(ex - ux * a - uy * a * 0.5, ey - uy * a + ux * a * 0.5, az), P(ex, ey, az),
+                                      P(ex - ux * a + uy * a * 0.5, ey - uy * a - ux * a * 0.5, az)};
                 if (CAD_CreatePolyline(shaft, 2, false, nullptr, &id) == CAD_OK) finish(id, corpCol, "", false, true);
                 if (CAD_CreatePolyline(head, 3, false, nullptr, &id) == CAD_OK) finish(id, corpCol, "", false, true);
                 // 글은 화살 끝 바깥 — 왼쪽으로 가는 화살이면 글 폭만큼 왼쪽에서 시작(글은 왼쪽 맞춤)
@@ -3957,7 +4441,8 @@ namespace {
         {
             const double bar = span > 8000 ? 5000 : span > 3000 ? 1000 : 500;
             const double bx = x0, by = y0 - txt * 2.5;
-            CAD_GeVec3 seg[4] = {P(bx, by + txt * 0.4, 0), P(bx, by, 0), P(bx + bar, by, 0), P(bx + bar, by + txt * 0.4, 0)};
+            const double bz = grd ? std::max(G(bx, by), G(bx + bar, by)) + 3.0 : 0.0;
+            CAD_GeVec3 seg[4] = {P(bx, by + txt * 0.4, bz), P(bx, by, bz), P(bx + bar, by, bz), P(bx + bar, by + txt * 0.4, bz)};
             uint32_t id = 0;
             if (CAD_CreatePolyline(seg, 4, false, nullptr, &id) == CAD_OK) { finish(id, {0.80, 0.80, 0.86}, "", false, true); frame.push_back(id); }
             text(bx + bar + txt * 0.4, by, 0, kmText(bar), txt * 0.5, {0.80, 0.80, 0.86}, "", true);
@@ -3978,6 +4463,10 @@ namespace {
         applyMapTone();   // 고른 지도 색(옅게)이면 새 지도에도
         if (decoLayer) CAD_SetLayerLocked(decoLayer, true);   // 딱지·색을 다 붙인 뒤에 잠근다(잠긴 객체는 못 고친다)
         if (nameLayer) CAD_SetLayerLocked(nameLayer, true);
+        for (const char* nm : {kGroundPlainLayer, kGroundBandLayer, kGroundSlopeLayer, kGroundContourLayer}) {   // 땅은 누름 대상 아님
+            uint32_t L = 0;
+            if (CAD_FindLayer(nm, &L) == CAD_OK) CAD_SetLayerLocked(L, true);
+        }
         CAD_SetSelection(nullptr, 0, CAD_SELECT_REPLACE);
         CAD_SetView(real || shaped ? CAD_VIEW_ISOMETRIC : CAD_VIEW_TOP);
         // 실제 건물이면 원들에 맞춘다(전체 보기는 둘레 건물까지라 후보지가 작다). 3개 이상 골라야 핀 누름으로 안 읽힌다(selectCandidateFromScene)
@@ -4007,6 +4496,7 @@ namespace {
                                              (wideSkipped ? ", 후보지 원 밖 작은 건물 " + withCommas(static_cast<double>(wideSkipped)) + "동 생략" : std::string()) + ")"
                                        : std::string(area.ok ? " · 실제 건물을 못 열어 상자로" : "")) +
                         (roadPieces ? " · 도로 " + kmText(roadKm * 1000.0) : rd.file.empty() ? std::string(" · 도로 자료 없음(gis_osm_roads_free_1.shp 를 자료 폴더에)") : std::string());
+        if (groundPts) s += " · 땅 높이 점 " + withCommas(groundPts) + "개" + (contourLines ? " · 등고선 " + withCommas(contourLines) + "줄(" + std::to_string(static_cast<int>(contourStep)) + " m 간격)" : std::string()) + (gx > 1 ? " · 높이 " + std::to_string(static_cast<int>(gx)) + "배 과장" : std::string()) + (lifted.empty() ? std::string() : " · 건물 " + withCommas(static_cast<double>(lifted.size())) + "동 땅 위로");
         if (aptLabels) s += " · 아파트 단지 이름 " + std::to_string(aptLabels) + "곳(범위 안 단지 " + std::to_string(rd.apts.size()) + "곳)";
         for (std::size_t i = 1; i < sites.size(); ++i) s += " · " + sites[0].letter + "–" + sites[i].letter + " " + kmText(std::hypot(sites[i].cx - sites[0].cx, sites[i].cy - sites[0].cy));
         print(s);
@@ -4016,6 +4506,8 @@ namespace {
     std::string mapSignature(const std::vector<MapSite>& sites) {
         char b[160];
         std::string s = g_dataSummary;
+        std::snprintf(b, sizeof b, "|g%.1f", g_ui.settings.groundScale);   // 높이 과장이 바뀌면 다시 그린다
+        s += b;
         for (const auto& m : sites) {
             std::snprintf(b, sizeof b, "|%s,%d,%.1f,%.0f,%.1f,%.1f,%.0f", m.letter.c_str(), m.rank, m.score, m.target, m.cx, m.cy, m.radius);
             s += b + m.label;
@@ -4129,6 +4621,10 @@ namespace {
             for (const auto& m : sites) detail.push_back({m.cx, m.cy, m.radius + 100.0});
             if (!rd->file.empty()) rd->roads = site::roadsWithin(rd->file, area.cx, area.cy, area.r, roadMaxClass(area.r), detail, &g_cancel, &rd->err);
             mapProgSet(++step, "범위 건물 읽는 중");
+            {   // 땅 높이 — 지도 범위 + 둘레(제목·축척·이름표 자리)
+                const double m = area.r + std::max(1500.0, area.r * 0.3);
+                site::ground::load(area.cx - m, area.cy - m, area.cx + m, area.cy + m, rd->ground, &rd->groundErr);
+            }
             {   // 범위 전체 건물을 윤곽대로 — 넓게 흩어졌으면 모든 파일, 엔진이 열면 그 파일에 없는 것만(경기처럼 한 시도가 여러 파일로 나뉘어 겹친다)
                 std::vector<site::ShpFile> all;
                 for (const auto& m : sites)
@@ -4140,9 +4636,11 @@ namespace {
                 // 아파트 단지 이름 — 엔진이 여는 파일은 윤곽 없이 이름·용도만 따로 읽는다
                 AptAcc acc;
                 addApartments(rd->wide, acc);
-                if (area.ok && !g_cancel) {
+                if (area.ok && !g_cancel) {   // 땅 높이가 있으면 윤곽까지(건물 밑 땅을 깎을 자리)
                     std::string aerr;
-                    addApartments(site::buildingsWithin({area.file}, area.cx, area.cy, area.r, &g_cancel, &aerr), acc);
+                    auto eb = site::buildingsWithin({area.file}, area.cx, area.cy, area.r, &g_cancel, &aerr, !rd->ground.empty());
+                    addApartments(eb, acc);
+                    if (!rd->ground.empty()) rd->engineShapes = std::move(eb);
                 }
                 rd->apts = finishApartments(acc);
             }
@@ -5188,7 +5686,8 @@ namespace {
             rows.a.push_back(std::move(pr));
         }
         const site::Settings& w = g_ui.settings;
-        const double wSum = std::max(1e-9, w.wTarget + w.wComp + w.wNear + w.wScale);
+        const bool accOn = site::rankInfo(cands).access;
+        const double wSum = std::max(1e-9, w.wTarget + w.wComp + w.wNear + w.wScale + (accOn ? w.wAccess : 0.0));
         auto pct = [&](double x) { return std::to_string(static_cast<int>(std::round(x / wSum * 100))) + "%"; };
         // 한 요인 — 제목 줄 + 후보지마다 막대(raw 값 ÷ 가장 큰 값) · 글 = 값 · 요인 점수
         auto factor = [&](const std::string& title, auto valueOf, bool higherBetter, auto textOf, auto subOf) {
@@ -5213,7 +5712,8 @@ namespace {
         const double nan = std::nan("");
         auto none = [&](const site::Ranked&) { return nan; };
         // 종합 점수
-        rows.a.push_back(textRow("종합 점수 (표적 " + pct(w.wTarget) + " · 경쟁 " + pct(w.wComp) + " · 가까움 " + pct(w.wNear) + " · 규모 " + pct(w.wScale) + ")", "accent"));
+        rows.a.push_back(textRow("종합 점수 (표적 " + pct(w.wTarget) + " · 경쟁 " + pct(w.wComp) + " · 가까움 " + pct(w.wNear) + " · 규모 " + pct(w.wScale) +
+                                 (accOn ? " · 교통 " + pct(w.wAccess) : std::string()) + ")", "accent"));
         for (std::size_t i = 0; i < rs.size(); ++i)
             bar(rs[i]->score / 100.0, std::to_string(i + 1) + "위  " + letterOf(*rs[i]) + "  " + withCommas(rs[i]->score) + "점" + (i == 0 ? "  ★" : ""));
         // 결론 — 1위가 2위보다 나은 점(배수)
@@ -5226,6 +5726,8 @@ namespace {
             if (a.compCount >= 0 && b.compCount >= 0 && a.compPer > 0 && b.compPer > a.compPer * 1.1) { std::snprintf(t, sizeof t, "경쟁 1/%.1f", b.compPer / a.compPer); why.push_back(t); }
             if (a.walk > 0 && b.walk > a.walk * 1.1) why.push_back("걸어서 " + std::to_string(static_cast<int>(a.walk + 0.5)) + "분 vs " + std::to_string(static_cast<int>(b.walk + 0.5)) + "분");
             if (a.hall > b.hall && b.hall >= 0) why.push_back("기구 " + std::to_string(a.hall) + "대 vs " + std::to_string(b.hall) + "대");
+            if (accOn && a.access >= 0 && b.access >= 0 && a.access > b.access + 0.05)
+                why.push_back("교통 " + std::to_string(static_cast<int>(std::round(a.access * 100))) + "점 vs " + std::to_string(static_cast<int>(std::round(b.access * 100))) + "점");
             std::string s = "결론 → " + letterOf(a) + " 를 권합니다 (" + withCommas(a.score) + "점 vs " + withCommas(b.score) + "점";
             for (const auto& x : why) s += " · " + x;
             rows.a.push_back(textRow(s + ")", "ok"));
@@ -5236,6 +5738,7 @@ namespace {
                 if (r.compCount >= 0 && a.compCount >= 0 && r.compPer < a.compPer) plus.push_back("경쟁");
                 if (r.walk > 0 && a.walk > 0 && r.walk < a.walk) plus.push_back("가까움");
                 if (r.hall > a.hall) plus.push_back("규모");
+                if (accOn && r.access >= 0 && r.access > a.access + 0.05) plus.push_back("교통");
                 if (!plus.empty()) {
                     std::string q;
                     for (const auto& x : plus) q += (q.empty() ? "" : "·") + x;
@@ -5262,6 +5765,43 @@ namespace {
                    return (h ? h->str("name") + " " : std::string()) + withCommas(x) + "대";
                },
                [](const site::Ranked& r) { return r.scale; });
+        // 교통 — 종합(요인 점수) + 버스·역 · 주차 · 언덕 따로(12/15 사용자 "교통(가기 쉬운지, 주차가 되는지 등)")
+        auto accOf = [&](const site::Ranked& r) { return cands[r.index].get("access"); };
+        factor("교통 — 버스·전철·주차·언덕(" + (accOn ? pct(w.wAccess) : std::string("점수에 안 넣음 — 못 잰 후보지 있음")) + ")",
+               [&](const site::Ranked& r) { return r.access >= 0 ? r.access * 100 : nan; }, true,
+               [&](const site::Ranked& r, double x) { return std::to_string(static_cast<int>(std::round(x))) + "점 (" + site::access::summary(*accOf(r)) + ")"; },
+               [&](const site::Ranked& r) { return r.access >= 0 ? r.access : nan; });
+        factor("   버스 정류장(" + withCommas(site::access::kBusR) + " m 안)", [&](const site::Ranked& r) {
+                   const mj::Value* a = accOf(r);
+                   return a && a->get("transit") ? a->get("transit")->num("bus") : nan;
+               }, true,
+               [&](const site::Ranked& r, double x) {
+                   const mj::Value* t = accOf(r)->get("transit");
+                   const double rl = t->num("rail", -1);
+                   return withCommas(x) + "곳" + (rl >= 0 ? " · " + (t->str("railName").empty() ? std::string("역") : t->str("railName")) + " " + kmText(rl) : std::string(" · 역 멂"));
+               },
+               [&](const site::Ranked& r) { const mj::Value* a = accOf(r); const double v = a ? site::access::transitScore(*a) : -1; return v >= 0 ? v : nan; });
+        factor("   주차(" + withCommas(site::access::kParkR) + " m 안 어림 면수)", [&](const site::Ranked& r) {
+                   const mj::Value* a = accOf(r);
+                   return a && a->get("parking") ? a->get("parking")->num("spaces") : nan;
+               }, true,
+               [&](const site::Ranked& r, double x) {
+                   const mj::Value* p = accOf(r)->get("parking");
+                   return "약 " + withCommas(x) + "면 (공영·민영 " + withCommas(p->num("public")) + " · 지도 주차장 " + withCommas(p->num("lots")) + " · 주차 건물 " +
+                          withCommas(p->num("garages")) + (p->str("nearestName").empty() ? std::string() : " · 가까운 곳 " + p->str("nearestName") + " " + kmText(p->num("nearest"))) + ")";
+               },
+               [&](const site::Ranked& r) { const mj::Value* a = accOf(r); const double v = a ? site::access::parkingScore(*a) : -1; return v >= 0 ? v : nan; });
+        factor("   언덕 — 오르막 때문에 더 걷는 셈", [&](const site::Ranked& r) {
+                   const mj::Value* a = accOf(r);
+                   return a && a->get("hill") ? site::access::hillExtraWalk(*a) : nan;
+               }, false,
+               [&](const site::Ranked& r, double x) {
+                   const mj::Value* h = accOf(r)->get("hill");
+                   char b[96];
+                   std::snprintf(b, sizeof b, "%.0f m (둘레보다 %+.0f m · 경사 %.0f%%)", x, h->num("climb"), h->num("slope"));
+                   return std::string(b);
+               },
+               [&](const site::Ranked& r) { const mj::Value* a = accOf(r); const double v = a ? site::access::hillScore(*a) : -1; return v >= 0 ? v : nan; });
         factor("쓸 수 있는 넓이", [&](const site::Ranked& r) {
                    const mj::Value* st = cands[r.index].get("store");
                    return st && st->num("area") > 0 ? st->num("area") : nan;
@@ -6299,12 +6839,35 @@ namespace {
             const double cx = (mn.x + mx.x) / 2, cy = (mn.y + mx.y) / 2, r = (mx.x - mn.x) / 2, z = mn.z - 400.0;   // 원(1 m)보다 조금 아래
             constexpr int kSeg = 72;
             std::vector<CAD_GeVec3> pts{{cx, cy, z}};
-            for (int i = 0; i < kSeg; ++i) {
-                const double t = 2 * 3.14159265358979 * i / kSeg;
-                pts.push_back({cx + r * std::cos(t), cy + r * std::sin(t), z});
-            }
             std::vector<uint32_t> idx;
-            for (int i = 0; i < kSeg; ++i) { idx.push_back(0); idx.push_back(1 + i); idx.push_back(1 + (i + 1) % kSeg); }
+            if (g_mapGround.doc == CAD_GetActiveDocument()) {
+                // 땅 높이가 있으면 원(둘레 가장 높은 땅 위)에 맞춘 평판이 낮은 쪽 건물을 노란 막처럼 덮었다(12/15 사용자 "건물이 명확하게 안 그려짐")
+                // → 땅 모양대로 땅 위 1.5 m 에 깐다(동심원 고리 × 72 조각)
+                const MapGround& gm = g_mapGround;
+                const int nr = std::clamp(static_cast<int>(r / 1000.0 / 25.0), 8, 60);   // 고리 간격 약 25 m
+                auto zAt = [&](double sx, double sy) { return (gm.at(sx / 1000.0 + gm.ox, sy / 1000.0 + gm.oy) + 1.5) * 1000.0; };
+                pts[0].z = zAt(cx, cy);
+                for (int k = 1; k <= nr; ++k)
+                    for (int i = 0; i < kSeg; ++i) {
+                        const double t = 2 * 3.14159265358979 * i / kSeg, rr = r * k / nr;
+                        const double px = cx + rr * std::cos(t), py = cy + rr * std::sin(t);
+                        pts.push_back({px, py, zAt(px, py)});
+                    }
+                for (int i = 0; i < kSeg; ++i) { idx.push_back(0); idx.push_back(1 + i); idx.push_back(1 + (i + 1) % kSeg); }
+                for (int k = 1; k < nr; ++k) {
+                    const uint32_t a0 = 1 + static_cast<uint32_t>((k - 1) * kSeg), b0 = a0 + kSeg;
+                    for (int i = 0; i < kSeg; ++i) {
+                        const uint32_t i1 = static_cast<uint32_t>((i + 1) % kSeg);
+                        for (uint32_t q : {a0 + i, b0 + i, b0 + i1, a0 + i, b0 + i1, a0 + i1}) idx.push_back(q);
+                    }
+                }
+            } else {
+                for (int i = 0; i < kSeg; ++i) {
+                    const double t = 2 * 3.14159265358979 * i / kSeg;
+                    pts.push_back({cx + r * std::cos(t), cy + r * std::sin(t), z});
+                }
+                for (int i = 0; i < kSeg; ++i) { idx.push_back(0); idx.push_back(1 + i); idx.push_back(1 + (i + 1) % kSeg); }
+            }
             CAD_Color col{0.9, 0.7, 0.2};
             CAD_GetColor(ring, &col);
             uint32_t disc = 0;
@@ -6578,6 +7141,28 @@ namespace {
                     sl.set("dec", mj::Value::of(1.0));
                     add(std::move(sl));
                 }
+                if (site::geo::enabled()) {   // 땅 높이 보기 — 칸 방식(ground 층)일 때만(12/15 "높이별 색이랑 등고선" · "다른 뷰에서 볼 수 있게")
+                    mj::Value ch = tipped(row("choice", "지형 색", "groundView"), "후보지 지도의 땅 — 한 가지 색(도면층 '땅 높이' 색) · 높이별 색 · 경사(5 % 노랑 · 10 % 주황 · 15 % 넘음 빨강 — 걸어오기 힘든 비탈)");
+                    mj::Value opts = mj::Value::array();
+                    const char* names[3] = {"한 가지 색", "높이별 색", "경사(걷기 힘든 곳)"};
+                    for (int i = 0; i < 3; ++i) {
+                        mj::Value e = mj::Value::array();
+                        e.a = {mj::Value::of(std::to_string(i)), mj::Value::of(names[i])};
+                        opts.a.push_back(std::move(e));
+                    }
+                    ch.set("opts", std::move(opts));
+                    ch.set("sel", mj::Value::of(std::to_string(g_ui.settings.groundView)));
+                    add(std::move(ch));
+                    mj::Value ck = tipped(row("check", "등고선", "contours"), "후보지 지도에 등고선 — 굵은 선(다섯 번째마다)에 높이 숫자");
+                    ck.set("v", mj::Value::flag(g_ui.settings.contours));
+                    add(std::move(ck));
+                    mj::Value sl = tipped(row("slider", "높이 과장", "groundScale"), "땅 높이를 몇 배로 — 완만한 동네의 언덕을 보기 쉽게(건물 높이는 그대로). 바꾸면 지도를 다시 그림 (놓으면 바뀜)");
+                    sl.set("v", mj::Value::of(g_ui.settings.groundScale));
+                    sl.set("min", mj::Value::of(1.0));
+                    sl.set("max", mj::Value::of(5.0));
+                    sl.set("dec", mj::Value::of(0.0));
+                    add(std::move(sl));
+                }
                 add(buttonRow("cmpAll", "전부 비교", cands.size() > 1));
                 add(buttonRow("cmpNone", "비교 비우기", !g_ui.cmp.empty(), true));
                 addCompare(rows, cands, ranked);
@@ -6707,6 +7292,7 @@ namespace {
             slider("wComp", "경쟁 적음", st.wComp, 0, 50, 0);
             slider("wNear", "가까움", st.wNear, 0, 50, 0);
             slider("wScale", "규모", st.wScale, 0, 50, 0);
+            slider("wAccess", "교통", st.wAccess, 0, 50, 0);
             add(textRow("가정 — 가입률" + std::string(site::populationReady() ? "" : " · 표적 비율") + ". 실제 값이 생기면 바꾸세요", "muted"));
             if (!site::populationReady()) {
                 slider("ratePublic", "표적 비율 공공 %", st.ratePublic * 100, 5, 60, 0);
@@ -6912,6 +7498,26 @@ namespace {
             saveSettingsOrSay("[지도]");
             if (activeIsMap()) applyRingWidth(true);
             else print("[지도] 원 굵기 — 후보지 지도 탭에서 바뀝니다");
+        }
+        else if (what == "groundView" && v) {
+            int g = v->kind == mj::Value::Number ? static_cast<int>(v->n) : v->kind == mj::Value::String ? std::atoi(v->s.c_str()) : 0;
+            g_ui.settings.groundView = std::clamp(g, 0, 2);
+            saveSettingsOrSay("[지도]");
+            if (activeIsMap()) applyGroundLayers();
+            else print("[지도] 지형 색 — 후보지 지도 탭에서 바뀝니다");
+        }
+        else if (what == "contours" && v) {
+            g_ui.settings.contours = v->b;
+            saveSettingsOrSay("[지도]");
+            if (activeIsMap()) applyGroundLayers();
+        }
+        else if (what == "groundScale" && v && v->kind == mj::Value::Number) {
+            if (in.get("live")) return;   // 놓을 때 한 번
+            const double g = std::clamp(std::round(v->n), 1.0, 5.0);
+            if (g == g_ui.settings.groundScale) return;
+            g_ui.settings.groundScale = g;
+            saveSettingsOrSay("[지도]");
+            if (findMapDoc() >= 0) { print("[지도] 높이 " + std::to_string(static_cast<int>(g)) + "배로 다시 그립니다"); startMap(); }
         }
         else if (what == "mapAlpha" && v && v->kind == mj::Value::Number) {
             if (in.get("live")) return;   // 끄는 중엔 건너뛰고 놓을 때 한 번(배경 객체가 수천 개)
@@ -7128,7 +7734,7 @@ namespace {
             if (!in.get("live") && !site::saveSettings(g_ui.settings, &err)) print("[고객] 설정을 못 썼습니다: " + err);
         }
         else if (v && v->kind == mj::Value::Number &&
-                 (what == "wTarget" || what == "wComp" || what == "wNear" || what == "wScale" || what == "ratePublic" || what == "rateCorp" ||
+                 (what == "wTarget" || what == "wComp" || what == "wNear" || what == "wScale" || what == "wAccess" || what == "ratePublic" || what == "rateCorp" ||
                   what == "targetRate" || what == "joinRate" || what == "residentRate")) {
             site::Settings& st = g_ui.settings;
             if (what == "wTarget") st.wTarget = std::round(v->n);
@@ -7137,6 +7743,7 @@ namespace {
             else if (what == "rateCorp") st.rateCorp = std::round(v->n) / 100.0;
             else if (what == "wNear") st.wNear = std::round(v->n);
             else if (what == "wScale") st.wScale = std::round(v->n);
+            else if (what == "wAccess") st.wAccess = std::round(v->n);
             else if (what == "targetRate") st.targetRate = std::round(v->n) / 100.0;
             else if (what == "residentRate") st.residentRate = std::round(v->n) / 100.0;
             else st.joinRate = std::round(v->n * 10.0) / 1000.0;

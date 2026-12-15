@@ -430,12 +430,18 @@ bool writeShp(const fs::path& base, int shapeType, const std::vector<DbfField>& 
             ++np;
         }
         putLe32(c, shapeType);
-        for (double x : b) putDbl(c, x);
-        putLe32(c, static_cast<int32_t>(geoms[i].size()));
-        putLe32(c, np);
-        int32_t at = 0;
-        for (const auto& r : geoms[i]) { putLe32(c, at); at += static_cast<int32_t>(r.size()); }
-        for (const auto& r : geoms[i]) for (const auto& p : r) { putDbl(c, p.first); putDbl(c, p.second); }
+        if (shapeType == 1) {   // 점 — 첫 점 하나
+            const auto p = np ? geoms[i].front().front() : std::pair<double, double>{0, 0};
+            putDbl(c, p.first);
+            putDbl(c, p.second);
+        } else {
+            for (double x : b) putDbl(c, x);
+            putLe32(c, static_cast<int32_t>(geoms[i].size()));
+            putLe32(c, np);
+            int32_t at = 0;
+            for (const auto& r : geoms[i]) { putLe32(c, at); at += static_cast<int32_t>(r.size()); }
+            for (const auto& r : geoms[i]) for (const auto& p : r) { putDbl(c, p.first); putDbl(c, p.second); }
+        }
         for (int k = 0; k < 2; ++k) { bb[k] = std::min(bb[k], b[k]); bb[k + 2] = std::max(bb[k + 2], b[k + 2]); }
         putBe32(shx, static_cast<int32_t>(shp.size() / 2));
         putBe32(shx, static_cast<int32_t>(c.size() / 2));
@@ -1146,6 +1152,139 @@ std::string osmFile(const std::string& id, double x0, double y0, double x1, doub
     return base.u8string() + ".shp";
 }
 
+bool accessFiles(double x0, double y0, double x1, double y1, AccessFiles& out, std::string* err) {
+    std::lock_guard<std::recursive_mutex> lk(g_mu);
+    out = AccessFiles{};
+    // 상자 안 칸을 받아 풀기 — 층이 없으면 그 층만 빠짐(err 에 이유)
+    auto cells = [&](const char* id, std::vector<lot_geo::Tile>& tiles) {
+        std::string le;
+        const Layer* L = layer(id, &le);
+        const Level* v = L ? levelOf(*L, false) : nullptr;
+        if (L && !v) v = levelOf(*L, true);
+        const std::set<std::string>* idx = v ? cellIndex(*L, *v, &le) : nullptr;
+        if (!idx) { if (err) *err += std::string(err->empty() ? "" : " · ") + id + " 층 없음" + (le.empty() ? "" : "(" + le + ")"); return false; }
+        std::vector<std::string> rels;
+        for (const auto& k : cellsInBox(x0, y0, x1, y1, v->cpd)) if (idx->count(k)) rels.push_back(cellRel(*L, *v, k));
+        int missing = 0;
+        std::string fe;
+        fetchMany(rels, false, nullptr, &fe, &missing);   // 못 받은 칸은 빼고
+        out.missing += missing;
+        std::error_code ec;
+        for (const auto& rel : rels) {
+            if (!fs::exists(cachePath(rel), ec)) continue;
+            lot_geo::Tile t;
+            std::string e;
+            if (decodeCell(rel, t, &e)) tiles.push_back(std::move(t));
+        }
+        if (missing && err) *err += std::string(err->empty() ? "" : " · ") + id + " 칸 " + std::to_string(missing) + "개 못 받음" + (fe.empty() ? "" : "(" + fe + ")");
+        return true;
+    };
+    auto pointOf = [](const lot_geo::Record& r, double& lon, double& lat) {
+        if (r.parts.empty() || r.parts[0].empty()) return false;
+        lon = r.parts[0][0][0]; lat = r.parts[0][0][1];
+        return true;
+    };
+    char tag[64];
+    std::snprintf(tag, sizeof tag, "%.0f_%.0f_%.0f_%.0f", x0, y0, x1, y1);
+    const fs::path dir = fs::u8path(folder()) / "access";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    // 정류장·역 — 점 SHP(fclass · name), 지금 gis_osm_transport_free_1 과 같은 칸
+    std::vector<lot_geo::Tile> tt;
+    if (cells("transport", tt)) {
+        std::vector<DbfField> fields = {{"fclass", 'C', 28, 0}, {"name", 'C', 1, 0}};
+        std::vector<std::vector<Ring>> geoms;
+        std::vector<std::vector<std::string>> rows;
+        for (const auto& t : tt) {
+            const int fc = fieldIdx(t, "fclass"), nm = fieldIdx(t, "name");
+            for (const auto& r : t.records) {
+                double lon, lat;
+                if (!pointOf(r, lon, lat)) continue;
+                geoms.push_back({Ring{{lon, lat}}});
+                rows.push_back({textOf(t, r, fc), textOf(t, r, nm)});
+                fields[1].width = std::max(fields[1].width, std::min(254, static_cast<int>(rows.back()[1].size())));
+            }
+        }
+        const fs::path base = dir / (std::string("transport_") + tag);
+        if (writeShp(base, 1, fields, geoms, rows, kPrj4326, "UTF-8", err)) out.transport = base.u8string() + ".shp";
+    }
+    // 주차장 — src 마다: osm_point = 점 SHP · osm_area = 점 SHP + area_m2(넓이로 면수 어림) · public = 표준데이터 CSV 모양
+    std::vector<lot_geo::Tile> pt;
+    if (cells("parking", pt)) {
+        std::vector<DbfField> fp = {{"fclass", 'C', 28, 0}, {"name", 'C', 1, 0}}, fa = {{"fclass", 'C', 28, 0}, {"name", 'C', 1, 0}, {"area_m2", 'N', 14, 1}};
+        std::vector<std::vector<Ring>> gp, ga;
+        std::vector<std::vector<std::string>> rp, ra;
+        auto csvCell = [](std::string v) {
+            if (v.find_first_of(",\"\n") == std::string::npos) return v;
+            std::string q = "\"";
+            for (char c : v) { if (c == '"') q += '"'; q += c; }
+            return q + "\"";
+        };
+        std::string csv = "\xEF\xBB\xBF주차장명,주차장구분,주차장유형,주차구획수,위도,경도,요금정보,소재지지번주소,데이터기준일자\n";
+        std::string day;
+        for (const auto& t : pt) {
+            const int sr = fieldIdx(t, "src"), fc = fieldIdx(t, "fclass"), nm = fieldIdx(t, "name"), ar = fieldIdx(t, "area_m2"), sp = fieldIdx(t, "spaces");
+            const int gu = fieldIdx(t, "구분"), ty = fieldIdx(t, "유형"), fee = fieldIdx(t, "요금"), ad = fieldIdx(t, "주소"), dt = fieldIdx(t, "기준일");
+            for (const auto& r : t.records) {
+                double lon, lat;
+                if (!pointOf(r, lon, lat)) continue;
+                const std::string src = textOf(t, r, sr), name = textOf(t, r, nm);
+                if (src == "public") {
+                    char ll[64];
+                    std::snprintf(ll, sizeof ll, "%.7f,%.7f", lat, lon);
+                    const std::string d = textOf(t, r, dt);
+                    if (d > day) day = d;
+                    csv += csvCell(name) + "," + csvCell(textOf(t, r, gu)) + "," + csvCell(textOf(t, r, ty)) + "," + textOf(t, r, sp) + "," + ll + "," +
+                           csvCell(textOf(t, r, fee)) + "," + csvCell(textOf(t, r, ad)) + "," + csvCell(d) + "\n";
+                } else if (src == "osm_area") {
+                    ga.push_back({Ring{{lon, lat}}});
+                    char a[32];
+                    std::snprintf(a, sizeof a, "%.1f", numOf(r, ar));
+                    ra.push_back({textOf(t, r, fc), name, a});
+                    fa[1].width = std::max(fa[1].width, std::min(254, static_cast<int>(name.size())));
+                } else if (src == "osm_point") {
+                    gp.push_back({Ring{{lon, lat}}});
+                    rp.push_back({textOf(t, r, fc), name});
+                    fp[1].width = std::max(fp[1].width, std::min(254, static_cast<int>(name.size())));
+                }
+            }
+        }
+        const fs::path bp = dir / (std::string("parkpoints_") + tag), ba = dir / (std::string("parkareas_") + tag);
+        if (writeShp(bp, 1, fp, gp, rp, kPrj4326, "UTF-8", err)) out.parkPoints = bp.u8string() + ".shp";
+        if (writeShp(ba, 1, fa, ga, ra, kPrj4326, "UTF-8", err)) out.parkAreas = ba.u8string() + ".shp";
+        const fs::path cp = dir / (std::string("parking_") + tag + ".csv");
+        if (std::ofstream f(cp, std::ios::binary); f && (f << csv)) out.parkCsv = cp.u8string();
+        out.parkDay = day;
+    }
+    return !out.transport.empty() || !out.parkCsv.empty();
+}
+
+bool groundTiles(double x0, double y0, double x1, double y1, bool far, std::vector<lot_geo::Tile>& out, std::string* err, int* missingOut) {
+    std::lock_guard<std::recursive_mutex> lk(g_mu);
+    out.clear();
+    const Layer* L = layer("ground", err);
+    if (!L) return false;
+    const Level* v = levelOf(*L, far);
+    if (!v) v = levelOf(*L, !far);
+    const std::set<std::string>* idx = v ? cellIndex(*L, *v, err) : nullptr;
+    if (!idx) return false;
+    std::vector<std::string> rels;
+    for (const auto& k : cellsInBox(x0, y0, x1, y1, v->cpd)) if (idx->count(k)) rels.push_back(cellRel(*L, *v, k));
+    int missing = 0;
+    std::string fe;
+    fetchMany(rels, false, nullptr, &fe, &missing);   // 못 받은 칸은 빼고
+    if (missingOut) *missingOut = missing;
+    std::error_code ec;
+    for (const auto& rel : rels) {
+        if (!fs::exists(cachePath(rel), ec)) continue;
+        lot_geo::Tile t;
+        std::string e;
+        if (decodeCell(rel, t, &e) && t.kind == lot_geo::Grid) out.push_back(std::move(t));
+    }
+    if (missing && err) *err = fe;
+    return true;
+}
+
 std::vector<Region> regions(std::string* err) {
     std::lock_guard<std::recursive_mutex> lk(g_mu);
     std::vector<Region> out;
@@ -1200,6 +1339,21 @@ bool prefetch(const std::string& code, const std::atomic<bool>* cancel, std::str
             if (!idx) continue;
             for (const auto& k : far ? sidoFar : around) if (idx->count(k)) rels.push_back(cellRel(*L, *v, k));
         }
+    }
+    for (const char* id : {"transport", "parking"}) {   // 교통(정류장·역 · 주차장) — 자세히만, 층이 없는 칸 자료면 건너뜀
+        std::string ge;
+        if (const Layer* L = layer(id, &ge))
+            if (const Level* v = levelOf(*L, false))
+                if (const std::set<std::string>* idx = cellIndex(*L, *v, &ge))
+                    for (const auto& k : around) if (idx->count(k)) rels.push_back(cellRel(*L, *v, k));
+    }
+    {   // 땅 높이 — 자세히(그 시군구와 둘레) · 멀리(건물 멀리와 같은 칸). 층이 없는 칸 자료면 건너뜀
+        std::string ge;
+        if (const Layer* L = layer("ground", &ge))
+            for (bool far : {false, true})
+                if (const Level* v = levelOf(*L, far))
+                    if (const std::set<std::string>* idx = cellIndex(*L, *v, &ge))
+                        for (const auto& k : far ? bldFar : around) if (idx->count(k)) rels.push_back(cellRel(*L, *v, k));
     }
     if (const Layer* L = layer("buildings", err))
         if (const Level* v = levelOf(*L, true))

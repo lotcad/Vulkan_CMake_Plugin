@@ -1,4 +1,4 @@
-// 3dEngine_web src/lot_geo_tile.h 를 옮겨 온 것(WebGPU_CMake a21a55a). 고치지 말고 원본을 다시 옮길 것
+// 3dEngine_web src/lot_geo_tile.h 를 옮겨 온 것(WebGPU_CMake 286c527 — 종류 4 격자 포함) — toLocal/fromLocal(lot_shp 필요)만 뺌. 고치지 말고 원본을 다시 옮길 것
 #pragma once
 // 지도 자료 타일 (LGT1) - 순수 코드 (std 만). 네이티브 · 웹 · 변환 도구가 같이 쓴다.
 // 형식 설명: docs/geo_tiles.md
@@ -8,6 +8,8 @@
 //   좌표는 1e-7° 정수 (위도 1.1 cm), 앞 점과의 차를 zigzag varint 로 - 타일 첫 점만 칸 남서 모서리에서, 그 뒤는 레코드를 넘어 이어간다.
 //   속성은 칸 이름 그대로 (건물 A1 A2 …) - 글은 UTF-8, 타일 안 글 표로 모은다. 수는 소수 자리만큼 키운 정수.
 //   파일은 gzip 으로 싸서 둔다 (풀기는 부르는 쪽 - 웹 DecompressionStream, 네이티브 zlib). decode 는 푼 바이트를 받는다.
+//   종류 4 (격자) 는 레코드 대신 칸을 덮는 점 격자 하나 - 땅 높이 (ground). 행 0 = 북쪽 가장자리, 열 0 = 서쪽,
+//   가장자리 점은 옆 칸과 같다. 값 = int16 x 10^-decimals (없음 = kGridNoData).
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +19,7 @@
 
 namespace lot_geo {
 
-enum GeomKind : uint8_t { Point = 1, Line = 2, Polygon = 3 };
+enum GeomKind : uint8_t { Point = 1, Line = 2, Polygon = 3, Grid = 4 };
 enum FieldType : uint8_t { Text = 0, Number = 1 };
 
 struct FieldDef {
@@ -39,12 +41,22 @@ struct Record {
     std::vector<Value> values;                // fields 차례
 };
 
+constexpr int16_t kGridNoData = -32768;
+
+// 격자 (종류 4): rows x cols 점이 칸 하나를 덮는다 - 점 (r, c) = 위도 북쪽 - r x 칸/(rows-1), 경도 서쪽 + c x 칸/(cols-1)
+struct GridData {
+    int rows = 0, cols = 0;
+    uint8_t decimals = 1;              // 값 = 저장 / 10^decimals (1 = 데시미터)
+    std::vector<int16_t> values;       // 행 차례 (북쪽 행부터), kGridNoData = 없음
+};
+
 struct Tile {
     uint8_t kind = Polygon;
     int cellsPerDeg = 100;
     int latIndex = 0, lonIndex = 0;          // 칸 = [latIndex, latIndex+1) / cellsPerDeg 도
     std::vector<FieldDef> fields;
     std::vector<Record> records;
+    GridData grid;                           // 종류 4 만
 };
 
 // 도면 원점의 위경도 (지도 자료를 처음 받을 때 정한다 - 다음 받는 곳도 같은 원점이라 이어 붙는다). .lot root "geo" {lat, lon}
@@ -80,7 +92,14 @@ private:
     int64_t lastX_ = 0, lastY_ = 0;   // 앞 점 (1e-7°)
 };
 
+// 격자 칸 하나를 바이트로 (gzip 전) - 변환 도구 (tools/geotiles/make_ground_tiles.py 와 같은 바이트)
+std::vector<uint8_t> encodeGrid(int cellsPerDeg, int latIndex, int lonIndex, const GridData& grid);
+
 // 푼 바이트 -> 타일. 틀리면 false (why)
 bool decode(const uint8_t* data, size_t size, Tile& out, std::string* why = nullptr);
+
+// 격자 칸에서 (경도, 위도) 의 값 - 쌍선형. 네 점 가운데 없음이 섞이면 있는 점의 평균, 다 없거나 칸 밖이면 false
+bool gridValue(const Tile& t, double lon, double lat, double& value);
+
 
 }  // namespace lot_geo

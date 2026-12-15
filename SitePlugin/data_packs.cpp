@@ -224,7 +224,7 @@ bool safeRel(const std::string& rel) {
         if (s.empty() || s == "." || s == ".." || s.find(".part") != std::string::npos) return false;
     }
     const std::string first = p.begin()->u8string();
-    return first.rfind("AL_D010_", 0) == 0 || first == "shops" || first == "osm" || first == "population";
+    return first.rfind("AL_D010_", 0) == 0 || first == "shops" || first == "osm" || first == "population" || first == "parking";
 }
 bool safeFileName(const std::string& n) {
     if (n.empty() || n.size() > 100 || n[0] == '.') return false;
@@ -275,10 +275,11 @@ bool userHasOwn(const std::string& kind, const std::string& sido, const std::vec
     }
     if (kind == "roads") return own(findRoadFile(folders));
     if (kind == "population") return own(findPopulationCsv(folders));
+    if (kind == "access") return own(findOsmFile(folders, "gis_osm_transport_free_1.shp"));   // 교통(정류장·역·주차장)
     return false;
 }
 
-int kindOrder(const std::string& k) { return k == "population" ? 0 : k == "roads" ? 1 : k == "shops" ? 2 : 3; }
+int kindOrder(const std::string& k) { return k == "population" ? 0 : k == "roads" || k == "access" ? 1 : k == "shops" ? 2 : 3; }
 
 void run(const std::string& rootStr, const std::vector<std::string>& folders, const std::string& base,
          const std::function<void(const PacksResult&)>& done) {

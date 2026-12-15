@@ -1,6 +1,7 @@
 #include "site_report.h"
 
 #include "pdf_doc.h"
+#include "access.h"
 #include "interior_layout.h"
 #include "bigsites.h"
 
@@ -77,6 +78,7 @@ Settings loadSettings() {
     s.wComp = std::clamp(v.num("wComp", s.wComp), 0.0, 50.0);
     s.wNear = std::clamp(v.num("wNear", s.wNear), 0.0, 50.0);
     s.wScale = std::clamp(v.num("wScale", s.wScale), 0.0, 50.0);
+    s.wAccess = std::clamp(v.num("wAccess", s.wAccess), 0.0, 50.0);
     s.ratePublic = std::clamp(v.num("ratePublic", s.ratePublic), 0.0, 1.0);
     s.rateCorp = std::clamp(v.num("rateCorp", s.rateCorp), 0.0, 1.0);
     s.targetRate = std::clamp(v.num("targetRate", s.targetRate), 0.0, 1.0);
@@ -87,6 +89,9 @@ Settings loadSettings() {
     if (const mj::Value* u = v.get("useClaude"); u && u->kind == mj::Value::Bool) s.useClaude = u->b;
     if (const mj::Value* u = v.get("moveOnPick"); u && u->kind == mj::Value::Bool) s.moveOnPick = u->b;
     s.ringWidth = std::clamp(v.num("ringWidth", s.ringWidth), 0.0, 3.0);
+    s.groundView = std::clamp(static_cast<int>(v.num("groundView", s.groundView)), 0, 2);
+    if (const mj::Value* u = v.get("contours"); u && u->kind == mj::Value::Bool) s.contours = u->b;
+    s.groundScale = std::clamp(v.num("groundScale", s.groundScale), 1.0, 5.0);
     s.audience.sex = std::clamp(static_cast<int>(v.num("audienceSex", s.audience.sex)), 0, 2);
     s.audience.ageMin = std::clamp(static_cast<int>(v.num("audienceAgeMin", s.audience.ageMin)), 0, 100);
     s.audience.ageMax = std::clamp(static_cast<int>(v.num("audienceAgeMax", s.audience.ageMax)), s.audience.ageMin, 110);
@@ -99,6 +104,7 @@ bool saveSettings(const Settings& s, std::string* err) {
     v.set("wComp", mj::Value::of(s.wComp));
     v.set("wNear", mj::Value::of(s.wNear));
     v.set("wScale", mj::Value::of(s.wScale));
+    v.set("wAccess", mj::Value::of(s.wAccess));
     v.set("ratePublic", mj::Value::of(s.ratePublic));
     v.set("rateCorp", mj::Value::of(s.rateCorp));
     v.set("targetRate", mj::Value::of(s.targetRate));
@@ -109,6 +115,9 @@ bool saveSettings(const Settings& s, std::string* err) {
     v.set("useClaude", mj::Value::flag(s.useClaude));
     v.set("moveOnPick", mj::Value::flag(s.moveOnPick));
     v.set("ringWidth", mj::Value::of(s.ringWidth));
+    v.set("groundView", mj::Value::of(static_cast<double>(s.groundView)));
+    v.set("contours", mj::Value::flag(s.contours));
+    v.set("groundScale", mj::Value::of(s.groundScale));
     v.set("audienceSex", mj::Value::of(static_cast<double>(s.audience.sex)));
     v.set("audienceAgeMin", mj::Value::of(static_cast<double>(s.audience.ageMin)));
     v.set("audienceAgeMax", mj::Value::of(static_cast<double>(s.audience.ageMax)));
@@ -232,6 +241,7 @@ RankInfo rankInfo(const std::vector<mj::Value>& cands) {
     if (cands.empty()) return ri;
     ri.comp = std::all_of(cands.begin(), cands.end(), [](const mj::Value& c) { return c.get("competition") && c.get("competition")->get("counts"); });
     ri.capacity = std::all_of(cands.begin(), cands.end(), [](const mj::Value& c) { return c.get("store") && c.get("store")->get("hall"); });
+    ri.access = std::all_of(cands.begin(), cands.end(), [](const mj::Value& c) { return c.get("access") && access::score(*c.get("access")) >= 0; });
     return ri;
 }
 
@@ -263,7 +273,8 @@ namespace {
 std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Settings& st) {
     const RankInfo ri = rankInfo(cands);
     const double wComp = ri.comp ? st.wComp : 0.0;
-    const double used = st.wTarget + wComp + st.wNear + st.wScale;
+    const double wAcc = ri.access ? st.wAccess : 0.0;   // 후보지 하나라도 안 쟀으면 빼고 다시 나눈다(경쟁처럼)
+    const double used = st.wTarget + wComp + st.wNear + st.wScale + wAcc;
     std::vector<Ranked> rs;
     double maxT = 0, maxDensity = 0, maxHall = 0;
     for (std::size_t i = 0; i < cands.size(); ++i) {
@@ -293,6 +304,7 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
         r.compCount = compTotal(c);
         if (r.compCount >= 0) r.compPer = r.targetPeople > 0 ? r.compCount / (r.targetPeople / 1000.0) : 1e9;
         if (const mj::Value* store = c.get("store")) if (store->get("hall")) r.hall = static_cast<int>(store->get("hall")->num("count"));
+        if (const mj::Value* a = c.get("access")) r.access = access::score(*a);
         maxT = std::max(maxT, r.targetPeople);
         maxDensity = std::max(maxDensity, r.density);
         maxHall = std::max(maxHall, static_cast<double>(r.hall));
@@ -305,7 +317,7 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
         if (r.compCount >= 0 && r.targetPeople > 0) r.comp = std::clamp(minPer / std::max(r.compPer, 0.01), 0.0, 1.0);
         r.target = maxT > 0 ? r.targetPeople / maxT : 0;
         r.scale = ri.capacity ? (maxHall > 0 ? r.hall / maxHall : 0) : (maxDensity > 0 ? r.density / maxDensity : 0);
-        r.score = used > 0 ? (st.wTarget * r.target + wComp * r.comp + st.wNear * r.near + st.wScale * r.scale) / used * 100.0 : 0.0;
+        r.score = used > 0 ? (st.wTarget * r.target + wComp * r.comp + st.wNear * r.near + st.wScale * r.scale + wAcc * std::max(0.0, r.access)) / used * 100.0 : 0.0;
     }
     std::sort(rs.begin(), rs.end(), [](const Ranked& a, const Ranked& b) { return a.score > b.score; });
 
@@ -314,7 +326,7 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
         const auto& c = cands[r.index];
         if (r.targetPeople <= 0) { r.reason = "고른 고객 사업장이 없습니다 — 반경을 넓히거나 고객을 고르세요."; continue; }
         struct F { const char* key; double w, v; };
-        std::vector<F> fs = {{"tgt", st.wTarget, r.target}, {"cmp", wComp, r.comp}, {"near", st.wNear, r.near}, {"cap", st.wScale, r.scale}};
+        std::vector<F> fs = {{"tgt", st.wTarget, r.target}, {"cmp", wComp, r.comp}, {"near", st.wNear, r.near}, {"cap", st.wScale, r.scale}, {"acc", wAcc, std::max(0.0, r.access)}};
         fs.erase(std::remove_if(fs.begin(), fs.end(), [](const F& f) { return f.w <= 0; }), fs.end());
         if (fs.empty()) { r.reason = "가중치가 모두 0 입니다."; continue; }
         std::stable_sort(fs.begin(), fs.end(), [](const F& a, const F& b) { return a.v > b.v; });
@@ -340,6 +352,7 @@ std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Se
                 return compText(c) + "(표적 1천 명당 " + per + "곳)" + (good ? "으로 경쟁이 덜함" : "으로 경쟁이 심함");
             }
             if (key == "near") return "고객 사업장까지 평균 걸어서 " + std::to_string(static_cast<int>(r.walk + 0.5)) + "분" + (good ? "" : "으로 멂");
+            if (key == "acc") return std::string(good ? "교통이 좋음(" : "교통이 불리함(") + access::summary(*c.get("access")) + ")";
             // cap
             if (ri.capacity && store) {
                 const mj::Value* hall = store->get("hall");
@@ -612,10 +625,10 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
 
     // 요인 표
     w.heading("요인별 값");
-    const double cols[] = {kL, kL + 34, kL + 110, kL + 180, kL + 250, kL + 330, kL + 410, kR};
-    const char* heads[] = {"후보지", "근무 인원(명)", "표적(명)", "경쟁(곳)", "걸어서(분)", ri.capacity ? "홀 가구(대)" : "업무시설 m²/km²", "점수"};
+    const double cols[] = {kL, kL + 34, kL + 100, kL + 160, kL + 215, kL + 275, kL + 360, kL + 420, kR};
+    const char* heads[] = {"후보지", "근무 인원(명)", "표적(명)", "경쟁(곳)", "걸어서(분)", ri.capacity ? "홀 가구(대)" : "업무시설 m²/km²", "교통(점)", "점수"};
     w.y += 18;
-    for (int i = 0; i < 7; ++i) {
+    for (int i = 0; i < 8; ++i) {
         if (i == 0) d.text(cols[0], w.y, 8.5, heads[i], kSub);
         else w.right(cols[i + 1] - 4, w.y, 8.5, heads[i], kSub);
     }
@@ -629,8 +642,9 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         const std::string vals[] = {withCommas(peopleOf(c)), withCommas(r.targetPeople),
                                     r.compCount < 0 ? "-" : withCommas(r.compCount),
                                     activeCustomers(c).empty() ? "-" : std::to_string(static_cast<int>(r.walk + 0.5)),
-                                    ri.capacity ? withCommas(r.hall) : withCommas(r.density), withCommas(r.score)};
-        for (int i = 0; i < 6; ++i) w.right(cols[i + 2] - 4, w.y, 9.5, vals[i], kInk);
+                                    ri.capacity ? withCommas(r.hall) : withCommas(r.density),
+                                    r.access < 0 ? "-" : withCommas(r.access * 100), withCommas(r.score)};
+        for (int i = 0; i < 7; ++i) w.right(cols[i + 2] - 4, w.y, 9.5, vals[i], kInk);
     }
 
     // 계산 방법
@@ -639,8 +653,10 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
     const auto pct = [](double x) { return withCommas(x * 100.0) + " %"; };
     std::vector<std::string> notes = {
         "점수 = (표적 고객 " + withCommas(st.wTarget) + (ri.comp ? " + 경쟁 적음 " + withCommas(st.wComp) : std::string()) + " + 가까움 " +
-            withCommas(st.wNear) + " + 규모 " + withCommas(st.wScale) + ") 가중 평균 × 100." +
+            withCommas(st.wNear) + " + 규모 " + withCommas(st.wScale) + (ri.access ? " + 교통 " + withCommas(st.wAccess) : std::string()) +
+            ") 가중 평균 × 100." +
             (ri.comp ? std::string() : " 경쟁 적음은 상가(상권)정보가 없는 후보지가 있어 뺐습니다.") +
+            (ri.access ? std::string() : " 교통은 교통 자료(오픈스트리트맵 정류장·주차장 · 땅 높이)를 못 잰 후보지가 있어 뺐습니다.") +
             " 지금 영업(가동 예정 사업장)은 건물 자료에 지을 건물이 없어 뺐습니다. 가중치는 상권 패널에서 바꿉니다.",
         "근무 인원 = 고른 고객 사업장 연면적 ÷ 1인 면적(가정: 업무 15 · 연구 20 · 병원 25 · 공장 40 · 창고 100 m²) — 실제 인원이 아닙니다.",
         populationReady()
@@ -654,6 +670,12 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
         "경쟁 적음 = 후보 중 가장 적은 '표적 1천 명당 경쟁 가게' ÷ 이 후보의 값. 경쟁 가게 = 반경 안 상가정보의 같은 업종 소분류(필라테스 → 요가/필라테스 학원, 피부관리 → 피부 관리실 …) — "
         "상가정보 업종 분류가 틀린 가게도 섞여 있어 1천 명당 값은 후보끼리 견주는 데만 씁니다(표적 = 직장 + 주민).",
         "가까움 = 100 − (고객 사업장·반경 안 주거 건물까지 표적 가중 평균 걸어서 분 − 3) × 7. 거리는 건물 가운데끼리 직선, 걸어서 = 직선 ÷ 분당 80 m(실제 길은 더 멂).",
+        "교통 = 대중교통 40 %(" + withCommas(access::kBusR) + " m 안 버스 정류장 " + withCommas(access::kBusFull) + "곳 = 만점 · 역 " +
+            withCommas(access::kRailFull) + " m 안 = 만점 → " + withCommas(access::kRailZero) + " m = 0) + 주차 30 %(" + withCommas(access::kParkR) + " m 안 " +
+            withCommas(access::kParkFull) + "면 = 만점 — 주차장 표준데이터 주차구획수 + 오픈스트리트맵 주차장 넓이 ÷ " + withCommas(access::kM2PerSpace) +
+            " m² + 주차 건물, 후보지 건물 부설 주차장은 빠짐) + 언덕 30 %(오르막 1 m = 평지 " + withCommas(access::kClimbWalk) + " m · 둘레 경사 가운데 값이 " +
+            withCommas(access::kSlopeFree) + " % 넘는 1 %p = " + withCommas(access::kSlopeWalk) + " m 더 걷는 셈, " + withCommas(access::kHillZero) +
+            " m = 0 · 칸 방식만). 못 잰 부분은 빼고 다시 나눔.",
         ri.capacity ? "규모 = 그 층에 들어가는 홀 가구(리포머 …) 대수 ÷ 후보 중 최대 — 가상 배치(윤곽 안 가장 큰 직사각형, 넓은 층은 임대 구획을 가정)로 센 것입니다."
                     : "규모 = 반경 안 업무시설 연면적 밀도(m²/km²) ÷ 후보 중 최대 — 모든 후보지에 가게를 배치하면 들어가는 가구 대수로 바뀝니다.",
         "고객 구분은 건물 이름·용도로 나눈 것이라 틀릴 수 있습니다: 공공(청사·우체국·경찰·소방 …) · 대기업 · 연구소 · 병원(5천 m² 이상) · "
@@ -715,6 +737,18 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
             }
         } else if (!c.str("concept").empty() || !c.str("interior").empty()) {
             w.para("층 배치(가상): " + c.str("concept") + (c.str("interior").empty() ? std::string() : " → " + c.str("interior")), 9, kSub);
+            w.y += 2;
+        }
+        if (const mj::Value* a = c.get("access"); a && r.access >= 0) {
+            std::string parts;
+            auto part = [&](const char* nm, double v) { if (v >= 0) parts += (parts.empty() ? "" : " · ") + std::string(nm) + " " + withCommas(v * 100); };
+            part("대중교통", access::transitScore(*a));
+            part("주차", access::parkingScore(*a));
+            part("언덕", access::hillScore(*a));
+            w.para("교통 " + withCommas(r.access * 100) + "점(" + parts + "): " + access::summary(*a), 9, kInk);
+            if (!a->str("sources").empty())
+                w.para("교통 자료: " + a->str("sources") + (a->str("sources").find("오픈스트리트맵") != std::string::npos ? " — © OpenStreetMap contributors" : "") +
+                           (a->get("hill") ? " · 땅 높이 Copernicus DEM GLO-30" : ""), 8, kSub);
             w.y += 2;
         }
         if (r.compCount >= 0) {

@@ -1,4 +1,4 @@
-// 3dEngine_web src/lot_geo_tile.cpp 를 옮겨 온 것(WebGPU_CMake a21a55a) — toLocal/fromLocal(lot_shp 필요)만 뺌. 고치지 말고 원본을 다시 옮길 것
+// 3dEngine_web src/lot_geo_tile.cpp 를 옮겨 온 것(WebGPU_CMake 286c527 — 종류 4 격자 포함) — toLocal/fromLocal(lot_shp 필요)만 뺌. 고치지 말고 원본을 다시 옮길 것
 // 지도 자료 타일 (LGT1) - lot_geo_tile.h, docs/geo_tiles.md
 #include "lot_geo_tile.h"
 
@@ -58,6 +58,7 @@ struct Reader {
 };
 
 int64_t fixed(double deg) { return static_cast<int64_t>(std::llround(deg * kUnit)); }
+
 
 }  // namespace
 
@@ -152,6 +153,23 @@ std::vector<uint8_t> TileWriter::finish() const {
     return o;
 }
 
+std::vector<uint8_t> encodeGrid(int cellsPerDeg, int latIndex, int lonIndex, const GridData& g) {
+    std::vector<uint8_t> o{'L', 'G', 'T', '1', kVersion, Grid};
+    putVarint(o, static_cast<uint64_t>(cellsPerDeg));
+    putI32(o, latIndex);
+    putI32(o, lonIndex);
+    putVarint(o, static_cast<uint64_t>(g.rows));
+    putVarint(o, static_cast<uint64_t>(g.cols));
+    o.push_back(g.decimals);
+    const size_t n = static_cast<size_t>(g.rows) * static_cast<size_t>(g.cols);
+    for (size_t i = 0; i < n; ++i) {
+        const uint16_t v = static_cast<uint16_t>(i < g.values.size() ? g.values[i] : kGridNoData);
+        o.push_back(static_cast<uint8_t>(v & 0xff));
+        o.push_back(static_cast<uint8_t>(v >> 8));
+    }
+    return o;
+}
+
 bool decode(const uint8_t* data, size_t size, Tile& t, std::string* why) {
     auto fail = [&](const char* m) { if (why) *why = m; return false; };
     if (!data || size < 6 || data[0] != 'L' || data[1] != 'G' || data[2] != 'T' || data[3] != '1') return fail("not an LGT1 tile");
@@ -163,6 +181,18 @@ bool decode(const uint8_t* data, size_t size, Tile& t, std::string* why) {
     t.latIndex = r.i32();
     t.lonIndex = r.i32();
     if (r.bad || t.cellsPerDeg <= 0) return fail("bad tile header");
+    if (t.kind == Grid) {
+        const uint64_t rows = r.varint(), cols = r.varint();
+        t.grid.decimals = r.u8();
+        if (r.bad || rows < 2 || cols < 2 || rows > 4096 || cols > 4096) return fail("bad grid size");
+        const size_t n = static_cast<size_t>(rows * cols);
+        if (static_cast<size_t>(r.end - r.p) < n * 2) return fail("grid cut short");
+        t.grid.rows = static_cast<int>(rows);
+        t.grid.cols = static_cast<int>(cols);
+        t.grid.values.resize(n);
+        for (size_t i = 0; i < n; ++i) t.grid.values[i] = static_cast<int16_t>(static_cast<uint16_t>(r.p[2 * i] | (r.p[2 * i + 1] << 8)));
+        return true;
+    }
     const uint64_t nf = r.varint();
     if (nf > 4096) return fail("too many fields");
     for (uint64_t i = 0; i < nf && !r.bad; ++i) {
@@ -217,5 +247,35 @@ bool decode(const uint8_t* data, size_t size, Tile& t, std::string* why) {
     }
     return true;
 }
+
+bool gridValue(const Tile& t, double lon, double lat, double& value) {
+    const GridData& g = t.grid;
+    if (t.kind != Grid || g.rows < 2 || g.cols < 2 || g.values.size() < static_cast<size_t>(g.rows) * g.cols) return false;
+    const double cell = 1.0 / t.cellsPerDeg;
+    const double fx = (lon - t.lonIndex * cell) / cell * (g.cols - 1);
+    const double fy = ((t.latIndex + 1) * cell - lat) / cell * (g.rows - 1);
+    const double eps = 1e-6;
+    if (fx < -eps || fy < -eps || fx > g.cols - 1 + eps || fy > g.rows - 1 + eps) return false;
+    const int c0 = std::clamp(static_cast<int>(std::floor(fx)), 0, g.cols - 2);
+    const int r0 = std::clamp(static_cast<int>(std::floor(fy)), 0, g.rows - 2);
+    const double tx = std::clamp(fx - c0, 0.0, 1.0), ty = std::clamp(fy - r0, 0.0, 1.0);
+    const double scale = std::pow(10.0, -g.decimals);
+    const int16_t v[4] = {g.values[static_cast<size_t>(r0) * g.cols + c0], g.values[static_cast<size_t>(r0) * g.cols + c0 + 1],
+                          g.values[static_cast<size_t>(r0 + 1) * g.cols + c0], g.values[static_cast<size_t>(r0 + 1) * g.cols + c0 + 1]};
+    const double w[4] = {(1 - tx) * (1 - ty), tx * (1 - ty), (1 - tx) * ty, tx * ty};
+    double sum = 0.0, avg = 0.0;
+    int have = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (v[i] == kGridNoData) continue;
+        sum += w[i] * v[i];
+        avg += v[i];
+        ++have;
+    }
+    if (!have) return false;
+    value = (have == 4 ? sum : avg / have) * scale;
+    return true;
+}
+
+
 
 }  // namespace lot_geo

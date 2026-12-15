@@ -9,6 +9,9 @@
 #                        같은 건물 번호(A1)가 여러 파일에 들면 한 번만.
 #   shops-<시도>.zip     shops/<YYYYMM>/소상공인시장진흥공단_상가(상권)정보_<시도>_<YYYYMM>.csv — 칸 순서 그대로, 안 쓰는 칸은 비움
 #   roads.zip            osm/gis_osm_roads_free_1.* — 고른 시도 범위(경위도 상자)만 · fclass·name 두 칸 (OpenStreetMap, ODbL)
+#   access.zip           교통 점수(access.cpp) — osm/gis_osm_transport_free_1.*(버스 정류장·역) · osm/gis_osm_traffic_free_1.* ·
+#                        osm/gis_osm_traffic_a_free_1.*(주차장 점·면) 고른 시도 범위만 · fclass·name 두 칸 (OpenStreetMap, ODbL)
+#                        + parking/전국주차장정보표준데이터_<기준일>.csv(fetch_parking.py 가 받은 것, 고른 시도 범위만)
 #   population.zip       population/지역별(법정동) 성별 연령별 주민등록 인구수_<날짜>.csv 그대로
 #   manifest.json        {"format":1, "made", "packs":[{id, kind, sido, name, file, bytes, sha256, files:[자료 폴더 안 경로]}]}
 #
@@ -78,7 +81,12 @@ class ShpOut:
         self.shx.write(struct.pack('>ii', self.shp.tell() // 2, len(geom) // 2))
         self.shp.write(struct.pack('>ii', self.n + 1, len(geom) // 2)); self.shp.write(geom)
         self.n += 1
-        if len(geom) >= 36:
+        if len(geom) == 20:   # 점 — 상자 없이 x·y
+            st, x, y = struct.unpack('<i2d', geom)
+            if st:
+                self.st = st
+                self.bb = [min(self.bb[0], x), min(self.bb[1], y), max(self.bb[2], x), max(self.bb[3], y)]
+        elif len(geom) >= 36:
             st, x0, y0, x1, y1 = struct.unpack('<i4d', geom[:36])
             if st:
                 self.st = st
@@ -248,6 +256,80 @@ def roads_pack(src_root, sidos, stage, out_dir):
              'file': os.path.basename(z), 'bytes': os.path.getsize(z), 'sha256': sha256(z), 'files': rel}]
 
 
+ACCESS_LAYERS = [   # (층, 남길 fclass)
+    ('gis_osm_transport_free_1', {'bus_stop', 'bus_station', 'railway_station', 'railway_halt', 'tram_stop'}),
+    ('gis_osm_traffic_free_1', {'parking', 'parking_multistorey', 'parking_underground'}),
+    ('gis_osm_traffic_a_free_1', {'parking', 'parking_multistorey', 'parking_underground'}),
+]
+
+
+def access_pack(src_root, sidos, stage, out_dir):
+    boxes = [SIDO[s][1] for s in sidos if s in SIDO]
+    inside = lambda x0, y0, x1, y1: any(x1 >= b[0] - 0.05 and x0 <= b[2] + 0.05 and y1 >= b[1] - 0.05 and y0 <= b[3] + 0.05 for b in boxes)
+    rel, counts = [], {}
+    for layer, keep_cls in ACCESS_LAYERS:
+        base = os.path.join(src_root, 'osm', layer)
+        if not os.path.exists(base + '.shp'):
+            log(f'  교통: {layer} 없음 — 오픈스트리트맵 zip 에서 풀어 두세요'); continue
+        with open(base + '.dbf', 'rb') as f:
+            n, hl, rl, idx = dbf_fields(f)
+            f.seek(hl); dbf = f.read(n * rl)
+        with open(base + '.shx', 'rb') as x:
+            x.seek(100); shx = x.read(8 * n)
+        keep, wname = [], 1
+        with open(base + '.shp', 'rb') as g:
+            for i in range(n):
+                r = dbf[i * rl:(i + 1) * rl]
+                fc = clean(r[idx['fclass'][0]:idx['fclass'][0] + idx['fclass'][1]])
+                if fc.decode() not in keep_cls:
+                    continue
+                off, ln = struct.unpack('>ii', shx[i * 8:i * 8 + 8])
+                g.seek(off * 2 + 8)
+                head = g.read(36)
+                st = struct.unpack('<i', head[:4])[0]
+                if st == 1:
+                    x0, y0 = struct.unpack('<2d', head[4:20]); x1, y1 = x0, y0
+                elif st == 5:
+                    x0, y0, x1, y1 = struct.unpack('<4d', head[4:36])
+                else:
+                    continue
+                if not inside(x0, y0, x1, y1):
+                    continue
+                nm = clean(r[idx['name'][0]:idx['name'][0] + idx['name'][1]])
+                wname = max(wname, len(nm))
+                keep.append((off, ln, fc, nm))
+            rb = os.path.join('osm', layer)
+            o = ShpOut(os.path.join(stage, rb), [('fclass', 'C', 28, 0), ('name', 'C', wname, 0)], 5 if layer.endswith('_a_free_1') else 1)
+            for off, ln, fc, nm in keep:
+                g.seek(off * 2 + 8)
+                o.add(b' ' + fc.ljust(28)[:28] + nm.ljust(wname), g.read(ln * 2))
+        o.close(open(base + '.prj').read(), open(base + '.cpg').read() if os.path.exists(base + '.cpg') else 'UTF-8')
+        rel += [rb + e for e in ('.shp', '.shx', '.dbf', '.prj', '.cpg')]
+        counts[layer] = len(keep)
+    pk = sorted(glob.glob(os.path.join(src_root, 'parking', '전국주차장정보표준데이터_*.csv')))
+    if pk:
+        r2 = os.path.join('parking', os.path.basename(pk[-1]))
+        dst = os.path.join(stage, r2); os.makedirs(os.path.dirname(dst), exist_ok=True)
+        m = 0
+        with open(pk[-1], encoding='utf-8', newline='') as f, open(dst, 'w', encoding='utf-8', newline='') as g:
+            rd, w = csv.reader(f), csv.writer(g)
+            head = next(rd); w.writerow(head)
+            la, lo = head.index('위도'), head.index('경도')
+            for row in rd:
+                try: y, x = float(row[la]), float(row[lo])
+                except (ValueError, IndexError): continue
+                if inside(x, y, x, y): w.writerow(row); m += 1
+        rel.append(r2); counts['parking'] = m
+    else:
+        log('  교통: 주차장 표준데이터 없음 — tools/fetch_parking.py 로 받으세요')
+    if not rel:
+        return []
+    z = zip_pack(out_dir, 'access', stage, rel)
+    log(f'  교통: {counts} · zip {os.path.getsize(z)/1e6:.1f} MB')
+    return [{'id': 'access', 'kind': 'access', 'sido': ','.join(sidos), 'name': '교통(정류장·역·주차장)', 'count': sum(counts.values()),
+             'file': os.path.basename(z), 'bytes': os.path.getsize(z), 'sha256': sha256(z), 'files': rel}]
+
+
 def population_pack(src_root, stage, out_dir):
     files = sorted(glob.glob(os.path.join(src_root, 'population', '*성별 연령별 주민등록 인구수*.csv')))
     if not files:
@@ -274,9 +356,10 @@ def main():
             shop_names.add(SIDO[s][0])
             packs += shops_pack(src_root, s, stage, out_dir)
     packs += roads_pack(src_root, sidos, stage, out_dir)
+    packs += access_pack(src_root, sidos, stage, out_dir)
     packs += population_pack(src_root, stage, out_dir)
     man = {'format': 1, 'made': datetime.date.today().isoformat(), 'sidos': sidos,
-           'credit': '국토교통부 GIS건물통합정보 · 소상공인시장진흥공단 상가(상권)정보 · 행정안전부 주민등록 인구 · © OpenStreetMap contributors (ODbL)',
+           'credit': '국토교통부 GIS건물통합정보 · 소상공인시장진흥공단 상가(상권)정보 · 행정안전부 주민등록 인구 · 전국주차장정보표준데이터(지방자치단체) · © OpenStreetMap contributors (ODbL)',
            'packs': packs}
     with open(os.path.join(out_dir, 'manifest.json'), 'w', encoding='utf-8') as f:
         json.dump(man, f, ensure_ascii=False, indent=1)

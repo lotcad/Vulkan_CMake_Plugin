@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include "lot_geo_tile.h"
+
 namespace site::geo {
 
 // source = 칸 자료 주소(https://… 또는 이 PC 의 폴더 — manifest.json 이 있는 곳), folder = 받은 칸·엮은 파일을 둘 곳. source 가 비면 끔
@@ -48,12 +50,23 @@ std::vector<std::string> sigunguOfAddress(const std::vector<std::string>& names,
 std::string osmFile(const std::string& layer, double x0, double y0, double x1, double y1, bool far, std::string* err, int* missing = nullptr,
                     double minArea = 0, double grow = 0);
 
+// 교통 칸(transport · parking 층 — m5 12/15) 상자(EPSG:5186) 안을 교통 계산(access.h)이 읽는 모양으로 엮는다:
+//   transport = 점 SHP(fclass · name — gis_osm_transport_free_1 과 같은 칸)
+//   parkPoints = OSM 주차장 점 · parkAreas = OSM 주차장 면의 자리 점 + area_m2 · parkCsv = 표준데이터 모양 CSV(주차구획수 · 위도 · 경도 …)
+// 층이 없거나 칸을 못 받으면 그 부분만 빈 경로(err 에 이유). 하나라도 엮었으면 true
+struct AccessFiles { std::string transport, parkPoints, parkAreas, parkCsv, parkDay; int missing = 0; };
+bool accessFiles(double x0, double y0, double x1, double y1, AccessFiles& out, std::string* err);
+
+// 땅 높이(ground 층 — LGT1 종류 4 격자) 상자(EPSG:5186) 안 칸들 — far = 멀리 단계(5″), 아니면 자세히(1″).
+// 칸 자료에 ground 층이 없으면 false(err). 받을 수 없는 칸은 빼고(missing 에 수) — 그 자리는 높이 없음
+bool groundTiles(double x0, double y0, double x1, double y1, bool far, std::vector<lot_geo::Tile>& out, std::string* err, int* missing = nullptr);
+
 // 지금 받기·엮기가 어디까지 왔나(0~1, 모르면 −1) — 패널 진행바(엔진 스레드에서 불러도 된다)
 double progress();
 
 struct Region { std::string code, name; bool built = false; };
 std::vector<Region> regions(std::string* err);   // 칸 자료에 있는 시군구 전부
-// 이 지역 미리 받기 — 그 시군구의 건물·가게·도로·철길·물 칸(자세히·멀리)과 표를 모두 받고 엮는다
+// 이 지역 미리 받기 — 그 시군구의 건물·가게·도로·철길·물·교통 칸(자세히·멀리)과 표를 모두 받고 엮는다
 bool prefetch(const std::string& code, const std::atomic<bool>* cancel, std::string* err, const Progress& prog = {});
 
 }  // namespace site::geo

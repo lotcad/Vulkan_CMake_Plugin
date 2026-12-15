@@ -23,6 +23,7 @@ bool saveCandidates(const std::vector<mj::Value>& cands, std::string* err);
 
 struct Settings {
     double wTarget = 35, wComp = 20, wNear = 20, wScale = 15;   // 가중치 0~50 (예시 HTML 의 표적·경쟁·가까움·규모)
+    double wAccess = 15;     // 교통(버스·전철 · 주차 · 언덕, access.h) — 12/15 사용자 "상권요소에 중요함"
     // 표적 비율(가정 — 필라테스면 25~49세 여성 비율): 공공(청사) · 대기업 · 그 밖. 예시 HTML 의 38 % · 30 % 를 기본으로(출처 없는 예시값)
     double ratePublic = 0.38, rateCorp = 0.30, targetRate = 0.30;
     double joinRate = 0.02;                          // 가입률(가정)
@@ -31,6 +32,10 @@ struct Settings {
     std::string industry;    // 경쟁으로 셀 업종(상권업종 소분류, shop_classes.h) — "" = 컨셉 글에서 알아봄(12/14 사용자 "다른 업종")
     bool useClaude = true;
     double ringWidth = 1.0;  // 후보지 지도 반경 원 경계 띠 굵기(배수, 1 = 기본 · 0 = 가는 선만) — 12/15 사용자 "선도 조절할 수 있게"
+    // 후보지 지도 땅 높이 보기(칸 방식) — 12/15 사용자 "높이별 색이랑 등고선" · "다른 뷰에서 볼 수 있게"
+    int groundView = 0;        // 0 한 가지 색 · 1 높이별 색 · 2 경사(걷기 힘든 곳)
+    bool contours = true;      // 등고선
+    double groundScale = 1.0;  // 높이 과장(1~5 배) — 바꾸면 지도를 다시 그린다
     bool moveOnPick = true;  // 패널 ⑤ 에서 후보지 이름을 누르면 시점도 그 건물로(끄면 패널만 바뀜)   // 가게 글을 Claude 로 읽기(키가 있을 때) — 끄면 낱말 표만
     Audience audience;   // 고객 성별·연령대(기본 여성 25~49세) — 주민등록 인구가 있으면 표적 비율을 그 시·군·구 자료로
     double rateFor(const std::string& kind) const;
@@ -55,6 +60,7 @@ struct Ranked {
     std::size_t index = 0;          // cands 의 몇 번째
     double score = 0;               // 0~100
     double target = 0, comp = 0, near = 0, scale = 0;   // 요인 점수 0~1
+    double access = -1;             // 교통 0~1 (-1 = 안 잼)
     double targetPeople = 0;        // 표적(명) = 직장 + 주민
     double workerPeople = 0, residentPeople = 0;   // 그중 직장 표적 · 주민 표적(× residentRate)
     double avgDist = 0;             // 고객까지 표적 가중 평균 m
@@ -66,7 +72,7 @@ struct Ranked {
     std::string reason;
 };
 // 이번 순위에 쓴 요인(자료가 없는 요인은 빼고 가중치를 다시 나눈다)
-struct RankInfo { bool comp = false, capacity = false; };
+struct RankInfo { bool comp = false, capacity = false, access = false; };
 RankInfo rankInfo(const std::vector<mj::Value>& cands);
 std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands, const Settings& s);   // 점수 높은 차례
 inline std::vector<Ranked> rankCandidates(const std::vector<mj::Value>& cands) { return rankCandidates(cands, loadSettings()); }
