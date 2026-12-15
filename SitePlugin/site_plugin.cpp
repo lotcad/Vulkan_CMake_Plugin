@@ -329,6 +329,39 @@ namespace {
         if (pf.floor > 0 || !pf.word.empty()) goToFloor(pf);
     }
 
+    // 건물 용도 색 — 웹판(WebGPU_CMake src/app/lot_app_shp.cpp shp_build::useColor)과 같은 표: 용도 이름에 든 낱말로 고르고 없으면 회색
+    // (12/15 사용자 "색상이 webgpu가 이쁨" → hp 제안 · 사용자 "넵"). 엔진은 이름 해시 12색이라, 열고 나서 용도 도면층 색을 이 표로 바꾼다
+    bool webUsageRgb(const std::string& use, site::Rgb3& out) {
+        struct Pair { const char* word; site::Rgb3 c; };
+        static const Pair kColors[] = {
+            {"단독", {0.93, 0.80, 0.55}}, {"공동", {0.95, 0.65, 0.40}}, {"제1종근린", {0.55, 0.80, 0.95}},
+            {"제2종근린", {0.45, 0.70, 0.95}}, {"업무", {0.40, 0.55, 0.95}}, {"판매", {0.95, 0.50, 0.65}},
+            {"숙박", {0.80, 0.55, 0.90}}, {"교육", {0.55, 0.90, 0.55}}, {"의료", {0.95, 0.45, 0.45}},
+            {"공장", {0.70, 0.70, 0.55}}, {"창고", {0.65, 0.60, 0.50}}, {"종교", {0.90, 0.85, 0.45}},
+            {"문화", {0.95, 0.75, 0.85}}, {"운동", {0.50, 0.85, 0.80}}, {"노유자", {0.75, 0.90, 0.60}},
+            {"자동차", {0.60, 0.65, 0.70}}, {"공공", {0.55, 0.75, 0.70}}, {"위험물", {0.95, 0.35, 0.25}},
+        };
+        for (const Pair& pr : kColors) if (use.find(pr.word) != std::string::npos) { out = pr.c; return true; }
+        out = {0.78, 0.78, 0.80};
+        return false;
+    }
+    // 엔진이 SHP 건물을 열며 만든 용도 도면층(이름 = A9 용도, 용도 없으면 파일 이름) — 색을 위 표로. 용도처럼 보이는 이름만(…시설·…주택·표 낱말·파일 이름)
+    void paintUsageLayers(const std::string& shpPath) {
+        const std::string stem = std::filesystem::u8path(shpPath).stem().u8string();
+        std::vector<uint32_t> ids(512);
+        const int32_t n = CAD_GetLayerIds(ids.data(), static_cast<uint32_t>(ids.size()));
+        auto ends = [](const std::string& a, const std::string& b) { return a.size() >= b.size() && a.compare(a.size() - b.size(), b.size(), b) == 0; };
+        for (int32_t i = 0; i < std::min<int32_t>(n, static_cast<int32_t>(ids.size())); ++i) {
+            char buf[256] = {0};
+            if (CAD_GetLayerName(ids[i], buf, sizeof buf) <= 0) continue;
+            const std::string name = buf;
+            site::Rgb3 c;
+            const bool known = webUsageRgb(name, c);
+            if (!known && name != stem && !ends(name, "시설") && !ends(name, "주택") && name != "기타") continue;
+            CAD_SetLayerColor(ids[i], CAD_Color{c.r, c.g, c.b});
+        }
+    }
+
     // 파일에서 찾은 필지 — 그 둘레를 열고 장면에서 다시 찾는다
     void openChoice(const Choice& c) {
         if (!c.sceneIds.empty()) { selectAndFocus(c.sceneIds, c.label); return; }
@@ -343,6 +376,7 @@ namespace {
             print("[주소] 열기 실패: " + lastError());
             return;
         }
+        paintUsageLayers(c.file.shp);
         const auto ids = sceneIdsOfPnu(c.pnu);
         if (ids.empty()) {
             print("[주소] 열었지만 그 필지(PNU " + c.pnu + ")의 건물을 장면에서 못 찾았습니다");
@@ -2640,6 +2674,7 @@ namespace {
         print(std::string(tag) + " 여는 중: " + std::filesystem::u8path(f.shp).filename().u8string() + " 반경 " +
               std::to_string(static_cast<int>(r)) + " m");
         if (CAD_ExecuteCommand(cmd) != CAD_OK) { print(std::string(tag) + " 열기 실패: " + lastError()); return false; }
+        paintUsageLayers(f.shp);
         return true;
     }
 
@@ -3186,13 +3221,10 @@ namespace {
         if (f > 0) return f * 3.3;
         return 6.0;
     }
-    site::Rgb3 usageRgb(const std::string& usage) {
-        static const site::Rgb3 pal[] = {{0.85, 0.72, 0.55}, {0.62, 0.75, 0.90}, {0.70, 0.85, 0.65}, {0.92, 0.62, 0.60},
-                                         {0.80, 0.70, 0.90}, {0.95, 0.85, 0.55}, {0.60, 0.85, 0.85}, {0.85, 0.60, 0.78},
-                                         {0.75, 0.75, 0.72}, {0.95, 0.70, 0.45}, {0.55, 0.70, 0.60}, {0.70, 0.60, 0.50}};
-        uint32_t h = 2166136261u;
-        for (unsigned char c : usage) h = (h ^ c) * 16777619u;
-        return pal[h % (sizeof(pal) / sizeof(pal[0]))];
+    site::Rgb3 usageRgb(const std::string& usage) {   // 넓은 지도에서 직접 그리는 건물 — 엔진이 연 건물과 같은 웹판 표
+        site::Rgb3 c;
+        webUsageRgb(usage, c);
+        return c;
     }
     // 단순 다각형 귀 자르기(점 n 개 → 삼각형 색인). 못 자르면 부채꼴로
     void earClip(const std::vector<std::pair<double, double>>& p, std::vector<uint32_t>& tri) {
