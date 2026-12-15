@@ -176,6 +176,8 @@ namespace {
     mj::Value customOfA1(const std::string& a1);
     bool g_editFirstFit = false;   // 인테리어 편집 탭을 막 열었다 — 첫 배치만 위에서 맞춘다
     bool zoomToBounds(CAD_GeVec3 lo, CAD_GeVec3 hi, double margin);
+    void syncLayoutOnTabChange();   // 이 탭에 놓인 후보지 배치가 지금 설정·할 가게와 다르면 다시 배치
+    void relayNext(void*);
     std::string layoutPrint(const std::string& a1, const std::string& concept);   // 배치 지문 — 탭마다 놓인 배치가 지금 설정과 같은가
     bool editEnvTag(uint32_t id, mj::Value& t);   // 인테리어 편집 탭의 외벽(건물 대신)
     void applyCut(bool focus);    // "위층 잘라 보기" — 고른 후보지 그 층 천장 위를 엔진 실시간 단면으로 잘라 냄(꺼져 있으면 단면을 끄기만)
@@ -1609,6 +1611,13 @@ namespace {
         return false;
     }
 
+    // 설정표의 색을 화면에 그 값 그대로 보이게 — 엔진은 객체 색을 선형 빛으로 보고 화면(sRGB)에 낼 때 한 번 더 밝힌다. 표의 색을 그냥 주면
+    // 나무 식탁(0.72, 0.55, 0.40)이 뿌연 살구색이 되어 흰 바닥에 묻혔다(웹판은 그대로 낸다). 배치 자료·딱지·보고서의 색은 표 그대로 둔다
+    CAD_Color screenColor(double r, double g, double b) {
+        auto lin = [](double c) { return c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4); };
+        return CAD_Color{lin(r), lin(g), lin(b)};
+    }
+
     uint32_t interiorLayer() {
         uint32_t id = 0;
         if (CAD_FindLayer(kInteriorLayer, &id) == CAD_OK) return id;
@@ -1817,10 +1826,12 @@ namespace {
                 us.a = {num3(fp.u0), num3(fp.v0), num3(fp.u1), num3(fp.v1)};
                 full.set("usable", std::move(us));
                 full.set("cv", mj::Value::of(layoutPrint(a1, {})));
+                full.set("shop", mj::Value::of(g_ui.settings.concept));   // 놓을 때의 ④ 할 가게 — 바뀌면 다른 탭도 다시 배치(syncLayoutOnTabChange)
                 tag = mj::dump(full);
                 first = false;
             }
             finish(id, b.color, objName, tag);
+            CAD_SetColor(id, screenColor(b.color.r, b.color.g, b.color.b));
         }
         // 윤곽선(그 층 높이) — 고칠 수 있는 외곽선: 그립으로 끌고(점 넣기 pinsert · 빼기 pdelete) 선택을 풀면 그 모양으로 다시 배치.
         // 딱지에 장면 ↔ 파일 좌표 짝(map)과 지금 점(pts)을 남겨, 바뀐 것을 알아보고 파일 좌표로 되돌린다.
@@ -2394,6 +2405,7 @@ namespace {
         if (layoutOnly) {}
         else if (classes.empty()) print("  (경쟁으로 셀 업종을 모릅니다 — ④ 업종 칸에 적고 Enter, 예: 치킨 · 편의점 · 국밥 · 입시학원)");
         else if (!hadShops) print("  " + shopNeedText());
+        CAD_Post([](void*) { syncLayoutOnTabChange(); }, nullptr);   // 분석하는 동안 탭을 바꿨으면 그 탭도(같은 탭이면 아무것도 안 함)
         // 장면에 열린 후보지 건물에는 실제로 놓는다
         const auto byA1 = sceneIdsByA1();
         int placed = 0;
@@ -2415,6 +2427,7 @@ namespace {
         if (layoutOnly) {
             if (!placed) print("  이 탭에는 그 건물이 없어 목록에만 남겼습니다 — 이름을 누르면 가서 놓습니다");
             refreshPanel();
+            CAD_Post(&relayNext, nullptr);
             return;
         }
         if (placed) print("  장면에 열린 후보지 " + std::to_string(placed) + "곳에는 가구를 놓았습니다(인테리어(가상) 도면층)");
@@ -6385,7 +6398,7 @@ namespace {
             print("[인테리어] 외벽을 못 세웠습니다: " + lastError());
             return;
         }
-        CAD_SetColor(env, CAD_Color{0.72, 0.76, 0.82});
+        CAD_SetColor(env, screenColor(0.72, 0.76, 0.82));
         CAD_SetObjectName(env, (title + " 외벽").c_str());
         mj::Value t = mj::Value::object();
         t.set("a1", mj::Value::of(a1));
@@ -6765,41 +6778,53 @@ namespace {
         add(buttonRow("ie:iso", "비스듬히 보기", true, true));
     }
 
-    // 탭을 바꿨으면 — 이 탭에 놓인 고른 후보지 배치가 지금 설정과 다르면(다른 탭에서 고쳤으면) 다시 배치
+    // 탭을 바꿨으면 — 이 탭에 놓인 고른 후보지 배치가 지금 설정과 다르면(다른 탭에서 고쳤거나 ④ 할 가게를 바꿨으면) 다시 배치.
+    // 가게는 놓을 때의 ④ 글("shop")과 견준다 — interior 명령으로 이 건물만 다른 업종으로 놓아 본 것은 ④ 를 바꾸기 전엔 그대로 둔다
     std::string g_syncDoc;
     std::string g_placeOnReturn;   // 편집 탭에서 "← 상권 화면으로" — 돌아간 탭에 그 층 배치가 없으면 놓는다
+    std::vector<std::string> g_relayQueue;   // 이 탭에서 다시 배치할 후보지 — 하나씩(finishAnalysis 가 끝날 때 다음 것)
+    void relayNext(void*) {
+        if (g_busy || g_relayQueue.empty()) return;
+        if (docKey() != g_syncDoc) { g_relayQueue.clear(); return; }   // 그새 다른 탭으로 — 그 탭은 따로 본다
+        const std::string L = g_relayQueue.front();
+        g_relayQueue.erase(g_relayQueue.begin());
+        startAnalysis(true, L, true);
+    }
     void syncLayoutOnTabChange() {
         const std::string key = docKey();
-        if (key == g_syncDoc || g_busy) return;
+        if (key == g_syncDoc || g_busy) return;   // 분석 중이면 끝난 뒤 다시(finishAnalysis)
         g_syncDoc = key;
+        g_relayQueue.clear();
         EditTab et;
-        const std::string L = activeEditTab(et) ? et.letter : g_ui.sel;
+        const bool inEdit = activeEditTab(et);
         std::vector<mj::Value> reg;
-        std::size_t at = 0;
-        if (L.empty() || !findCandidate(L, reg, at)) return;
-        const std::string a1 = reg[at].str("a1");
-        const int floor = std::max(1, static_cast<int>(reg[at].num("floor", 1)));
-        uint32_t plate = 0;
-        interiorIdsOf(a1, floor, allObjectIds(), &plate);
-        mj::Value t;
-        std::string data;
-        const bool place = g_placeOnReturn == L;
+        std::string err;
+        if (!site::loadCandidates(reg, &err)) return;
+        const std::string place = g_placeOnReturn;
         g_placeOnReturn.clear();
-        if (!plate) {
-            if (place && !sceneIdsOfKey(a1).empty()) {
+        const auto scene = allObjectIds();
+        for (const auto& c : reg) {   // 고른 것만이 아니라 이 탭에 놓인 후보지 모두 — 탭을 직접 눌러 와도 맞게
+            const std::string L = c.str("letter"), a1 = c.str("a1");
+            if (L.empty() || a1.empty() || (inEdit && L != et.letter)) continue;
+            const int floor = std::max(1, static_cast<int>(c.num("floor", 1)));
+            uint32_t plate = 0;
+            interiorIdsOf(a1, floor, scene, &plate);
+            if (!plate) {
+                if (place != L || sceneIdsOfKey(a1).empty()) continue;
                 print("[인테리어] 편집한 " + L + " " + std::to_string(floor) + "층 배치를 이 탭에도 놓습니다");
-                CAD_Post([](void*) { if (!g_ui.sel.empty()) startAnalysis(true, g_ui.sel, true); }, nullptr);
+                g_relayQueue.push_back(L);
+                continue;
             }
-            return;
+            mj::Value t;
+            std::string data;
+            if (!tagOf(plate, "interior", data) || !mj::parse(data, t) || t.str("cv").empty()) continue;
+            const bool shopChanged = t.get("shop") && t.str("shop") != g_ui.settings.concept;
+            if (!shopChanged && t.str("cv") == layoutPrint(a1, {})) continue;
+            print(shopChanged ? "[인테리어] 할 가게가 바뀌어 " + L + " 를 다시 배치합니다 — " + g_ui.settings.concept
+                              : "[인테리어] 다른 탭에서 고친 " + L + " 배치를 이 탭에도 — 다시 배치합니다");
+            g_relayQueue.push_back(L);
         }
-        if (!tagOf(plate, "interior", data) || !mj::parse(data, t) || t.str("cv").empty()) return;
-        if (t.str("cv") == layoutPrint(a1, {})) return;
-        print("[인테리어] 다른 탭에서 고친 " + L + " 배치를 이 탭에도 — 다시 배치합니다");
-        CAD_Post([](void*) {
-            EditTab e2;
-            const std::string L2 = activeEditTab(e2) ? e2.letter : g_ui.sel;
-            if (!L2.empty()) startAnalysis(true, L2, true);
-        }, nullptr);
+        if (!g_relayQueue.empty()) CAD_Post(&relayNext, nullptr);
     }
 
     // ── 고른 후보지 강조 — 후보지 지도 탭에서 패널로 고른 후보지를 반투명으로(12/15 사용자 "후보 선택 상태에서 수치지도로
