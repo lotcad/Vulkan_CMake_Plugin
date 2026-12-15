@@ -107,6 +107,11 @@ struct FloorPlan {
     std::pair<double, double> toFile(double u, double v) const { return {ox + u * ax - v * ay, oy + u * ay + v * ax}; }
 };
 
+// 식탁에 딸린 의자 — "N인 식탁"·"N인 테이블" 홀 가구만(다른 가구는 빈 목록). 정사각 4인은 네 면에 하나씩, 나머지는 긴 두 변에 나눠 앉는다.
+// 의자 하나 = 앉는 판 + 등받이 상자 둘(cat "chair", 지역 m). fp.boxes 에는 넣지 않는다 — 개수·고정·통로 검사는 식탁 기준 그대로이고,
+// 그리는 쪽(장면 메시·보고서 평면도)이 식탁과 한 덩어리로 붙인다. 벽·옆 식탁이 가까우면 식탁 밑으로 밀어 넣고, 그래도 좁으면 그 의자는 뺀다
+std::vector<PlanBox> chairsOf(const FloorPlan& fp, const PlanBox& table);
+bool hasChairs(const FloorPlan& fp);   // 의자가 딸린 식탁이 있나 — 통로 글에 "의자는 빼고 잼"
 // rings = 파일 좌표(m) 고리들(짝홀 채우기). 윤곽이 없거나 너무 작으면 ok = false. prog.theme 이 있으면 바닥·벽 색을 그 분위기로
 FloorPlan layoutFloor(const std::vector<std::vector<std::pair<double, double>>>& rings, const InteriorProgram& prog);
 // ── 손으로 고친 가구(고정) ────────────────────────────────────────────────

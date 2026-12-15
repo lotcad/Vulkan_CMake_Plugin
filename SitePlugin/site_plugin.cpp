@@ -1781,10 +1781,19 @@ namespace {
             const double z0 = baseZ + b.z0 * 1000.0, z1 = z0 + std::max(b.h * 1000.0, 5.0);
             const double us[4] = {b.u - b.w / 2, b.u + b.w / 2, b.u + b.w / 2, b.u - b.w / 2};
             const double vs[4] = {b.v - b.d / 2, b.v - b.d / 2, b.v + b.d / 2, b.v + b.d / 2};
-            CAD_GeVec3 pts[8];
+            std::vector<CAD_GeVec3> pts(8);
             for (int k = 0; k < 4; ++k) { pts[k] = scene(us[k], vs[k], z0); pts[k + 4] = scene(us[k], vs[k], z1); }
+            std::vector<uint32_t> idx(kIdx, kIdx + 36);
+            for (const auto& c : site::chairsOf(fp, b)) {   // 식탁 의자 — 식탁과 한 메시(옮기고 돌리면 같이, 개수·고정은 식탁 하나로)
+                const uint32_t base = static_cast<uint32_t>(pts.size());
+                const double cz = baseZ + (b.z0 + c.z0) * 1000.0;
+                for (int top = 0; top < 2; ++top)
+                    for (int k = 0; k < 4; ++k)
+                        pts.push_back(scene(c.u + (k == 1 || k == 2 ? 0.5 : -0.5) * c.w, c.v + (k >= 2 ? 0.5 : -0.5) * c.d, cz + top * c.h * 1000.0));
+                for (uint32_t i : kIdx) idx.push_back(base + i);
+            }
             uint32_t id = 0;
-            if (CAD_CreateMesh(pts, 8, kIdx, 36, nullptr, nullptr, &id) != CAD_OK) { ++failed; continue; }
+            if (CAD_CreateMesh(pts.data(), static_cast<uint32_t>(pts.size()), idx.data(), static_cast<uint32_t>(idx.size()), nullptr, nullptr, &id) != CAD_OK) { ++failed; continue; }
             std::string tag = smallText;
             std::string objName;
             if (!first && !b.cat.empty()) {   // 미니뷰에서 끌어 옮길 때 가구만 옮기게(바닥·벽은 제자리로)
@@ -6634,7 +6643,7 @@ namespace {
             return t;
         };
         if (!r.checked) add(textRow(r.entryOk ? "구획이 너무 넓어 건너뜁니다" : "입구 둘레에 설 자리가 없습니다 — 입구 쪽 가구를 비우세요", r.entryOk ? "muted" : "warn"));
-        else if (r.blocked.empty() && r.narrow.empty() && r.tight.empty()) add(textRow("모든 가구에 걸어서 닿고, 기구 사이도 60 cm 이상입니다", "ok"));
+        else if (r.blocked.empty() && r.narrow.empty() && r.tight.empty()) add(textRow(site::hasChairs(g.fp) ? "모든 가구에 걸어서 닿고, 식탁 사이도 60 cm 이상입니다(의자는 빼고 잼)" : "모든 가구에 걸어서 닿고, 기구 사이도 60 cm 이상입니다", "ok"));
         else {
             if (!r.blocked.empty()) add(textRow("막힘 " + std::to_string(r.blocked.size()) + "개: " + list(r.blocked), "warn"));
             if (!r.narrow.empty()) add(textRow("좁음 " + std::to_string(r.narrow.size()) + "개: " + list(r.narrow), "muted"));

@@ -457,14 +457,16 @@ namespace {
         pv.ok = true;
         return pv;
     }
-    std::string aisleText(const AisleResult& a) {
+    std::string aisleText(const PlanView& pv) {
+        const AisleResult& a = pv.aisle;
+        const std::string chairs = hasChairs(pv.fp) ? "(의자는 빼고 잼)" : "";
         if (!a.checked) return a.entryOk ? "통로: 구획이 넓어 검사 안 함" : "통로: 입구 둘레에 설 자리 없음";
-        if (a.blocked.empty() && a.narrow.empty() && a.tight.empty()) return "통로: 모든 가구에 걸어서 닿고 기구 사이 60 cm 이상";
+        if (a.blocked.empty() && a.narrow.empty() && a.tight.empty()) return "통로: 모든 가구에 걸어서 닿고 " + std::string(chairs.empty() ? "기구" : "식탁") + " 사이 60 cm 이상" + chairs;
         std::string t = "통로:";
         if (!a.blocked.empty()) t += " 막힘 " + std::to_string(a.blocked.size()) + "개";
         if (!a.narrow.empty()) t += " 좁음(80 cm 미만) " + std::to_string(a.narrow.size()) + "개";
         if (!a.tight.empty()) t += " 틈 60 cm 미만 " + std::to_string(a.tight.size()) + "곳";
-        return t + " (빨간 테두리)";
+        return t + " (빨간 테두리)" + (chairs.empty() ? "" : " " + chairs);
     }
     // (x, y) 왼쪽 위에서 w × h 칸에 맞춰 — u 오른쪽, v 위로. 걸린 가구는 빨간 테두리, 5 m 축척 막대
     void drawPlan(pdf::Doc& d, const PlanView& pv, double x, double y, double w, double h, bool labels) {
@@ -491,6 +493,11 @@ namespace {
                 if (want != pass) continue;
                 const double bx = X(b.u - b.w / 2), by = Y(b.v + b.d / 2), bw = b.w * s, bh = b.d * s;
                 if (b.cat == "wall") { d.rect(bx, by, std::max(bw, 0.6), std::max(bh, 0.6), pdf::Rgb{0.30, 0.31, 0.34}); continue; }
+                for (const auto& c : chairsOf(fp, b)) {   // 식탁 의자 — 장면과 같은 자리(식탁이 위에 덮는다)
+                    if (c.z0 > 0) continue;   // 등받이는 앉는 판 안
+                    d.rect(X(c.u - c.w / 2), Y(c.v + c.d / 2), c.w * s, c.d * s, pdf::Rgb{0.90, 0.88, 0.85});
+                    d.strokeRect(X(c.u - c.w / 2), Y(c.v + c.d / 2), c.w * s, c.d * s, 0.25, pdf::Rgb{0.45, 0.42, 0.38});
+                }
                 d.rect(bx, by, bw, bh, rgb(b.color));
                 if (b.cat == "furn") {
                     const bool isBad = bad.count(b.key.empty() ? b.label : b.key) > 0;
@@ -707,7 +714,7 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
                     w.need(250);
                     drawPlan(d, pv, kL, w.y + 6, kR - kL, 222, true);
                     w.y += 232;
-                    w.para(aisleText(pv.aisle) + " · 가상 배치(실제 도면·기둥·입구 위치 모름) · 건물 긴 변을 가로로", 8, kSub);
+                    w.para(aisleText(pv) + " · 가상 배치(실제 도면·기둥·입구 위치 모름) · 건물 긴 변을 가로로", 8, kSub);
                     w.y += 2;
                 }
             }
@@ -729,7 +736,7 @@ bool writeReport(const std::vector<mj::Value>& cands, const std::string& fontPat
                     drawPlan(d, pv, cx, top + 16, cw, ch, false);
                     d.text(cx, top + ch + 28, 7.5, w.fit(customText(vv.get("custom"), fl), 7.5, cw), kAccent);
                     d.text(cx, top + ch + 40, 7.5, w.fit(pv.fp.summary, 7.5, cw), kInk);
-                    d.text(cx, top + ch + 52, 7.5, w.fit(aisleText(pv.aisle), 7.5, cw), kSub);
+                    d.text(cx, top + ch + 52, 7.5, w.fit(aisleText(pv), 7.5, cw), kSub);
                     if (k % 2 == 1) w.y += ch + 56;
                     ++k;
                 }

@@ -1184,6 +1184,69 @@ void applyTheme(FloorPlan& fp, const std::string& theme) {
     }
 }
 
+std::vector<PlanBox> chairsOf(const FloorPlan& fp, const PlanBox& t) {
+    std::vector<PlanBox> out;
+    if (t.cat != "furn") return out;
+    const std::size_t in = t.label.find("인 ");
+    if (in == std::string::npos || in == 0 || in > 2) return out;
+    for (std::size_t i = 0; i < in; ++i) if (t.label[i] < '0' || t.label[i] > '9') return out;
+    if (t.label.find("식탁") == std::string::npos && t.label.find("테이블") == std::string::npos) return out;
+    const int n = std::atoi(t.label.c_str());
+    if (n < 1 || n > 12) return out;
+    constexpr double cw = 0.42, seatH = 0.45, backH = 0.85, backT = 0.05, reachOut = 0.36, minOut = 0.15;
+    const R2 r = rectOf(t);
+    // 변 side(0 u-, 1 u+, 2 v-, 3 v+) 에서 바깥으로 쓸 수 있는 거리 — a0..a1 = 의자 폭 범위
+    auto room = [&](int side, double a0, double a1) {
+        const bool alongV = side < 2;
+        double best = side == 0 ? r.u0 - fp.u0 : side == 1 ? fp.u1 - r.u1 : side == 2 ? r.v0 - fp.v0 : fp.v1 - r.v1;
+        for (const auto& o : fp.boxes) {
+            if (&o == &t || !isObstacle(o) || (!t.key.empty() && o.key == t.key)) continue;
+            const R2 q = rectOf(o);
+            if ((alongV ? q.v1 : q.u1) <= a0 || (alongV ? q.v0 : q.u0) >= a1) continue;
+            const double gap = side == 0 ? r.u0 - q.u1 : side == 1 ? q.u0 - r.u1 : side == 2 ? r.v0 - q.v1 : q.v0 - r.v1;
+            if (gap < -0.01) continue;   // 반대쪽이거나 겹친 것
+            best = std::min(best, o.label == t.label ? gap / 2 : gap);   // 옆 식탁도 의자가 있으니 반씩
+        }
+        return best;
+    };
+    auto chair = [&](int side, double at) {
+        const double ext = std::min(reachOut, room(side, at - cw / 2, at + cw / 2) - 0.02);
+        if (ext < minOut) return;
+        // 바깥 끝에서 안으로 cw — 나머지는 식탁 밑
+        const double edge = side == 0 ? r.u0 : side == 1 ? r.u1 : side == 2 ? r.v0 : r.v1, s = side % 2 ? 1.0 : -1.0;
+        const double tip = edge + s * ext, root = tip - s * cw, back = tip - s * backT;
+        auto add = [&](double x0, double x1, double z0, double h) {
+            PlanBox b;
+            b.cat = "chair";
+            b.label = "의자";
+            const double mid = 0.5 * (x0 + x1), len = std::fabs(x1 - x0);
+            b.u = side < 2 ? mid : at; b.v = side < 2 ? at : mid;
+            b.w = side < 2 ? len : cw; b.d = side < 2 ? cw : len;
+            b.z0 = z0; b.h = h; b.color = t.color;
+            out.push_back(std::move(b));
+        };
+        add(root, tip, 0, seatH);
+        add(back, tip, seatH, backH - seatH);
+    };
+    const bool square = std::fabs(t.w - t.d) < 0.15 * std::max(t.w, t.d);
+    if (square && n == 4) {
+        for (int s = 0; s < 4; ++s) chair(s, s < 2 ? t.v : t.u);
+        return out;
+    }
+    const bool longU = t.w >= t.d;
+    const double L = longU ? t.w : t.d, c = longU ? t.u : t.v;
+    for (int k = 0; k < 2; ++k) {
+        const int per = std::min(k ? n / 2 : n - n / 2, std::max(1, static_cast<int>(L / (cw + 0.05))));
+        for (int i = 0; i < per; ++i) chair((longU ? 2 : 0) + k, c - L / 2 + L * (i + 0.5) / per);
+    }
+    return out;
+}
+
+bool hasChairs(const FloorPlan& fp) {
+    for (const auto& b : fp.boxes) if (!chairsOf(fp, b).empty()) return true;
+    return false;
+}
+
 // 통로 검사 — 사용 영역을 5 cm 격자로 칠하고, 사람 폭(지나갈 너비의 반)만큼 벽·가구를 부풀려 막은 뒤 입구에서 너비 우선으로 퍼진다.
 // 가구 둘레(부풀린 테두리 바로 바깥 15 cm)에 닿는 칸이 하나도 없으면 그 너비로는 갈 수 없는 가구.
 // 60 cm(벽·가구 모두) → 막힘 · 80 cm(가구 사이 — 벽·문은 60 cm 그대로, 방 문 0.9 m 를 좁다고 하지 않게) → 좁음
