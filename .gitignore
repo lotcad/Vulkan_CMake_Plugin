@@ -31,3 +31,6 @@ moc_*.h
 ui_*.h
 qrc_*.cpp
 .claude/settings.local.json
+
+# 상권 분석 플러그인 — 비공개 저장소(lotcad/SitePlugin)를 이 자리에 받아 쓴다
+SitePlugin/

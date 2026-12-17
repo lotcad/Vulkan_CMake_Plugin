@@ -12,8 +12,11 @@ include(LotCADPlugin)
 
 add_subdirectory(HelloPlugin)
 
-# 상권 분석 — 주소로 건물 찾기(건물통합정보 SHP). 소스 셋, iconv(맥·리눅스).
-add_subdirectory(SitePlugin)
+# 상권 분석 — 비공개 저장소(lotcad/SitePlugin)로 옮김(12/17). 그 저장소를 이 자리 SitePlugin/ 에 받아 두면 같이 지어진다.
+# 일반 사용자는 LotCAD 배포판에 든 SitePlugin 라이브러리를 쓴다.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/SitePlugin/CMakeLists.txt")
+    add_subdirectory(SitePlugin)
+endif()
 
 # QtPlugin 은 Qt 가 있을 때만 지어진다(하위 CMakeLists 가 스스로 판단해 빠진다).
 # Qt 는 CMake 를 1급으로 지원하고 Qt Creator 도 CMakeLists.txt 를 그대로 연다 —
